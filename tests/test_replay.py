@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import re
-import subprocess
 import sys
 import uuid
 from contextlib import contextmanager
@@ -24,10 +23,9 @@ from factory.engine import Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
 from factory.store import Store
-from support import EvalCluster, EvalGitHub
+from support import EvalCluster, EvalGitHub, invoke_worker
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "replays"
-WORKER_PATH = Path(__file__).resolve().parent.parent / "factory" / "worker.py"
 
 FAKE_OPENCODE = '''#!__PYTHON__
 import json, os, sys
@@ -147,13 +145,7 @@ def run_replay_worker(ws, key, fixtures, writes=None, results=None):
             FAKE_OPENCODE_FIXTURES=json.dumps([str(path) for path in fixtures]),
             FAKE_OPENCODE_WRITES=json.dumps(writes or {}),
         )
-        return subprocess.run(
-            [sys.executable, str(WORKER_PATH)],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        return invoke_worker(env)
     finally:
         server.shutdown()
         server.server_close()

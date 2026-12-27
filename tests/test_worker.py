@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from support import write_scripted_opencode
+from support import invoke_worker, write_scripted_opencode
 
 WORKER_PATH = Path(__file__).resolve().parent.parent / "factory" / "worker.py"
 GRANT = "secret-grant-token-987654321"
@@ -174,7 +174,7 @@ def run_worker(server: FakeServer, tmp_path: Path, extra_env: dict[str, str] | N
     }
     if extra_env:
         env.update(extra_env)
-    return subprocess.run([sys.executable, str(WORKER_PATH)], env=env, capture_output=True, text=True, timeout=30)
+    return invoke_worker(env)
 
 
 def test_safe_tar_unpack_excludes_unsafe_paths(tmp_path):
@@ -520,7 +520,7 @@ printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
 
 
 
-def test_task_timeouts_override_env_and_are_enforced(tmp_path, monkeypatch):
+def test_task_timeouts_override_env_and_are_enforced(tmp_path):
     from factory import worker
 
     seen = []
@@ -532,10 +532,11 @@ def test_task_timeouts_override_env_and_are_enforced(tmp_path, monkeypatch):
             on_line(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
         return 0, "", ""
 
-    monkeypatch.setattr(worker, "run_process", fake_run)
-    client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
-    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", timeout_s=12.5)
-    assert seen[-1] == 12.5
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(worker, "run_process", fake_run)
+        client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
+        worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", timeout_s=12.5)
+        assert seen[-1] == 12.5
     archive = make_tar_gz([("README.md", "# Demo\n", "file")])
     srv = FakeServer(base_task(kind="check", check="sleep 5", check_timeout=0.2), archive)
     try:

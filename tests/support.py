@@ -4,9 +4,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import os
+import signal
+import subprocess
 import sys
-from contextlib import contextmanager
+import threading
+import time
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
@@ -276,7 +281,8 @@ def serve(node, pool, directory, providers=None, **config):
 def login(browser, origin, name, width, errors, setup=None):
     from playwright.sync_api import expect
 
-    page = browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
+    context = browser.new_context(viewport={"width": width, "height": 800}, color_scheme="dark")
+    page = context.new_page()
     page.set_default_timeout(5000)
     page.on("pageerror", lambda error: errors.append(str(error)))
     if setup:
@@ -294,6 +300,77 @@ def login(browser, origin, name, width, errors, setup=None):
 
 def fits(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+class _WorkerTimeout(BaseException):
+    """Raised by the SIGALRM handler; a BaseException so worker.main cannot swallow it."""
+
+
+def invoke_worker(env: dict[str, str], timeout: float = 30) -> subprocess.CompletedProcess:
+    """Run worker.main() in-process with isolated env, stdio, signals and a timeout."""
+    from factory import worker
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    saved = os.environ.copy()
+    saved_stop = worker._STOP
+    code = 1
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    saved_handlers: dict[int, object] = {}
+    prev_timer = (0.0, 0.0)
+    timer_started = 0.0
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        worker._STOP = 0
+        if in_main_thread:
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
+                saved_handlers[signum] = signal.getsignal(signum)
+            prev_timer = signal.getitimer(signal.ITIMER_REAL)
+
+            def _on_alarm(signum, frame):
+                raise _WorkerTimeout
+
+            signal.signal(signal.SIGALRM, _on_alarm)
+            timer_started = time.monotonic()
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+        try:
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    code = worker.main()
+                except SystemExit as exc:
+                    if exc.code is None:
+                        code = 0
+                    elif isinstance(exc.code, int):
+                        code = exc.code
+                    else:
+                        print(exc.code, file=sys.stderr)
+                        code = 1
+        except _WorkerTimeout:
+            raise subprocess.TimeoutExpired("factory.worker", timeout) from None
+    finally:
+        if in_main_thread and saved_handlers:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            except (OSError, ValueError):
+                pass
+            for signum, handler in saved_handlers.items():
+                try:
+                    signal.signal(signum, handler)
+                except (OSError, ValueError):
+                    pass
+            if prev_timer[0] > 0:
+                remaining = max(prev_timer[0] - (time.monotonic() - timer_started), 0.001)
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, remaining, prev_timer[1])
+                except (OSError, ValueError):
+                    pass
+        worker._STOP = saved_stop
+        os.environ.clear()
+        os.environ.update(saved)
+    return subprocess.CompletedProcess(
+        args=["factory.worker"], returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue()
+    )
 
 
 def seed_tickets(node, tickets):
