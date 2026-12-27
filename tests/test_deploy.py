@@ -403,9 +403,10 @@ def test_tiny_factory_yaml_conditional_browser_checks(tmp_path):
 
 def test_ci_runs_size_boundaries_and_full_suite():
     workflow = (ROOT / ".github/workflows/check.yml").read_text(encoding="utf-8")
-    for command in ("python3 deploy/check-size.py", "python3 deploy/check-boundaries.py",
-                    "python3 -m pytest -q"):
-        assert command in workflow
+    for expected in ("python3 deploy/check-size.py", "python3 deploy/check-boundaries.py",
+                     "merge_group:", "TheConnMan/sfci@v1", "mode: auto", "language: python",
+                     "pytest-args: -q"):
+        assert expected in workflow
 
 
 
