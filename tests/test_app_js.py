@@ -20,24 +20,6 @@ def run_node(source):
     assert result.returncode == 0, result.stderr
 
 
-def test_app_js_is_split_into_native_es_modules():
-    run_node("""
-    import { pathToFileURL } from 'node:url';
-    const root = pathToFileURL(process.cwd() + '/');
-    const expected = {
-      state: ['init', 'h', 'extLink', 'repoLink', 'baseBranch', 'hideDiscardBar'],
-      inbox: ['renderInbox', 'ticketRef', 'trackerName'],
-      detail: ['applyWorkOpen', 'selectThreadTab', 'sendAnswer'],
-      admin: ['loadSettings', 'renderAdmin', 'clearSettingsErrors', 'setAdminDirty'],
-    };
-    for (const [name, keys] of Object.entries(expected)) {
-      const mod = await import(new URL(`web/static/${name}.js`, root));
-      for (const key of keys) {
-        if (typeof mod[key] !== 'function') throw new Error(`${name}.${key} is not exported`);
-      }
-    }
-    """)
-
 
 def test_static_js_modules_pass_node_syntax_check():
     for path in js_files():

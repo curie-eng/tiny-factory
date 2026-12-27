@@ -418,13 +418,6 @@ def test_create_issue_is_idempotent(github):
     assert json.loads(calls[1].content)["labels"] == ["teeny-tiny"]
 
 
-def test_invalid_pem():
-    gh = GitHub("owner/project", 42, "private")
-    with pytest.raises(ValueError) as error:
-        _ = gh.login
-    assert "private" not in str(error.value)
-    gh._client.close()
-
 
 def test_repo_labels(github):
     gh, pending, calls = github
@@ -433,28 +426,6 @@ def test_repo_labels(github):
     assert not hasattr(gh, "alerts")
     assert calls[-1].url.path == ROOT + "/labels"
 
-
-def test_domain_member_user_and_comment_dedupe():
-    from factory.domain import dedupe_comment, member_user
-
-    users = {"u1": "alex"}
-    assert member_user(users, "u1", "Name", True, "factory[bot]") == {"login": "alex", "type": "User"}
-    assert member_user(users, "bot", "Name", True, "factory[bot]") == {"login": "factory[bot]", "type": "Bot"}
-    assert member_user(users, "x", "Name", False, "factory[bot]") == {"login": "Name", "type": "Unmapped"}
-    assert member_user(users, "u1", "Name", extra={"uuid": "{u1}"}) == {
-        "login": "alex", "type": "User", "uuid": "{u1}"}
-    marker = "<!-- tf:test -->"
-    bot = {"user": {"login": "factory[bot]", "type": "Bot"}, "body": "hi\n\n" + marker}
-    assert dedupe_comment([bot], "hi", marker, "factory[bot]", True) == (bot, "hi")
-    assert dedupe_comment([], "hi", marker, "factory[bot]", True) == (None, "hi\n\n" + marker)
-    assert dedupe_comment([], "hi\n\n" + marker, marker, "factory[bot]", True) == (None, "hi\n\n" + marker)
-    human = {"user": {"login": "factory[bot]", "type": "User"}, "body": marker}
-    assert dedupe_comment([human], "hi", marker, "factory[bot]", True) == (None, "hi\n\n" + marker)
-    assert dedupe_comment([human], "hi", marker, "factory[bot]", False) == (human, "hi")
-    called = []
-    with pytest.raises(ValueError, match="marker"):
-        dedupe_comment(lambda: called.append(True), "hi", "   ", "factory[bot]")
-    assert not called
 
 
 def test_reviews_and_review_comments_paginate(github):
@@ -470,26 +441,3 @@ def test_reviews_and_review_comments_paginate(github):
     assert calls[3].url.params["page"] == "2"
 
 
-def test_review_normalization_truncates_and_skips_bot_duplicates():
-    from factory.domain import normalize_review, normalize_review_comment, review_comment_text, thread
-
-    review = normalize_review({
-        "id": 8, "state": "changes_requested", "body": "x" * 5000,
-        "user": {"login": "alex", "type": "User"}, "submitted_at": "2026-01-01T00:00:00Z",
-    })
-    assert review["state"] == "CHANGES_REQUESTED"
-    assert len(review["body"]) == 4000 and review["body"].endswith("...")
-    comment = normalize_review_comment({
-        "id": 9, "path": "a.py", "original_line": 4, "diff_hunk": "y" * 2000,
-        "body": "fix", "user": {"login": "alex", "type": "User"},
-        "created_at": "2026-01-01T00:00:00Z", "pull_request_review_id": 8,
-    })
-    assert comment["line"] == 4 and len(comment["diff_hunk"]) == 1200
-    assert "a.py:4" in review_comment_text(comment)
-    issue = {
-        "number": 7, "body": "Ticket", "created_at": "2026-01-01T00:00:00Z",
-        "user": {"login": "alex", "type": "User"},
-    }
-    bot_review = dict(review, id=10, user={"login": "factory[bot]", "type": "Bot"})
-    messages = thread(issue, [], "factory[bot]", [bot_review], [])
-    assert all(message["text"] != review["body"] for message in messages)

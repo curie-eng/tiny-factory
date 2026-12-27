@@ -11,9 +11,6 @@ from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 
-from playwright.sync_api import expect
-from werkzeug.serving import make_server
-
 from test_publish import Fake
 
 
@@ -256,6 +253,8 @@ EvalCluster = SyntheticCluster
 
 @contextmanager
 def serve(node, pool, directory, providers=None, **config):
+    from werkzeug.serving import make_server
+
     from factory.web import create_app
 
     server = make_server("127.0.0.1", 0, None, threaded=True)
@@ -275,6 +274,8 @@ def serve(node, pool, directory, providers=None, **config):
 
 
 def login(browser, origin, name, width, errors, setup=None):
+    from playwright.sync_api import expect
+
     page = browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
     page.set_default_timeout(5000)
     page.on("pageerror", lambda error: errors.append(str(error)))
