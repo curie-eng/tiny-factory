@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 concurrency:
   group: check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -16,6 +17,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -36,4 +41,8 @@ jobs:
         if: steps.playwright-cache.outputs.cache-hit != 'true'
       - run: python3 -m playwright install-deps chromium-headless-shell
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-      - run: python3 -m pytest -q
+      - uses: TheConnMan/sfci@v1
+        with:
+          language: python
+          pytest-args: '-q'
+          hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
