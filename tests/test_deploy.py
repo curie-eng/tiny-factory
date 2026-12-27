@@ -405,8 +405,21 @@ def test_ci_runs_size_boundaries_and_full_suite():
     workflow = (ROOT / ".github/workflows/check.yml").read_text(encoding="utf-8")
     for expected in ("python3 deploy/check-size.py", "python3 deploy/check-boundaries.py",
                      "merge_group:", "TheConnMan/sfci@v1", "mode: auto", "language: python",
-                     "pytest-args: -q"):
+                     "pytest-args: -q", "fast-tests:", "browser-tests:", "self-host-tests:",
+                     "-n auto --dist load", "--ignore=tests/test_browser.py",
+                     "--ignore=tests/test_self_host.py", "tests/test_browser.py",
+                     "tests/test_self_host.py", "needs: [fast-tests, browser-tests, self-host-tests]"):
         assert expected in workflow
+    jobs = workflow.split("\njobs:\n", 1)[1]
+    fast, rest = jobs.split("\n  browser-tests:\n", 1)
+    browser, rest = rest.split("\n  self-host-tests:\n", 1)
+    self_host, aggregator = rest.split("\n  test:\n", 1)
+    assert "playwright" not in fast.lower()
+    assert "playwright" in browser.lower()
+    assert "playwright" in self_host.lower()
+    assert "pytest-args: -q tests/test_self_host.py" in self_host
+    assert "-n auto" not in self_host
+    assert "needs: [fast-tests, browser-tests, self-host-tests]" in aggregator
 
 
 

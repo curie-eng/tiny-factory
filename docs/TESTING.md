@@ -15,7 +15,7 @@ node --check web/static/app.js && node --check web/static/mode.js
 python3 -m pytest -q
 ```
 
-The [workflow](../.github/workflows/check.yml) runs on pushes and pull requests. Missing Chromium or PostgreSQL tooling should fail the job. Run an individual file with `python3 -m pytest -q tests/test_recovery.py`.
+The [workflow](../.github/workflows/check.yml) runs on pushes and pull requests as three parallel jobs: fast tests with `pytest-xdist`, browser tests with a shared Chromium per worker, and sequential self-host tests. A final `test` job requires all three. Missing Chromium or PostgreSQL tooling should fail the job. Run an individual file with `python3 -m pytest -q tests/test_recovery.py`.
 
 1. [Browser](../tests/test_browser.py) drives real Chromium, two web servers, the engine and PostgreSQL. A desktop login, keyboard navigation, saved theme, follow-up, live phone update, viewer restrictions and sign-out must agree. A mobile merge must reject a changed head and accept a fresh approval. The tracker is simulated. A narrow viewport checks horizontal overflow, not every phone browser or visual detail.
 2. [Engine](../tests/test_engine.py) races actions, runs a scripted subprocess through the HTTP gate and uses a local Git repository. It checks that a replaced worker cannot submit a result, that only one competing merge wins and that approvals expire when the reviewed commit changes. [Publication](../tests/test_publish.py) checks preservation of edits. [Gate](../tests/test_gate.py) covers worker requests. [Web](../tests/test_web.py) covers sessions, roles and request validation. [Integrations](../tests/test_integrations.py) use synthetic provider traffic.
@@ -76,7 +76,7 @@ Run the full authoritative suite with:
 python3 -m pytest -q
 ```
 
-The existing GitHub Actions Check workflow runs the full suite on Python 3.12, discovers these integration cases and still enforces the size and boundary checks. It is unchanged.
+The existing GitHub Actions Check workflow runs the full suite on Python 3.12, discovers these integration cases and still enforces the size and boundary checks. Fast and browser jobs pass `-n auto --dist load`; self-host stays sequential.
 
 ### Manual self-test image acceptance
 

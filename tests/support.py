@@ -4,9 +4,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import os
+import subprocess
 import sys
-from contextlib import contextmanager
+import tempfile
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
@@ -276,7 +279,8 @@ def serve(node, pool, directory, providers=None, **config):
 def login(browser, origin, name, width, errors, setup=None):
     from playwright.sync_api import expect
 
-    page = browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
+    context = browser.new_context(viewport={"width": width, "height": 800}, color_scheme="dark")
+    page = context.new_page()
     page.set_default_timeout(5000)
     page.on("pageerror", lambda error: errors.append(str(error)))
     if setup:
@@ -294,6 +298,53 @@ def login(browser, origin, name, width, errors, setup=None):
 
 def fits(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def invoke_worker(env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Run worker.main business logic in-process with isolated env and stdio."""
+    from factory import worker
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    saved = os.environ.copy()
+    code = 1
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        worker._STOP = 0
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            internal = os.environ.get("TF_INTERNAL", "").strip()
+            grant = os.environ.pop("TF_GRANT", "").strip()
+            if not internal or not grant:
+                print("TF_INTERNAL and TF_GRANT must be set", file=sys.stderr)
+                code = 1
+            else:
+                client = worker.Client(internal, grant)
+                explicit_work = os.environ.get("TF_WORK_DIR", "").strip()
+                try:
+                    if explicit_work:
+                        Path(explicit_work).mkdir(parents=True, exist_ok=True)
+                        code = worker.execute_task(client, Path(explicit_work))
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="tf-worker-") as tmp:
+                            code = worker.execute_task(client, Path(tmp))
+                except InterruptedError as exc:
+                    client.log("say", str(exc))
+                    code = 128 + (worker._STOP or 15)
+                except Exception as exc:
+                    msg = worker.redact(str(exc), grant)
+                    client.log("say", msg)
+                    try:
+                        client.result("failed", summary=msg)
+                    except Exception:
+                        pass
+                    code = 1
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    return subprocess.CompletedProcess(
+        args=["factory.worker"], returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue()
+    )
 
 
 def seed_tickets(node, tickets):
