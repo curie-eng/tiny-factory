@@ -27,9 +27,15 @@ def _chromium():
 def browser(_chromium):
     existing = list(_chromium.contexts)
     yield _chromium
+    errors = []
     for context in list(_chromium.contexts):
         if context not in existing:
-            context.close()
+            try:
+                context.close()
+            except Exception as exc:
+                errors.append(exc)
+    if errors:
+        raise errors[0]
 
 
 def test_shared_ticket_keyboard_theme_and_phone(system, tmp_path, browser):

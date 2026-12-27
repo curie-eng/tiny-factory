@@ -420,6 +420,24 @@ def test_ci_runs_size_boundaries_and_full_suite():
     assert "pytest-args: -q tests/test_self_host.py" in self_host
     assert "-n auto" not in self_host
     assert "needs: [fast-tests, browser-tests, self-host-tests]" in aggregator
+    assert "if: always()" in aggregator
+    assert aggregator.count("= success") == 3
+    assert 'test "$FAST" = success' in aggregator
+    assert 'test "$BROWSER" = success' in aggregator
+    assert 'test "$SELF_HOST" = success' in aggregator
+    assert "needs.fast-tests.result" in aggregator
+    assert "needs.browser-tests.result" in aggregator
+    assert "needs.self-host-tests.result" in aggregator
+
+    def job_value(section, key):
+        match = re.search(rf"{re.escape(key)}:\s*(\S+)", section)
+        assert match, f"{key} missing"
+        return match.group(1)
+
+    prefixes = {job_value(s, "cache-key-prefix") for s in (fast, browser, self_host)}
+    graphs = {job_value(s, "graph-path") for s in (fast, browser, self_host)}
+    assert len(prefixes) == 3
+    assert len(graphs) == 3
 
 
 

@@ -6,9 +6,11 @@ import hashlib
 import hmac
 import io
 import os
+import signal
 import subprocess
 import sys
-import tempfile
+import threading
+import time
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from threading import Thread
@@ -300,46 +302,70 @@ def fits(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
-def invoke_worker(env: dict[str, str]) -> subprocess.CompletedProcess:
-    """Run worker.main business logic in-process with isolated env and stdio."""
+class _WorkerTimeout(BaseException):
+    """Raised by the SIGALRM handler; a BaseException so worker.main cannot swallow it."""
+
+
+def invoke_worker(env: dict[str, str], timeout: float = 30) -> subprocess.CompletedProcess:
+    """Run worker.main() in-process with isolated env, stdio, signals and a timeout."""
     from factory import worker
 
     stdout = io.StringIO()
     stderr = io.StringIO()
     saved = os.environ.copy()
+    saved_stop = worker._STOP
     code = 1
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    saved_handlers: dict[int, object] = {}
+    prev_timer = (0.0, 0.0)
+    timer_started = 0.0
     try:
         os.environ.clear()
         os.environ.update(env)
         worker._STOP = 0
-        with redirect_stdout(stdout), redirect_stderr(stderr):
-            internal = os.environ.get("TF_INTERNAL", "").strip()
-            grant = os.environ.pop("TF_GRANT", "").strip()
-            if not internal or not grant:
-                print("TF_INTERNAL and TF_GRANT must be set", file=sys.stderr)
-                code = 1
-            else:
-                client = worker.Client(internal, grant)
-                explicit_work = os.environ.get("TF_WORK_DIR", "").strip()
+        if in_main_thread:
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
+                saved_handlers[signum] = signal.getsignal(signum)
+            prev_timer = signal.getitimer(signal.ITIMER_REAL)
+
+            def _on_alarm(signum, frame):
+                raise _WorkerTimeout
+
+            signal.signal(signal.SIGALRM, _on_alarm)
+            timer_started = time.monotonic()
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+        try:
+            with redirect_stdout(stdout), redirect_stderr(stderr):
                 try:
-                    if explicit_work:
-                        Path(explicit_work).mkdir(parents=True, exist_ok=True)
-                        code = worker.execute_task(client, Path(explicit_work))
+                    code = worker.main()
+                except SystemExit as exc:
+                    if exc.code is None:
+                        code = 0
+                    elif isinstance(exc.code, int):
+                        code = exc.code
                     else:
-                        with tempfile.TemporaryDirectory(prefix="tf-worker-") as tmp:
-                            code = worker.execute_task(client, Path(tmp))
-                except InterruptedError as exc:
-                    client.log("say", str(exc))
-                    code = 128 + (worker._STOP or 15)
-                except Exception as exc:
-                    msg = worker.redact(str(exc), grant)
-                    client.log("say", msg)
-                    try:
-                        client.result("failed", summary=msg)
-                    except Exception:
-                        pass
-                    code = 1
+                        print(exc.code, file=sys.stderr)
+                        code = 1
+        except _WorkerTimeout:
+            raise subprocess.TimeoutExpired("factory.worker", timeout) from None
     finally:
+        if in_main_thread and saved_handlers:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            except (OSError, ValueError):
+                pass
+            for signum, handler in saved_handlers.items():
+                try:
+                    signal.signal(signum, handler)
+                except (OSError, ValueError):
+                    pass
+            if prev_timer[0] > 0:
+                remaining = max(prev_timer[0] - (time.monotonic() - timer_started), 0.001)
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, remaining, prev_timer[1])
+                except (OSError, ValueError):
+                    pass
+        worker._STOP = saved_stop
         os.environ.clear()
         os.environ.update(saved)
     return subprocess.CompletedProcess(

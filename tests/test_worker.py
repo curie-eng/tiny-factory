@@ -520,7 +520,7 @@ printf '%s\\n' '{{"type":"step_finish","part":{{"reason":"stop"}}}}'
 
 
 
-def test_task_timeouts_override_env_and_are_enforced(tmp_path, monkeypatch):
+def test_task_timeouts_override_env_and_are_enforced(tmp_path):
     from factory import worker
 
     seen = []
@@ -532,11 +532,11 @@ def test_task_timeouts_override_env_and_are_enforced(tmp_path, monkeypatch):
             on_line(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
         return 0, "", ""
 
-    monkeypatch.setattr(worker, "run_process", fake_run)
-    client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
-    worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", timeout_s=12.5)
-    assert seen[-1] == 12.5
-    monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(worker, "run_process", fake_run)
+        client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
+        worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", timeout_s=12.5)
+        assert seen[-1] == 12.5
     archive = make_tar_gz([("README.md", "# Demo\n", "file")])
     srv = FakeServer(base_task(kind="check", check="sleep 5", check_timeout=0.2), archive)
     try:
