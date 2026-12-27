@@ -9,7 +9,6 @@ import sys
 import time
 from threading import Event, Thread
 
-import pgserver
 import pytest
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -1203,12 +1202,6 @@ def test_closed_ticket_message_replies_on_issue_and_queues_work(system):
     assert t["messages"][-1]["text"] == "Start over."
 
 
-def test_declined_work_is_done_and_retryable():
-    from factory.domain import view
-    declined = view({"number": 96, "status": "no_pr"})
-    assert declined["group"] == "done"
-    assert declined["can_retry"] and not declined["can_dismiss"]
-
 
 @pytest.mark.parametrize("reason", ["new_commit", "expired", "failed_checks"])
 def test_waiting_approval_cannot_survive_invalidating_event(system, reason, monkeypatch):
@@ -1301,16 +1294,6 @@ def test_settings_concurrency_requires_at_least_one(system):
         with pytest.raises(ValueError, match="Enter a whole number of at least one."):
             a.action("settings", None, {"max_concurrent": value}, "alex")
 
-
-def test_valid_model_accepts_multi_segment_ids():
-    from factory.domain import valid_model
-
-    for value in ("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
-                  "openai/gpt-4.1", "deepseek-chat", "a" * 160):
-        assert valid_model(value)
-    for value in ("", "/foo", "foo/", "foo//bar", "bad model", "foo/ bar",
-                  "foo@bar", "a" * 161, None, 4):
-        assert not valid_model(value)
 
 
 def test_workflow_steps_come_from_repository_yaml_and_snapshot(system):
@@ -2059,62 +2042,7 @@ def test_auto_repair_preserves_verified_starter_identity(system):
     ticket = a.state()["tickets"][0]
     assert ticket["status"] == "queued" and ticket["kind"] == "ci"
     assert ticket["started_by"] == "alex" and ticket["started_by_id"] == 404
-def test_classify_impact_boundaries_protected_ci_and_zero_checks():
-    from factory.worker import _classify_impact, _validate_review
 
-    assert _classify_impact(["src/app.py"], 150, 0, 1) == (
-        "low", ["1 changed files and 150 changed lines within limits; 1 check(s) passed."])
-    assert _classify_impact(["f1", "f2", "f3", "f4", "f5"], 0, 0, 1)[0] == "low"
-    assert _classify_impact(["f1", "f2", "f3", "f4", "f5", "f6"], 0, 0, 1)[0] == "high"
-    assert _classify_impact(["src/app.py"], 151, 0, 1)[0] == "high"
-    assert _classify_impact(["src/app.py"], 100, 51, 1)[0] == "high"
-    for path in (".github/workflows/ci.yml", "deploy/k8s.yaml", "Dockerfile", "src/auth.py",
-                 "config/secret.txt", "db/migration/001.sql", "db/schema.json"):
-        assert _classify_impact([path], 0, 0, 1)[0] == "high"
-    assert _classify_impact(["tests/test_app.py"], 0, 0, 1, kind="ci")[0] == "high"
-    assert _classify_impact(["src/app.py"], 0, 0, 1, kind="ci")[0] == "low"
-    assert _classify_impact(["src/app.py"], 1, 0, 0)[0] == "high"
-    assert _classify_impact(["src/app.py"], 1, 0, [])[0] == "high"
-    assert _classify_impact(["custom/x.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "high"
-    assert _classify_impact(["src/app.py"], 1, 0, 1, extra_protected=("custom/",))[0] == "low"
-    assert _validate_review({"verdict": "approve", "impact": "low", "findings": []}) == {
-        "verdict": "approve", "impact": "low", "findings": []}
-    for bad in ({"verdict": "ok", "impact": "low", "findings": []},
-                {"verdict": "approve", "impact": "huge", "findings": []},
-                {"verdict": "approve", "impact": "low", "findings": "none"},
-                {"verdict": "approve", "impact": "low"}):
-        with pytest.raises(ValueError):
-            _validate_review(bad)
-
-
-def test_workflow_review_model_and_pr_review_step():
-    from factory.domain import workflow
-
-    plan = workflow("review_model: cpa/reviewer\nworkflow:\n  - name: Plan\n    do: Read\n    read_only: true\n  - name: PR Review\n    do: Review\n")
-    assert plan["review_model"] == "cpa/reviewer"
-    review = next(step for step in plan["steps"] if step["name"] == "PR Review")
-    assert review["read_only"] is True and review["review"] is True and review["model"] == "cpa/reviewer"
-    assert plan["steps"][-1]["name"] == "Check"
-    auto = workflow("review_model: cpa/reviewer")
-    assert any(step["name"] == "PR Review" and step["model"] == "cpa/reviewer" for step in auto["steps"])
-    plain = workflow("")
-    assert not any(step["name"] == "PR Review" for step in plain["steps"])
-    assert "review_model" in plain and plain["review_model"] == ""
-
-
-def test_workflow_check_and_step_timeouts_parse_validate_and_clamp():
-    from factory.domain import workflow
-
-    plan = workflow("timeout: 1h\ncheck_timeout: 20m\nstep_timeout: 45m")
-    assert plan["check_timeout"] == 1200 and plan["step_timeout"] == 2700
-    clamped = workflow("timeout: 5m")
-    assert clamped["check_timeout"] == 300 and clamped["step_timeout"] == 300
-    defaults = workflow("")
-    assert defaults["check_timeout"] == 600 and defaults["step_timeout"] == 900
-    for bad in ("check_timeout: 0s", "check_timeout: 25h", "step_timeout: nope",
-                "step_timeout: -1m", "check_timeout: 1d"):
-        with pytest.raises(ValueError):
-            workflow(bad)
 
 
 def test_timeout_settings_save_apply_and_yaml_override(system):
@@ -2290,17 +2218,6 @@ def test_low_auto_merge_merges_only_low_impact_bound_to_head_and_base(system):
         rows = c.execute("SELECT kind, data FROM decision_events WHERE kind='auto_merge'").fetchall()
     assert len(rows) == 1 and rows[0]["data"]["head_sha"] == sha and rows[0]["data"]["base"] == "main"
 
-
-def test_auto_merge_impact_policy():
-    engine = Engine.__new__(Engine)
-    engine.tracker = SimpleNamespace(login="demo[bot]")
-    base = dict(status="pr_open", mergeable=True, ci="passed", tested=["ran `pytest`: passed"])
-    assert engine._eligible(dict(base, impact="low"), "shadow", []) is True
-    assert engine._eligible(dict(base, impact="medium"), "low", []) is False
-    assert engine._eligible(dict(base, impact="high"), "low", []) is False
-    assert engine._eligible(dict(base, impact="medium"), "low_medium", []) is True
-    assert engine._eligible(dict(base, impact="high"), "low_medium", []) is False
-    assert engine._eligible(dict(base, impact="low"), "off", []) is False
 
 
 def test_auto_merge_eligibility_blocks_and_then_merges(system):

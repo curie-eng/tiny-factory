@@ -24,16 +24,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
 
-import pgserver
-import psycopg
-from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
-from werkzeug.serving import make_server
-
-from factory.engine import Engine
-from factory.gate import create_gate
-from factory.publish import Publisher
-from factory.store import Store
 from support import EvalCluster, EvalGitHub, issue
 
 WORKER_PATH = Path(__file__).resolve().parent.parent / "factory" / "worker.py"
@@ -647,6 +637,10 @@ class LiveWorkspace:
             ]
 
     def run_worker(self, key):
+        from werkzeug.serving import make_server
+
+        from factory.gate import create_gate
+
         gate = create_gate(self.pool, self.gate_config)
         server = make_server("127.0.0.1", 0, gate, threaded=True)
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -675,6 +669,14 @@ class LiveWorkspace:
 
 @contextmanager
 def live_workspace(pg_server, tmp_path, config, scenario, budget):
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    from factory.engine import Engine
+    from factory.publish import Publisher
+    from factory.store import Store
+
     database = "live_" + uuid.uuid4().hex
     with psycopg.connect(pg_server.get_uri(), autocommit=True) as admin:
         admin.execute(f'CREATE DATABASE "{database}"')
@@ -867,6 +869,8 @@ def main():
     if config is None:
         print(reason, file=sys.stderr)
         return 2
+    import pgserver
+
     out = Path(os.environ.get("TF_LIVE_TRACE_DIR", "tests/fixtures/replays/live"))
     with tempfile.TemporaryDirectory(prefix="tf-live-evals-") as tmp:
         root = Path(tmp)

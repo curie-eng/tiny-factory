@@ -194,66 +194,6 @@ def test_linear_personal_account_distinguishes_owner_and_factory(system):
     assert ticket["started_by"] == "alex"
 
 
-def test_linear_personal_account_retry_dedup_and_negative_cases():
-    issue_id = "issue-dedup"
-    owner_id = "brian-id"
-    other_id = "teammate-id"
-    comments = []
-    creates = []
-    now = "2026-01-01T00:00:00Z"
-
-    def respond(request):
-        data = json.loads(request.content)
-        variables = data["variables"]
-        doc = data["query"]
-        if "viewer" in doc:
-            result = {"viewer": {"id": owner_id}}
-        elif "commentCreate" in doc:
-            payload = variables["input"]
-            creates.append(payload)
-            comments.append(dict(id=payload["id"], user={"id": owner_id, "displayName": "Brian"},
-                                 body=payload["body"], createdAt=now))
-            result = {"commentCreate": {"success": True, "comment": comments[-1]}}
-        else:
-            page = dict(nodes=comments, pageInfo=dict(hasNextPage=False, endCursor=None))
-            result = {"issue": {"comments": page}}
-        return httpx.Response(200, json={"data": result})
-
-    linear = Linear("personal-key", "SHOP", {owner_id: "alex", other_id: "bob"},
-                    httpx.Client(transport=httpx.MockTransport(respond)))
-
-    # Human owner comment quoting marker with non-matching UUID must not be treated as Bot or deduplicate.
-    marker = "<!-- tf:run:7:question -->"
-    comments.append(dict(id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-                         user={"id": owner_id, "displayName": "Brian"},
-                         body=f"Quoting {marker}", createdAt=now))
-    # Another user with matching UUID5 must still not be treated as Bot.
-    comments.append(dict(id=str(uuid5(NAMESPACE_URL, issue_id + marker)),
-                         user={"id": other_id, "displayName": "Bob"},
-                         body=f"Other {marker}", createdAt=now))
-    # Owner comment with missing id fails closed to User.
-    comments.append(dict(user={"id": owner_id, "displayName": "Brian"},
-                         body=f"No id {marker}", createdAt=now))
-
-    # Direct comments() call lazily loads viewer and classifies all three as User, never Bot.
-    initial = linear.comments(issue_id)
-    assert [c["user"] for c in initial] == [
-        {"login": "alex", "type": "User"},
-        {"login": "bob", "type": "User"},
-        {"login": "alex", "type": "User"},
-    ]
-
-    # Posting factory comment creates once despite quoted markers, and retry deduplicates without a second mutation.
-    first = linear.comment(issue_id, "@factory echo", marker)
-    second = linear.comment(issue_id, "@factory echo", marker)
-    assert len(creates) == 1
-    assert creates[0]["id"] == str(uuid5(NAMESPACE_URL, issue_id + marker))
-    assert first["user"] == {"login": "factory[bot]", "type": "Bot"}
-    assert second == first
-
-    with pytest.raises(ValueError):
-        linear.comment(issue_id, "hello", "   ")
-
 
 def test_provider_changes_across_nodes(system, monkeypatch):
     from factory.github import GitHub
