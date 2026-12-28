@@ -5,6 +5,10 @@ repository needs must be baked into the worker image before deployment. Extend
 the published base image `ghcr.io/curie-eng/tiny-factory-worker:<tag>` (built by
 `deploy/agent/Dockerfile`) instead of rebuilding the worker from scratch.
 
+The worker image builds for `linux/amd64` and `linux/arm64`. Docker sets
+`TARGETARCH` automatically (defaulting to `amd64`); unsupported architectures
+fail the build with an explicit error instead of falling back.
+
 ## Base image contract
 
 The base image provides:
