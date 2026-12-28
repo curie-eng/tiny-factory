@@ -400,6 +400,18 @@ def test_tiny_factory_yaml_conditional_browser_checks(tmp_path):
         selected = browser(calls(changed))
         assert selected and "-k " in selected[0]
 
+    docs_calls = calls("docs/WORKFLOWS.md\nREADME.md\ntests/test_deploy.py")
+    assert any("tests/test_deploy.py tests/test_vanilla_deploy.py" in c for c in docs_calls)
+    assert not any("--ignore=tests/test_browser.py" in c for c in docs_calls)
+    assert not any("tests/test_self_host.py" in c for c in docs_calls)
+
+    code_calls = calls("factory/domain.py")
+    assert any("--ignore=tests/test_browser.py --ignore=tests/test_self_host.py" in c for c in code_calls)
+    assert not any("tests/test_self_host.py" in c and "--ignore" not in c for c in code_calls)
+
+    self_host_calls = calls("tests/test_self_host.py")
+    assert any("tests/test_self_host.py" in c and "--ignore" not in c for c in self_host_calls)
+
 
 def test_ci_runs_size_boundaries_and_full_suite():
     workflow = (ROOT / ".github/workflows/check.yml").read_text(encoding="utf-8")
