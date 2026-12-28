@@ -235,6 +235,57 @@ def test_engine_image_declares_version_build_arg_and_env():
     assert steps.index("ARG TF_VERSION=dev") < steps.index("ENV TF_VERSION=${TF_VERSION}")
 
 
+def test_worker_image_selects_opencode_asset_by_target_arch(tmp_path):
+    steps = instructions(ROOT / "deploy/agent/Dockerfile")
+    assert "ARG OPENCODE_VERSION=2.6.7" in steps
+    assert "ARG TARGETARCH=amd64" in steps
+    download = next(
+        step for step in steps
+        if step.startswith("RUN ") and "opencode" in step and "curl" in step
+    )
+    script = download[len("RUN "):]
+    version = next(
+        step.split("=", 1)[1]
+        for step in steps if step.startswith("ARG OPENCODE_VERSION=")
+    )
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    capture = tmp_path / "curl-args"
+    for name, body in {
+        "curl": 'printf "%s\\n" "$*" >> "$CAPTURE"',
+        "tar": "exit 0",
+        "chmod": "exit 0",
+        "rm": "exit 0",
+        "opencode": "exit 0",
+    }.items():
+        path = stubs / name
+        path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def run(arch):
+        if capture.exists():
+            capture.unlink()
+        return subprocess.run(
+            ["sh", "-c", script],
+            env={"PATH": f"{stubs}:{os.environ['PATH']}", "TARGETARCH": arch,
+                 "OPENCODE_VERSION": version, "CAPTURE": str(capture)},
+            capture_output=True, text=True, timeout=10,
+        )
+
+    for arch, asset in (("amd64", "opencode-linux-x64.tar.gz"),
+                        ("arm64", "opencode-linux-arm64.tar.gz")):
+        result = run(arch)
+        assert result.returncode == 0, result.stderr
+        expected = f"https://github.com/anomalyco/opencode/releases/download/v{version}/{asset}"
+        assert expected in capture.read_text(encoding="utf-8")
+    rejected = run("riscv64")
+    assert rejected.returncode != 0
+    assert "Unsupported TARGETARCH: riscv64" in rejected.stderr
+    assert not capture.exists()
+    assert steps[-1] == 'ENTRYPOINT ["python3", "/app/factory/worker.py"]'
+    assert "USER agent" in steps
+
+
 def test_docs_layout_and_local_markdown_links_resolve():
     guides = ("ARCHITECTURE.md", "DEPLOYMENT.md", "NORTH_STAR.md", "TESTING.md", "WORKERS.md")
     assert sorted(path.name for path in ROOT.glob("*.md")) == ["README.md"]
