@@ -33,7 +33,7 @@ def test_opencode_timeout_default_override_and_deadline_cap(tmp_path, monkeypatc
 
     seen = []
 
-    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None):
+    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None, should_finish=None, idle_grace_s=None):
         seen.append(timeout_s)
         if on_line:
             on_line(json.dumps({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build"})}}))
@@ -80,7 +80,7 @@ def test_call_opencode_retries_invalid_enum_once_then_fails(tmp_path, monkeypatc
     }[key]
     prompts, replies = [], []
 
-    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None):
+    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None, should_finish=None, idle_grace_s=None):
         prompts.append(cmd[-1])
         value = replies.pop(0)
         if on_line:
