@@ -2885,3 +2885,32 @@ def test_sync_label_and_cancel_failures_are_logged_and_counted(system, caplog, m
     with a.store.lock(50) as c:
         assert a.store.ticket(c, 50)["sync_error_count"] == 2
     assert any("ticket 50" in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records)
+
+
+def test_review_lessons_persist_dedupe_promote_and_dismiss(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("new\n")},
+                  review={"verdict": "approve", "findings": [], "lessons": ["  Keep   tests focused ", "", "Keep tests focused"]})
+    lessons = a.lessons()
+    assert len(lessons) == 1
+    lesson = lessons[0]
+    assert lesson["source"] == "review" and lesson["ticket"] == 7 and lesson["status"] == "pending"
+    assert lesson["text"] == "Keep tests focused" and lesson["target_step"] == ""
+    manual = a.create_lesson({"text": "Use  explicit errors", "ticket": "7", "target_step": "PR Review"}, "alex")
+    assert manual["source"] == "manual" and manual["ticket"] == 7 and manual["target_step"] == "PR Review"
+    with pytest.raises(ValueError):
+        a.create_lesson({"text": " keep TESTS focused "}, "alex")
+    updated = a.update_lesson(manual["id"], {"text": "Use explicit errors", "target_step": "Implement"}, "alex")
+    assert updated["text"] == "Use explicit errors" and updated["target_step"] == "Implement"
+    calls = []
+    repo.create_issue = lambda title, body, labels, marker: calls.append((title, body, labels, marker)) or dict(
+        number=55, html_url="https://test/55", title=title, body=body, labels=labels)
+    promoted = a.promote_lesson(manual["id"], "alex")
+    assert promoted["status"] == "promoted" and promoted["issue_number"] == 55
+    assert promoted["issue_url"] == "https://test/55"
+    assert "tiny-factory.yaml" in calls[0][1] and "tf:lesson:" in calls[0][3]
+    assert a.promote_lesson(manual["id"], "alex") == promoted and len(calls) == 1
+    dismissed = a.update_lesson(lesson["id"], {"status": "dismissed"}, "alex")
+    assert dismissed["status"] == "dismissed"

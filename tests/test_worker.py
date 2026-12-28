@@ -2019,3 +2019,13 @@ def test_review_diff_truncation_reports_omitted_utf8_bytes(tmp_path):
     notice = prompt.split("[Diff truncated: ", 1)[1]
     assert notice.startswith(f"{expected} bytes omitted")
     assert "big.txt" in notice
+
+
+def test_validate_review_optional_lessons_normalizes_and_bounds():
+    from factory.worker import _validate_review
+    out = _validate_review({"verdict": "approve", "impact": "low", "findings": [" x "],
+                            "lessons": ["  keep   it ", " ", "x" * 300, "a", "b", "c", "d", "e"]})
+    assert out["lessons"] == ["keep it", "x" * 240, "a", "b", "c"]
+    assert "lessons" not in _validate_review({"verdict": "approve", "impact": "low", "findings": []})
+    with pytest.raises(ValueError):
+        _validate_review({"verdict": "approve", "impact": "low", "findings": [], "lessons": "x"})

@@ -820,7 +820,7 @@ def test_mcp_tools_roles_and_audit(web, tmp_path):
     assert note.status_code == 202
     tools = rpc("tf_viewer", "tools/list").json["result"]["tools"]
     assert {t["name"] for t in tools} == {"get_state", "get_ticket", "get_output", "get_settings",
-                                          "ticket_action", "factory_control", "update_settings", "eval_action"}
+                                          "ticket_action", "factory_control", "update_settings", "eval_action", "lesson_action"}
     assert all(t["inputSchema"]["type"] == "object" for t in tools)
     engine.state.return_value = {"tickets": [{"number": 8, "status": "pr_open"}, {"number": 9, "status": "failed"}], "now": 123}
     state = text(call("tf_viewer", "get_state", {"status": "failed"}))
@@ -1016,3 +1016,32 @@ def test_eval_case_and_suite_roles_and_mcp(web, tmp_path):
     assert json.loads(ok.json["result"]["content"][0]["text"])["suite"]["id"] == 1
     ok = call("tf_viewer", {"action": "get_suite", "id": 1})
     assert json.loads(ok.json["result"]["content"][0]["text"])["suite"]["id"] == 1
+
+
+def test_lessons_rest_and_mcp_roles(web, tmp_path):
+    _, node, engine, pool, config = web
+    (tmp_path / "api-tokens").write_text("mem:member:tf_member\nview:viewer:tf_viewer\n")
+    engine.lessons.return_value = [{"id": 1, "text": "L", "status": "pending"}]
+    engine.create_lesson.return_value = {"id": 2, "text": "M", "status": "pending"}
+    engine.update_lesson.return_value = {"id": 2, "text": "M", "status": "dismissed"}
+    engine.promote_lesson.return_value = {"id": 2, "status": "promoted", "issue_number": 5, "issue_url": "u"}
+    member, viewer = node(), node()
+    mc, vc = login(member, "write"), login(viewer, "read")
+    assert viewer.get("/api/lessons").json["lessons"][0]["id"] == 1
+    assert viewer.post("/api/lessons", headers=ORIGIN, data={"csrf": vc, "text": "V"}).status_code == 403
+    response = member.post("/api/lessons", headers=ORIGIN, data={"csrf": mc, "text": "M"})
+    assert response.status_code == 200 and response.json["lesson"]["id"] == 2
+    response = member.patch("/api/lessons/2", headers=ORIGIN, data={"csrf": mc, "status": "dismissed"})
+    assert response.status_code == 200 and response.json["lesson"]["status"] == "dismissed"
+    response = member.post("/api/lessons/2/promote", headers=ORIGIN, data={"csrf": mc})
+    assert response.status_code == 200 and response.json["lesson"]["status"] == "promoted"
+    client = node()
+    def call(token, arguments):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "lesson_action", "arguments": arguments}}
+        return client.post("/mcp", json=payload, headers={"Authorization": "Bearer " + token})
+    assert call("tf_viewer", {"action": "create", "text": "X"}).json["error"]["code"] == -32601
+    listed = json.loads(call("tf_viewer", {"action": "list"}).json["result"]["content"][0]["text"])
+    assert listed["lessons"][0]["id"] == 1
+    promoted = json.loads(call("tf_member", {"action": "promote", "id": 2}).json["result"]["content"][0]["text"])
+    assert promoted["lesson"]["status"] == "promoted"

@@ -120,6 +120,7 @@ MCP_TOOLS = {
     "ticket_action": {"action": {"type": "string", "enum": sorted(TICKET_ACTIONS)}},
     "factory_control": {"action": {"type": "string", "enum": ["pause", "resume"]}},
     "eval_action": {"action": {"type": "string", "enum": ["create_case", "update_case", "create_suite", "get_suite"]}},
+    "lesson_action": {"action": {"type": "string", "enum": ["list", "create", "dismiss", "promote"]}},
 }
 def error(status, message, fields=None):
     return jsonify(ok=False, error=message, fields=fields or {}), status
@@ -526,6 +527,20 @@ def create_app(engine, db, config, providers=None):
     def eval_suite_get(suite_id):
         return eval_ok(lambda: engine.eval_suite_results(suite_id), status=404)
 
+    @app.route("/api/lessons", methods=["GET", "POST"])
+    def lessons():
+        if request.method == "GET":
+            return jsonify(ok=True, lessons=engine.lessons())
+        return eval_ok(lambda: {"lesson": engine.create_lesson(eval_body(), g.user["login"])})
+
+    @app.patch("/api/lessons/<int:lesson_id>")
+    def lesson_update(lesson_id):
+        return eval_ok(lambda: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])})
+
+    @app.post("/api/lessons/<int:lesson_id>/promote")
+    def lesson_promote(lesson_id):
+        return eval_ok(lambda: {"lesson": engine.promote_lesson(lesson_id, g.user["login"])})
+
     @app.route("/api/tokens", methods=["GET", "POST"])
     def tokens():
         if request.method in ("POST", "PATCH"):
@@ -650,6 +665,15 @@ def create_app(engine, db, config, providers=None):
                 "get_suite": ("viewer", lambda: engine.eval_suite_results(number(args.get("id", args.get("suite_id"))))),
             }
             if cmd not in ops: raise ValueError("Invalid eval action.")
+            _require_role(role, ops[cmd][0])
+            return dict(ok=True, **ops[cmd][1]())
+        elif name == "lesson_action":
+            cmd, lid = str(args.get("action") or "").replace("-", "_"), number(args.get("id", args.get("lesson_id")))
+            ops = {"list": ("viewer", lambda: {"lessons": engine.lessons()}),
+                   "create": ("member", lambda: {"lesson": engine.create_lesson(args, g.user["login"])}),
+                   "dismiss": ("member", lambda: {"lesson": engine.update_lesson(lid, dict(args, status="dismissed"), g.user["login"])}),
+                   "promote": ("member", lambda: {"lesson": engine.promote_lesson(lid, g.user["login"])})}
+            if cmd not in ops: raise ValueError("Invalid lesson action.")
             _require_role(role, ops[cmd][0])
             return dict(ok=True, **ops[cmd][1]())
         elif name == "factory_control":
