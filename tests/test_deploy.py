@@ -236,7 +236,7 @@ def test_engine_image_declares_version_build_arg_and_env():
 
 
 def test_docs_layout_and_local_markdown_links_resolve():
-    guides = ("ARCHITECTURE.md", "DEPLOYMENT.md", "NORTH_STAR.md", "TESTING.md", "WORKERS.md")
+    guides = ("ARCHITECTURE.md", "DEPLOYMENT.md", "NORTH_STAR.md", "TESTING.md", "WORKERS.md", "WORKFLOWS.md")
     assert sorted(path.name for path in ROOT.glob("*.md")) == ["README.md"]
     for name in guides:
         assert (ROOT / "docs" / name).is_file()

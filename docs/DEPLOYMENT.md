@@ -2,6 +2,78 @@
 
 Use a dedicated namespace, an empty PostgreSQL 16 database owned by the app role, a registry the nodes can pull from and a Kubernetes network plugin that enforces NetworkPolicy. Use Linux amd64 workers. Keep TLS on the browser and webhook routes. Provide a private, authenticated database connection and a model endpoint compatible with the configured model. The manifest supplies neither ingress nor PostgreSQL.
 
+## Local K3s laptop quickstart
+
+Use this path for a single-node K3s cluster on a laptop with one repository. Published release images are currently `linux/amd64` only, so use an amd64 laptop or an amd64 K3s node until multi-arch builds ship. Keep the cluster private and assume K3s is already installed with NetworkPolicy enforcement, its bundled Traefik ingress and local-path storage.
+
+1. Set the release and environment, then create the namespace. Replace the tag, repository, GitHub login and host with your values. `TF_ALLOWED_LOGINS` is the allowlist and seeds Admin People. Add `127.0.0.1 factory.localhost` to `/etc/hosts` if your resolver does not send `*.localhost` to loopback.
+
+```sh
+export RELEASE_TAG=<tag>
+git clone --branch "$RELEASE_TAG" --depth 1 https://github.com/curie-eng/tiny-factory.git
+cd tiny-factory
+export KUBECTL_CONTEXT=default NAMESPACE=tiny-factory
+export TF_REPO=your-org/your-repo TF_ALLOWED_LOGINS=your-github-login
+export TF_ORIGINS=https://factory.localhost TF_PUBLIC_URL=https://factory.localhost
+export IMAGE="ghcr.io/curie-eng/tiny-factory-engine:$RELEASE_TAG"
+export AGENT_IMAGE="ghcr.io/curie-eng/tiny-factory-worker:$RELEASE_TAG"
+kubectl --context "$KUBECTL_CONTEXT" create namespace "$NAMESPACE"
+```
+
+2. Start the in-cluster PostgreSQL 16 database. Apply the StatefulSet and Service from [In-cluster PostgreSQL 16](#in-cluster-postgresql-16) after creating its password Secret, then wait for it. The same password goes into the factory `database-url` Secret in the next step.
+
+```sh
+export PG_PASSWORD=$(openssl rand -hex 24)
+kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" create secret generic factory-postgres \
+  --from-literal=password="$PG_PASSWORD"
+# Apply the StatefulSet and Service from the In-cluster PostgreSQL 16 section.
+kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" rollout status statefulset/factory-postgres --timeout=180s
+```
+
+3. Create the three required Secret files outside the checkout and create Secret `factory`. The in-cluster example uses `sslmode=disable`; `admin-login` uses `username:password`; `worker-secret` is random hex. Configure Model in Admin later, so no `model-key` file is needed.
+
+```sh
+umask 077
+SECRET_DIR=$(mktemp -d)
+openssl rand -hex 32 > "$SECRET_DIR/worker-secret"
+printf '%s' "postgresql://factory:$PG_PASSWORD@factory-postgres.$NAMESPACE.svc:5432/factory?sslmode=disable" > "$SECRET_DIR/database-url"
+read -rsp "Admin username:password: " admin_login
+printf '\n'
+printf '%s' "$admin_login" > "$SECRET_DIR/admin-login"
+unset admin_login
+kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" create secret generic factory \
+  --from-file="${SECRET_DIR:?}/"
+```
+
+4. Apply the labeled private HTTPS proxy from [HTTPS proxy](#https-proxy): the `factory-web-proxy` ConfigMap, the Deployment whose pod carries `factory-access: web`, and its `ClusterIP` Service. Keep the proxy Service private and route HTTPS to it through K3s Traefik with a local certificate for `factory.localhost`; only the same-namespace proxy labeled `factory-access=web` can reach `factory:8080`. Create TLS Secret `factory-tls` from a locally trusted certificate, then apply the Ingress.
+
+```sh
+kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" create secret tls factory-tls \
+  --cert=local.crt --key=local.key
+kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" apply -f - <<'YAML'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: factory-web
+spec:
+  ingressClassName: traefik
+  tls: [{hosts: [factory.localhost], secretName: factory-tls}]
+  rules: [{host: factory.localhost, http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: factory-web-proxy, port: {number: 80}}}}]}}]
+YAML
+```
+
+5. Deploy the published release images with `deploy/ship.sh`, check both engine Pods and verify readiness. `/ready` returns plain `ok`; after sign-in, `/api/state` reports `missing_setup=[tickets, code, model]` on a disconnected boot, which means the app is ready for Admin setup.
+
+```sh
+deploy/ship.sh
+kubectl --context "$KUBECTL_CONTEXT" --namespace "$NAMESPACE" get pods -l app=factory -o wide
+curl -fsS "$TF_PUBLIC_URL/ready"
+```
+
+6. Sign in at `$TF_PUBLIC_URL` with the local admin login. Open the sliders at the bottom of the sidebar, then Admin → Connections to configure Code with a GitHub App installed on the one repository and configure Model. Select the start label under Labels that start work, confirm People, save, then apply that label to one new issue and watch the run in the inbox. Edit the default branch's `tiny-factory.yaml` for workflow changes; see [WORKFLOWS.md](WORKFLOWS.md) for the schema and recipes.
+
+To graduate from the laptop, run the same single-node pattern on one EC2 instance or one K3s server with a durable data volume or managed PostgreSQL, the same Secret and worker secret, a stable private HTTPS endpoint and tested backups. Both engine replicas and worker Pods can share that one node for a small installation. One installation still serves one repository, with one default-branch `tiny-factory.yaml`.
+
 ## Try one ticket
 
 Start with a disposable GitHub repository containing a README. The goal is one small pull request that you can inspect and close. Leave Slack, Linear and webhooks for later.
@@ -26,7 +98,7 @@ done
 
 For non-interactive setup, prepare the same three files in a protected directory yourself, for example from your secret manager. Step 2 creates the Secret from `SECRET_DIR` without prompts after the namespace exists.
 
-2. Run the [install from a published release](#install-from-a-published-release) commands below. Replace the example settings, including your GitHub login in `TF_ALLOWED_LOGINS`. Preserve the worker secret in your secret manager before removing the temporary files. Check that both pods are ready and your private HTTPS address returns `ok` at `/ready`. A disconnected factory boots with `missing_setup=[tickets, code, model]` and can be ready for setup; configure Model and Code in Admin.
+2. Run the [install from a published release](#install-from-a-published-release) commands below. Replace the example settings, including your GitHub login in `TF_ALLOWED_LOGINS`. Preserve the worker secret in your secret manager before removing the temporary files. Check that both pods are ready and your private HTTPS address returns plain `ok` at `/ready`. A disconnected factory boots with `missing_setup=[tickets, code, model]` in `/api/state` and can be ready for setup; configure Model and Code in Admin.
 
 ### Connect GitHub and run a ticket
 
@@ -85,7 +157,7 @@ factoryctl get endpointslices -l kubernetes.io/service-name=factory
 ```
 
 3. Route the private HTTPS origin to Service `factory` port 8080 via a proxy pod labeled `factory-access=web` in that namespace. Session cookies require HTTPS. Preserve Origin and allow unbuffered event streams. See [HTTPS proxy](#https-proxy) for a copy-paste example. Agents alone reach 8081. The Service must exist before engine Pods start because they use its injected host address. Allow engine access to DNS, Kubernetes API, PostgreSQL, GitHub, the model and any enabled providers. Agent egress goes only to the gate. Do not add a broader policy that grants other access.
-4. Check both pods are Ready and on distinct nodes if host availability matters. Verify `curl -fsS "$TF_PUBLIC_URL/ready"` returns `ok`. A bare install boots with `missing_setup=[tickets, code, model]`; sign in and configure Model and Code in Admin. With GitHub configured, readiness means a sync has succeeded at least once. Check current sync time separately. Sign in, verify repository, models, spend and people in Admin. Import mode suppresses existing GitHub labels on first sync only. New authorized labels can start immediately. On the disposable repo apply the label to one new issue, verify one Job, one outcome and the expected PR head. Confirm viewer access in a second browser. Keep merges manual.
+4. Check both pods are Ready and on distinct nodes if host availability matters. Verify `curl -fsS "$TF_PUBLIC_URL/ready"` returns plain `ok`. A bare install reports `missing_setup=[tickets, code, model]` in `/api/state`; sign in and configure Model and Code in Admin. With GitHub configured, readiness means a sync has succeeded at least once. Check current sync time separately. Sign in, verify repository, models, spend and people in Admin. Import mode suppresses existing GitHub labels on first sync only. New authorized labels can start immediately. On the disposable repo apply the label to one new issue, verify one Job, one outcome and the expected PR head. Confirm viewer access in a second browser. Keep merges manual.
 5. For webhooks follow [provider setup](#events-and-integrations). Only forward the signed POST paths to 8083 from a separate same-namespace proxy labeled `factory-access=hooks`. The listener starts only with a signing secret. Verify a provider ping, the next sync and rejection of unsigned requests before relying on events.
 
 Return to [Connect GitHub and run a ticket](#connect-github-and-run-a-ticket).
