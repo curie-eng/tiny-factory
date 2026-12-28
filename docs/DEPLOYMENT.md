@@ -402,9 +402,42 @@ Set KUBECTL_CONTEXT, NAMESPACE, IMAGE, AGENT_IMAGE, TF_REPO, TF_ALLOWED_LOGINS a
 
 ## Admin connections
 
-Open Admin and choose Connections. Set up GitHub for the configured repository, then choose GitHub Issues or Linear as the ticket source. Pair each Linear or Slack member ID with an allowed GitHub login. Test connection checks access without saving. Connect stores encrypted settings shared by all replicas. Disconnect overrides mounted defaults and leaves ticket history intact. Revoke credentials at the provider separately.
+Open Admin and choose Connections. Set up GitHub for the configured repository, then choose GitHub Issues, Linear or Jira as the ticket source. Pair each Linear, Jira or Slack member ID with an allowed GitHub login. Test connection checks access without saving. Connect stores encrypted settings shared by all replicas. Disconnect overrides mounted defaults and leaves ticket history intact. Revoke credentials at the provider separately.
 
 Back up the shared `provider-key` separately from PostgreSQL. Without that optional key the factory uses the shared worker secret for encryption. Keep the same key across upgrades and restores. Changing it without re-encrypting the saved settings prevents startup.
+
+Connections offers GitHub Issues, Linear or Jira for Tickets and GitHub or Bitbucket for Code. Configure the provider, choose it in the corresponding list and choose Apply. GitHub Issues reuses the GitHub App under Code. Test connection checks provider access without saving. Connect stores encrypted settings shared by all replicas. Disconnect clears saved settings, overrides mounted defaults, leaves ticket history intact and returns the affected source to GitHub when it was selected. Revoke provider credentials separately.
+
+### API tokens and MCP
+
+Open Admin and find API tokens. Enter a token name, choose viewer, member or admin, and choose Create token. The new token is shown once and begins with `tf_`. Copy it then; the factory stores only its hash in PostgreSQL. Send it as `Authorization: Bearer <token>` to `/mcp` and `/api/*`. Token authentication does not use cookies, CSRF tokens or Origin checks, and token query parameters are rejected. Each token has the permissions of its assigned role. Revoke a saved token from the list to delete it immediately; the action is recorded in the audit history.
+
+For mounted tokens, add an `api-tokens` file to the `factory` Secret with one `name:role:token` entry per line, where role is viewer, member or admin. Mounted tokens appear in the Admin API tokens list by name and role without a mounted label, and their Revoke action cannot remove them. Mounted tokens remain active until you remove the entry from the Secret and restart both replicas. Keep token values out of logs and images.
+
+POST `/mcp` accepts JSON-RPC 2.0 requests. Authenticate with `Authorization: Bearer <token>`; unauthenticated requests and tokens in query parameters are refused. The endpoint implements `initialize`, `tools/list` and `tools/call`; `notifications/*` requests return 202. `tools/call` takes a tool `name` and an `arguments` object. Tools enforce the token role as shown.
+
+| Tool | Required role | Purpose |
+| --- | --- | --- |
+| `get_state` | viewer | Read factory state and tickets, optionally filtered by `status`. |
+| `get_ticket` | viewer | Read one ticket by `number` or `ticket`. |
+| `get_output` | viewer | Read run output for a ticket, optionally after a sequence value. |
+| `get_settings` | admin | Read settings and redacted provider status. |
+| `update_settings` | admin | Update factory settings. |
+| `ticket_action` | member | Run `retry`, `stop`, `merge`, `cancel_merge`, `close`, `reopen`, `answer`, `message`, `fix_conflict`, `run_ci`, `dismiss` or `undo`. |
+| `factory_control` | admin | Pause or resume the factory. |
+| `eval_action` | member for `create_case` and `update_case`, admin for `create_suite`, viewer for `get_suite` | Create or update eval cases, create a suite or read suite results. |
+
+### Jira tickets
+
+Jira Cloud is an optional ticket source alongside GitHub Issues and Linear. In Admin → Connections → Tickets choose Jira and enter Site URL, Project key, Account email, Team members and API token. Site URL must be a Jira Cloud site such as `https://your-site.atlassian.net`; project key is uppercase such as `ENG`; the email and API token belong to the Jira account that reads issues and comments. In Team members add one `member_id=github_login` line per person, where `member_id` is the immutable Jira account ID and the GitHub login is already an allowed person. Choose Test connection to verify the account and project without saving, then Connect. Changing the site URL requires entering a new API token. Disconnect clears saved Jira settings and returns Tickets to GitHub Issues if Jira was selected; ticket history remains.
+
+To preconfigure Jira from the Secret, mount `jira-token`, optionally `jira-users.json` mapping Jira account IDs to GitHub logins, and set `TF_JIRA_URL`, `TF_JIRA_PROJECT` and optionally `TF_JIRA_EMAIL` on the deployment. Mounted Jira settings remain active until saved or disconnected in Admin. For signed refreshes mount `jira-webhook-secret` and register `/hooks/jira` on the hooks listener port 8083 with that secret. Deliveries must carry an `X-Hub-Signature` header with the `sha256=` HMAC-SHA256 signature; a valid delivery requests a fresh read. Restart both replicas after changing Secret values.
+
+### Bitbucket code hosting
+
+Bitbucket Cloud is an optional code host alongside GitHub. In Admin → Connections → Code choose Bitbucket and enter the service account email as Account email and an API token with account read, repository write and pull request write access to the configured `workspace/repository`. The repository comes from `TF_REPO`. Choose Test connection to verify the account identity, repository, main branch and pull request access without saving, then Connect. Disconnect clears saved Bitbucket settings and returns Code to GitHub if Bitbucket was selected; existing tickets remain.
+
+To preconfigure Bitbucket from the Secret, mount `bitbucket-token` and optionally `bitbucket-users.json` mapping Bitbucket account UUIDs to GitHub logins, then set `TF_BITBUCKET_USER` to the service account email or username. Mounted Bitbucket settings remain active until saved or disconnected in Admin. For signed refreshes mount `bitbucket-webhook-secret` and register `/hooks/bitbucket` on the hooks listener port 8083 with that secret. Deliveries must carry an `X-Hub-Signature` header with the `sha256=` HMAC-SHA256 signature and match the configured repository `full_name`; a valid delivery requests a fresh read. Restart both replicas after changing Secret values.
 
 ## GitHub sign-in
 
@@ -426,7 +459,7 @@ To rotate an idle installation, wait for active runs to finish, then open Admin 
 
 In Admin, Workflow shows the active steps from tiny-factory.yaml read-only, with the Check row and raw file. Change steps, setup, check, timeout and step model overrides by editing tiny-factory.yaml in the repository. Admin → Connections → Model sets one default model unless a model provider is configured; each step can override it in tiny-factory.yaml with a model available at the configured endpoint. Running jobs retain their workflow and worker image across compatible rolling upgrades. Use immutable image tags and retain older images until their jobs finish. Changes to the worker protocol require a migration before rollout.
 
-In Connections, choose GitHub or Linear for tickets. Choose one or more start labels per source. Any selected label applied by an approved person can start work, including on existing tickets. Automatic CI and conflict repairs are opt-in and share one attempt per factory PR. The repair gets a fresh run budget and requires the last factory-published revision for tracked runs. An imported app PR can also enter repair when the start label was applied by an authorized user. Merge still requires approval. Dependabot triage needs alerts read permission. Admin shows up to 20 open alerts by severity with the first patched version when available. It never publishes advisory details to tickets or Slack. A mapped Slack user can reply `retry` to a failed run for a fresh attempt under current limits.
+In Connections, choose GitHub Issues, Linear or Jira for tickets. Choose one or more start labels per source. Any selected label applied by an approved person can start work, including on existing tickets. Automatic CI and conflict repairs are opt-in and share one attempt per factory PR. The repair gets a fresh run budget and requires the last factory-published revision for tracked runs. An imported app PR can also enter repair when the start label was applied by an authorized user. Merge still requires approval. Dependabot triage needs alerts read permission. Admin shows up to 20 open alerts by severity with the first patched version when available. It never publishes advisory details to tickets or Slack. A mapped Slack user can reply `retry` to a failed run for a fresh attempt under current limits.
 
 ## Events and integrations
 
@@ -434,9 +467,11 @@ The dedicated listener on port 8083 accepts signed POST requests up to 4 MiB. Li
 
 Linear is optional and adds a single team alongside GitHub issues. Set TF_LINEAR_TEAM to the team key and mount `linear-key` for a dedicated account and `linear-users.json` mapping immutable Linear member UUIDs to allowed GitHub logins. An empty object disables automatic starts from Linear. Add `linear-webhook-secret` and register `/hooks/linear` for issues and comments to enable signed refreshes. Keep the signing key unique to this integration. Restart both replicas after changing secrets.
 
-Existing Linear tickets import without starting work. Apply the configured label as a mapped member for new work. Start follow-up comments with `@factory`. Replies from the inbox use the dedicated Linear account and include the sender's name. Code, PR comments, checks and merges stay on GitHub. The PR includes the Linear identifier and URL. Linear's own GitHub integration controls any automatic issue closure. Use only a team whose issue content is approved for the destination repository.
+Existing Linear tickets import without starting work. Apply the configured label as a mapped member for new work. Start follow-up comments with `@factory`. Replies from the inbox use the dedicated Linear account and include the sender's name. Code hosting, PR comments, checks and merges use the configured Code source, GitHub by default. The PR includes the Linear identifier and URL. Linear's own GitHub integration controls any automatic issue closure. Use only a team whose issue content is approved for the destination repository.
 
 For Slack, configure two-way Slack Socket Mode for one channel (such as `#testing`): set `TF_SLACK_CHANNEL` to the channel name or ID and mount `slack-bot-token` (bot OAuth token), `slack-app-token` (app-level Socket Mode token with `connections:write`) and `slack-users.json` (mapping immutable Slack user IDs to allowed GitHub logins; an empty object disables inbound starts). Grant the Slack app `app_mentions:read`, `channels:history`, `channels:read`, `groups:history`, `groups:read` and `chat:write`, subscribe to `app_mention` and channel/group `message` events, and invite the bot to the configured channel. Mentions from mapped, allowed users create an idempotent GitHub issue and start work. Each run maintains one Block Kit progress message updated in place with `chat.update` on a durable timestamp (inside the mention thread for Slack mentions, or as a channel parent post for GitHub-started runs), showing a compact live step checklist, current activity, questions or outcomes, and ticket, inbox, PR and check links. Edits are coalesced and retried safely across replicas and restarts. Replies in the thread feed the same inbox conversation, and bot or unmapped messages are ignored.
+
+Jira and Bitbucket are optional integrations alongside GitHub, Linear and Slack. Jira uses `/hooks/jira` with `jira-webhook-secret` and the Jira Cloud site, project and account described under [Jira tickets](#jira-tickets). Bitbucket uses `/hooks/bitbucket` with `bitbucket-webhook-secret` and the repository and service account described under [Bitbucket code hosting](#bitbucket-code-hosting). Both routes are served by the signed listener on port 8083; an unconfigured secret returns 404 and an invalid signature returns 403.
 
 ## Recovery
 
