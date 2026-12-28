@@ -4,21 +4,106 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import os
-from contextlib import contextmanager
+import signal
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 
-from playwright.sync_api import expect
-from werkzeug.serving import make_server
-
-from factory.web import create_app
 from test_publish import Fake
 
 
 def b64(text: str) -> str:
     return base64.b64encode(text.encode()).decode()
+
+
+SCRIPTED_OPENCODE = r'''#!__PYTHON__
+import json
+import re
+import sys
+from pathlib import Path
+
+prompt = sys.argv[-1] if len(sys.argv) > 1 else ""
+lower = prompt.lower()
+repo = Path.cwd()
+match = re.search(r"#(\d+): ([^\n]*)", prompt)
+number = match.group(1) if match else "0"
+title = match.group(2) if match else ""
+
+
+def resolve(text):
+    out, buf, side = [], [], 0
+    for line in text.splitlines():
+        head = line.split(" ", 1)[0]
+        if head == "<<<<<<<":
+            buf, side = [], 1
+        elif head == "=======" and side == 1:
+            side = 2
+        elif head == ">>>>>>>":
+            out.extend(x for x in buf if x not in out)
+            buf, side = [], 0
+        else:
+            (out if side == 0 else buf).append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
+def emit(payload):
+    print(json.dumps({"type": "text", "part": {"type": "text", "text": json.dumps(payload)}}))
+    print(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
+
+
+if "pr reviewer in " in lower or "this reviewer response" in lower:
+    emit({"verdict": "approve", "impact": "low", "findings": []})
+elif "planner in " in lower and "implementer in " not in lower:
+    if "scripted: question" in lower:
+        emit({"decision": "question", "summary": "Scripted run asked one question.",
+              "question": f"Should ticket #{number} be handled as requested?"})
+    elif "scripted: no_pr" in lower:
+        emit({"decision": "no_pr", "summary": "Scripted run declined to open a PR.",
+              "reason": "Scripted run declined to open a PR."})
+    else:
+        emit({"decision": "build", "summary": "Scripted plan from Plan.",
+              "plan": "Scripted plan from Plan.", "test_command": ""})
+else:
+    if "scripted: question" in lower:
+        emit({"outcome": "question", "summary": "Scripted run asked one question.",
+              "question": f"Should ticket #{number} be handled as requested?"})
+    elif "scripted: no_pr" in lower:
+        emit({"outcome": "no_pr", "summary": "Scripted run declined to open a PR.",
+              "reason": "Scripted run declined to open a PR."})
+    else:
+        resolved = []
+        for path in sorted(repo.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            if "<<<<<<< " in text and ">>>>>>> " in text:
+                path.write_text(resolve(text), encoding="utf-8")
+                resolved.append(path.relative_to(repo).as_posix())
+        if resolved:
+            emit({"outcome": "pr", "summary": f"Resolved conflicts in {', '.join(resolved)}."})
+        else:
+            mds = sorted(p for p in repo.glob("*.md") if p.is_file() and not p.is_symlink())
+            target = repo / "README.md" if (repo / "README.md").is_file() and not (repo / "README.md").is_symlink() else (mds[0] if mds else repo / "NOTE.md")
+            content = target.read_text(encoding="utf-8") if target.exists() else ""
+            note = f"\nScripted agent run: ticket #{number} ({title}).\n"
+            if not content.endswith(note):
+                target.write_text(content + ("" if not content or content.endswith("\n") else "\n") + note, encoding="utf-8")
+            edited = target.relative_to(repo).as_posix()
+            emit({"outcome": "pr", "summary": f"Scripted edit applied to {edited}."})
+'''
+
+
+def write_scripted_opencode(path: Path) -> Path:
+    path.write_text(SCRIPTED_OPENCODE.replace("__PYTHON__", sys.executable), encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
 def issue(**overrides):
@@ -55,6 +140,7 @@ class SyntheticGitHub(Fake):
         self.issue_rows = [issue()] if issues is None else issues
         self.comment_rows = []
         self.comment_calls = []
+        self.pull_body = None
         self.merge_calls = []
         self.workflow_text = workflow
         self.pr_ci = "passed"
@@ -114,6 +200,7 @@ class SyntheticGitHub(Fake):
     def create_pull(self, branch, base, title, body):
         assert not self.created
         self.branch = branch
+        self.pull_body = body
         self.created = True
         return self.pull()
 
@@ -135,9 +222,6 @@ class SyntheticGitHub(Fake):
     def rerun(self, number, sha):
         assert self.pull()["head"]["sha"] == sha
         self.pr_ci = "running"
-
-    def alerts(self):
-        return []
 
 
 # Backwards-compatible names used by the eval suite.
@@ -174,6 +258,10 @@ EvalCluster = SyntheticCluster
 
 @contextmanager
 def serve(node, pool, directory, providers=None, **config):
+    from werkzeug.serving import make_server
+
+    from factory.web import create_app
+
     server = make_server("127.0.0.1", 0, None, threaded=True)
     origin = f"http://127.0.0.1:{server.server_port}"
     settings = dict(TF_ORIGINS=origin, TF_SECRETS_DIR=str(directory),
@@ -190,10 +278,15 @@ def serve(node, pool, directory, providers=None, **config):
         thread.join(2)
 
 
-def login(browser, origin, name, width, errors):
-    page = browser.new_page(viewport={"width": width, "height": 800}, color_scheme="dark")
+def login(browser, origin, name, width, errors, setup=None):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": 800}, color_scheme="dark")
+    page = context.new_page()
     page.set_default_timeout(5000)
     page.on("pageerror", lambda error: errors.append(str(error)))
+    if setup:
+        setup(page)
     page.goto(origin)
     expect(page).to_have_url(origin + "/login")
     fits(page)
@@ -209,19 +302,93 @@ def fits(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
+class _WorkerTimeout(BaseException):
+    """Raised by the SIGALRM handler; a BaseException so worker.main cannot swallow it."""
+
+
+def invoke_worker(env: dict[str, str], timeout: float = 30) -> subprocess.CompletedProcess:
+    """Run worker.main() in-process with isolated env, stdio, signals and a timeout."""
+    from factory import worker
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    saved = os.environ.copy()
+    saved_stop = worker._STOP
+    code = 1
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    saved_handlers: dict[int, object] = {}
+    prev_timer = (0.0, 0.0)
+    timer_started = 0.0
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        worker._STOP = 0
+        if in_main_thread:
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM):
+                saved_handlers[signum] = signal.getsignal(signum)
+            prev_timer = signal.getitimer(signal.ITIMER_REAL)
+
+            def _on_alarm(signum, frame):
+                raise _WorkerTimeout
+
+            signal.signal(signal.SIGALRM, _on_alarm)
+            timer_started = time.monotonic()
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+        try:
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    code = worker.main()
+                except SystemExit as exc:
+                    if exc.code is None:
+                        code = 0
+                    elif isinstance(exc.code, int):
+                        code = exc.code
+                    else:
+                        print(exc.code, file=sys.stderr)
+                        code = 1
+        except _WorkerTimeout:
+            raise subprocess.TimeoutExpired("factory.worker", timeout) from None
+    finally:
+        if in_main_thread and saved_handlers:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            except (OSError, ValueError):
+                pass
+            for signum, handler in saved_handlers.items():
+                try:
+                    signal.signal(signum, handler)
+                except (OSError, ValueError):
+                    pass
+            if prev_timer[0] > 0:
+                remaining = max(prev_timer[0] - (time.monotonic() - timer_started), 0.001)
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, remaining, prev_timer[1])
+                except (OSError, ValueError):
+                    pass
+        worker._STOP = saved_stop
+        os.environ.clear()
+        os.environ.update(saved)
+    return subprocess.CompletedProcess(
+        args=["factory.worker"], returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue()
+    )
+
+
 def seed_tickets(node, tickets):
     import time
 
     now = int(time.time())
     with node.store.lock(0) as conn:
         for item in tickets:
-            node.store.save(conn, {
+            ticket = {
                 "number": item["number"], "title": item["title"], "body": item.get("body", item["title"]),
                 "created_at": now, "updated_at": item.get("updated_at", now),
                 "status": item.get("status", "stopped"), "started_by": item.get("started_by", "alex"),
                 "run": 0, "messages": [{"at": now, "who": "ticket", "text": item.get("body", item["title"])}],
                 "summary": "", "steps": [],
-            })
+            }
+            if "started_by_id" in item:
+                ticket["started_by_id"] = item["started_by_id"]
+            node.store.save(conn, ticket)
 
 
 def save_ticket(node, number, **changes):

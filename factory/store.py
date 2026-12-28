@@ -1,10 +1,8 @@
 """PostgreSQL owns cross-node exclusion and the disposable GitHub cache."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from psycopg.types.json import Jsonb
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS notices(id bigserial PRIMARY KEY, ticket bigint, reference text,
- message text, attempts int DEFAULT 0, due timestamptz DEFAULT now());
 CREATE TABLE IF NOT EXISTS deliveries(id text PRIMARY KEY, received timestamptz DEFAULT now());
 CREATE TABLE IF NOT EXISTS meta(key text PRIMARY KEY, value jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox(number bigint PRIMARY KEY, data jsonb NOT NULL);
@@ -29,8 +27,10 @@ CREATE TABLE IF NOT EXISTS slack_runs(
  message_ts text, payload jsonb NOT NULL, digest text NOT NULL, sent_digest text DEFAULT '',
  attempts int DEFAULT 0, due timestamptz DEFAULT now(), sent_at timestamptz,
  PRIMARY KEY(ticket, run));
+CREATE TABLE IF NOT EXISTS decision_events(id bigserial PRIMARY KEY, at bigint NOT NULL,
+ event_key text UNIQUE NOT NULL, ticket bigint, interface text, actor text, kind text NOT NULL,
+ data jsonb NOT NULL DEFAULT '{}'::jsonb);
 """
-
 
 class Store:
     def __init__(self, pool):
@@ -46,6 +46,11 @@ class Store:
                 c.execute("DELETE FROM meta WHERE key=%s", (old,))
 
     @contextmanager
+    def _conn(self, c=None):
+        with (self.pool.connection() if c is None else nullcontext(c)) as conn:
+            yield conn
+
+    @contextmanager
     def lock(self, key):
         with self.pool.connection() as c:
             if not c.execute("SELECT pg_try_advisory_xact_lock(%s) AS ok", (key,)).fetchone()["ok"]:
@@ -53,15 +58,12 @@ class Store:
             yield c
 
     def get(self, key, default=None, c=None):
-        if c is None:
-            with self.pool.connection() as c:
-                return self.get(key, default, c)
-        row = c.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
+        with self._conn(c) as c:
+            row = c.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
         return row["value"] if row else default
 
     def put(self, c, key, value):
-        c.execute("INSERT INTO meta VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                  (key, Jsonb(value)))
+        c.execute("INSERT INTO meta VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, Jsonb(value)))
 
     def ticket(self, c, n):
         row = c.execute("SELECT data FROM inbox WHERE number=%s", (n,)).fetchone()
@@ -69,33 +71,70 @@ class Store:
 
     def revision(self):
         with self.pool.connection() as c:
-            return tuple((r["key"], r["value"]) for r in c.execute(
-                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') OR key LIKE 'external_delayed:%' ORDER BY key"))
+            query = (
+                "SELECT key,value FROM meta WHERE key IN ('base','paused','failures','revision') "
+                "OR key LIKE 'external_delayed:%' ORDER BY key"
+            )
+            return tuple((r["key"], r["value"]) for r in c.execute(query))
+
+    def _bump_revision(self, c):
+        self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
 
     def save(self, c, t):
-        changed = c.execute("""INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number)
-                             DO UPDATE SET data=excluded.data WHERE inbox.data IS DISTINCT FROM excluded.data""",
-                            (t["number"], Jsonb(t)))
+        changed = c.execute(
+            """INSERT INTO inbox VALUES(%s,%s) ON CONFLICT(number) DO UPDATE SET data=excluded.data
+               WHERE inbox.data IS DISTINCT FROM excluded.data""",
+            (t["number"], Jsonb(t)),
+        )
         if changed.rowcount:
-            self.put(c, "revision", c.execute("SELECT txid_current() AS id").fetchone()["id"])
+            self._bump_revision(c)
 
-    def tickets(self):
-        with self.pool.connection() as c:
+    def tickets(self, c=None):
+        with self._conn(c) as c:
             return [r["data"] for r in c.execute("SELECT data FROM inbox ORDER BY number DESC")]
+
+    _RUN_ORDINALS = """
+        WITH runs AS (
+          SELECT run FROM logs WHERE ticket=%(n)s GROUP BY run
+          UNION SELECT id FROM jobs WHERE ticket=%(n)s
+        ), ordinals AS (
+          SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
+          FROM runs JOIN inbox ON number=%(n)s
+        )
+    """
+    _TRACE_KEYS = ("number", "title", "body", "ticket_url", "identifier", "started_by", "created_at",
+                   "updated_at", "run", "status", "cost_usd", "tested", "impact", "impact_reasons", "review")
 
     def output(self, n, after):
         with self.pool.connection() as c:
-            return c.execute("""
-                WITH runs AS (
-                  SELECT run FROM logs WHERE ticket=%(n)s GROUP BY run
-                  UNION SELECT id FROM jobs WHERE ticket=%(n)s
-                ), ordinals AS (
-                  SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
-                  FROM runs JOIN inbox ON number=%(n)s
-                )
+            return c.execute(self._RUN_ORDINALS + """
                 SELECT seq,ordinal AS run,at,kind,body AS text FROM logs JOIN ordinals USING(run)
                 WHERE ticket=%(n)s AND seq>%(after)s ORDER BY seq LIMIT 1000
             """, dict(n=n, after=after)).fetchall()
+
+    def run_trace(self, ticket, run):
+        with self.pool.connection() as c:
+            row = c.execute(self._RUN_ORDINALS + """
+                SELECT o.ordinal, o.run AS run_id, inbox.data, j.spent, j.result
+                FROM ordinals o JOIN inbox ON number=%(n)s LEFT JOIN jobs j ON j.id=o.run
+                WHERE o.ordinal=%(run)s
+            """, dict(n=ticket, run=run)).fetchone()
+            if not row:
+                return None
+            logs = c.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
+                             (ticket, row["run_id"])).fetchall()
+        data, res = row["data"] or {}, row["result"] or {}
+        pick = lambda key: res[key] if res.get(key) is not None else data.get(key)
+        tested = pick("tested") or []
+        checks = res["checks"] if res.get("checks") is not None else [
+            item for item in tested if isinstance(item, str) and item.startswith("ran `")]
+        return {
+            "ticket": {k: data[k] for k in self._TRACE_KEYS if data.get(k) is not None},
+            "run": row["ordinal"], "logs": [dict(line) for line in logs], "checks": checks, "tested": tested,
+            "impact": pick("impact"), "impact_reasons": pick("impact_reasons"), "review": pick("review"),
+            "cost_usd": data["cost_usd"] if data.get("cost_usd") is not None else row["spent"],
+            "spend": row["spent"], "status": res.get("status") or data.get("status"),
+        }
 
     def dismiss(self, c, numbers, dismissed):
         for n in sorted(numbers):
@@ -103,7 +142,7 @@ class Store:
                 raise BlockingIOError
             t = self.ticket(c, n)
             if t:
-                self.save(c, dict(t, dismissed=dismissed))
+                self.save(c, dict(t, dismissed=dismissed, cleared_by_user=dismissed))
 
     def cancel(self, c, n):
         c.execute("DELETE FROM jobs WHERE ticket=%s", (n,))
@@ -135,29 +174,23 @@ class Store:
         c.execute("UPDATE jobs SET grant_hash=%s,attempt=attempt+1,heartbeat=NULL,contacted=NULL WHERE ticket=%s", (digest, n))
 
     def contacts(self, c=None):
-        if c is None:
-            with self.pool.connection() as c:
-                return self.contacts(c)
-        return {r["ticket"]: r["contacted"] for r in c.execute("SELECT ticket,contacted FROM jobs")}
+        with self._conn(c) as c:
+            return {r["ticket"]: r["contacted"] for r in c.execute("SELECT ticket,contacted FROM jobs")}
 
     def pending_reviews(self, c):
-        return c.execute("""SELECT number FROM inbox
-            WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
+        return c.execute("""SELECT number FROM inbox WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
 
     def active(self, c=None):
         sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
                "ORDER BY (data->>'status'='queued'),"
                "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
-               "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 ELSE 2 END END,"
+               "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 WHEN 'eval' THEN 3 ELSE 2 END END,"
                "data->>'updated_at',number LIMIT 32")
-        if c is None:
-            with self.pool.connection() as c:
-                return [r["number"] for r in c.execute(sql)]
-        return [r["number"] for r in c.execute(sql)]
+        with self._conn(c) as c:
+            return [r["number"] for r in c.execute(sql)]
 
     def prune(self, c, before):
         c.execute("DELETE FROM deliveries WHERE received<now()-interval '1 day'")
-        c.execute("DELETE FROM notices WHERE attempts>=6 AND due<now()-interval '7 days'")
         c.execute("DELETE FROM logs WHERE at < %s AND ticket NOT IN (SELECT ticket FROM jobs)", (before,))
         c.execute("DELETE FROM web_audit WHERE ctid IN (SELECT ctid FROM web_audit ORDER BY at DESC OFFSET 10000)")
 
@@ -171,8 +204,7 @@ class Store:
         if not channel or not thread_ts:
             return None
         with self.pool.connection() as c:
-            row = c.execute("SELECT ticket FROM slack_threads WHERE channel=%s AND thread_ts=%s",
-                            (channel, thread_ts)).fetchone()
+            row = c.execute("SELECT ticket FROM slack_threads WHERE channel=%s AND thread_ts=%s", (channel, thread_ts)).fetchone()
             return row["ticket"] if row else None
 
     def slack_thread(self, c, ticket):
@@ -180,15 +212,13 @@ class Store:
         return (row["channel"], row["thread_ts"]) if row else ("", None)
 
     def bind_slack_thread(self, c, channel, thread_ts, ticket):
-        c.execute("""INSERT INTO slack_threads(channel, thread_ts, ticket) VALUES(%s,%s,%s)
-                     ON CONFLICT DO NOTHING""", (channel, thread_ts, ticket))
+        c.execute("""INSERT INTO slack_threads(channel, thread_ts, ticket) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING""", (channel, thread_ts, ticket))
 
     def activity(self, c, ticket):
         row = c.execute("""SELECT body FROM logs WHERE ticket=%s ORDER BY seq DESC LIMIT 1""", (ticket,)).fetchone()
         if row and (row["body"] or "").strip():
             return row["body"].strip().splitlines()[-1][:260]
-        job = c.execute("SELECT checkpoint->>'summary' AS summary, source IS NOT NULL AS prepared FROM jobs WHERE ticket=%s",
-                        (ticket,)).fetchone()
+        job = c.execute("SELECT checkpoint->>'summary' AS summary, source IS NOT NULL AS prepared FROM jobs WHERE ticket=%s", (ticket,)).fetchone()
         if not job:
             return ""
         if job["summary"]:
@@ -214,18 +244,14 @@ class Store:
 
     def deliver_slack(self, slack):
         with self.pool.connection() as c:
-            row = c.execute("""SELECT * FROM slack_runs
-                               WHERE sent_digest <> digest AND attempts < 6 AND due <= now()
-                               ORDER BY due, ticket, run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+            row = c.execute("""SELECT * FROM slack_runs WHERE sent_digest <> digest AND attempts < 6 AND due <= now() ORDER BY due, ticket, run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
             if not row:
                 return False
             try:
                 channel_id, message_ts = slack.send_run(row)
             except Exception as exc:
                 delay = getattr(exc, "retry_after", None) or (10 * (2 ** row["attempts"]))
-                c.execute("""UPDATE slack_runs SET attempts=attempts+1,
-                             due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""",
-                          (delay, row["ticket"], row["run"]))
+                c.execute("""UPDATE slack_runs SET attempts=attempts+1, due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""", (delay, row["ticket"], row["run"]))
                 if row["attempts"] == 5:
                     print(f"Slack run update failed for ticket {row['ticket']}", flush=True)
                 return False
@@ -237,19 +263,13 @@ class Store:
                 self.bind_slack_thread(c, channel_id, message_ts, row["ticket"])
             return True
 
-    def notify(self, c, ticket, reference, message):
-        c.execute("INSERT INTO notices(ticket,reference,message) VALUES(%s,%s,%s)", (ticket, reference, message))
+    def record_decision(self, c, kind, event_key, ticket=None, interface="", actor="", data=None, at=None):
+        changed = c.execute("INSERT INTO decision_events(at,event_key,ticket,interface,actor,kind,data) VALUES"
+                            "(COALESCE(%s,extract(epoch from now())::bigint),%s,%s,%s,%s,%s,%s) ON CONFLICT(event_key) DO NOTHING",
+                            (at, event_key, ticket, interface, actor, kind, Jsonb(data or {})))
+        if changed.rowcount: self._bump_revision(c)
+        return bool(changed.rowcount)
 
-    def deliver(self, slack):
+    def decisions(self):
         with self.pool.connection() as c:
-            event = c.execute("""SELECT * FROM notices WHERE attempts<6 AND due<=now()
-                                 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
-            if not event:
-                return
-            if slack.send(event):
-                c.execute("DELETE FROM notices WHERE id=%s", (event["id"],))
-            else:
-                c.execute("""UPDATE notices SET attempts=attempts+1,
-                             due=now()+interval '10 seconds'*power(2,attempts) WHERE id=%s""", (event["id"],))
-                if event["attempts"] == 5:
-                    print(f"Slack delivery failed for ticket {event['ticket']}", flush=True)
+            return [dict(r) for r in c.execute("SELECT * FROM decision_events ORDER BY id")]

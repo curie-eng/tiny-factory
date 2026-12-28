@@ -1,21 +1,130 @@
 name: Check
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 jobs:
-  test:
+  fast-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            tests/requirements.txt
       - run: python3 deploy/check-size.py
       - run: python3 deploy/check-boundaries.py
-      - run: node --check web/static/app.js && node --check web/static/mode.js
+      - run: for f in web/static/*.js; do node --input-type=module --check < "$f" || exit 1; done
       - run: python3 -m pip install -r requirements.txt -r tests/requirements.txt
+      - uses: TheConnMan/sfci@v1
+        with:
+          mode: auto
+          language: python
+          pytest-args: -q -n auto --dist load --ignore=tests/test_browser.py --ignore=tests/test_self_host.py
+          hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
+          cache-key-prefix: sfci-v3-fast
+          graph-path: .sfci/graph-fast.json
+  browser-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            tests/requirements.txt
+      - run: python3 -m pip install -r requirements.txt -r tests/requirements.txt
+      - uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('tests/requirements.txt') }}
       - run: python3 -m playwright install --with-deps chromium --only-shell
-      - run: python3 -m pytest -q
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+      - run: python3 -m playwright install-deps chromium-headless-shell
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+      - uses: TheConnMan/sfci@v1
+        with:
+          mode: auto
+          language: python
+          pytest-args: -q -n auto --dist load tests/test_browser.py
+          hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
+          cache-key-prefix: sfci-v3-browser
+          graph-path: .sfci/graph-browser.json
+  self-host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            tests/requirements.txt
+      - run: python3 -m pip install -r requirements.txt -r tests/requirements.txt
+      - uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('tests/requirements.txt') }}
+      - run: python3 -m playwright install --with-deps chromium --only-shell
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+      - run: python3 -m playwright install-deps chromium-headless-shell
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+      - uses: TheConnMan/sfci@v1
+        with:
+          mode: auto
+          language: python
+          pytest-args: -q tests/test_self_host.py
+          hmac-key: ${{ secrets.SFCI_HMAC_KEY }}
+          cache-key-prefix: sfci-v3-self-host
+          graph-path: .sfci/graph-self-host.json
+  test:
+    if: always()
+    needs: [fast-tests, browser-tests, self-host-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require fast, browser, and self-host jobs
+        env:
+          FAST: ${{ needs.fast-tests.result }}
+          BROWSER: ${{ needs.browser-tests.result }}
+          SELF_HOST: ${{ needs.self-host-tests.result }}
+        run: |
+          echo "fast-tests=$FAST browser-tests=$BROWSER self-host-tests=$SELF_HOST"
+          test "$FAST" = success
+          test "$BROWSER" = success
+          test "$SELF_HOST" = success

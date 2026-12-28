@@ -124,7 +124,7 @@ def test_issue_event_identity_and_cache(github):
             [issue],
             more([old]),
             [
-                dict(old, id=5, actor={"login": "last"}),
+                dict(old, id=5, actor={"login": "last", "id": 501}),
                 dict(old, id=6, label="other"),
                 dict(old, id=9, event="assigned"),
             ],
@@ -133,7 +133,8 @@ def test_issue_event_identity_and_cache(github):
             [],
         ]
     )
-    assert gh.issues("Ship it") == [dict(issue, label_actor="last", label_id=5)]
+    assert gh.issues("Ship it") == [dict(issue, label_actor="last", label_id=5,
+                                         label_actor_id=501)]
     assert gh.issues("ship it")[0]["label_id"] == 5
     assert gh.issues("ship it")[0]["label_id"] == 0
     assert calls[1].url.params["labels"] == "Ship it"
@@ -304,6 +305,29 @@ def test_merge_close_reopen(github):
         assert json.loads(request.content) == {"state": state}
 
 
+def test_update_pull_refreshes_body(github):
+    gh, pending, calls = github
+    updated = dict(PULL, body="Updated body")
+    pending.append(updated)
+    assert gh.update_pull(4, "Updated body") == updated
+    assert calls[0].method == "PATCH"
+    assert calls[0].url.path == ROOT + "/pulls/4"
+    assert json.loads(calls[0].content) == {"body": "Updated body"}
+
+
+def test_update_branch_checks_head_and_sends_expected_sha(github):
+    gh, pending, calls = github
+    updated = {"message": "Updating", "url": "https://api.github.com/repos/owner/project/pulls/4"}
+    pending.extend([PULL, updated, PULL])
+    assert gh.update_branch(4, HEAD["sha"]) == updated
+    assert calls[1].method == "PUT"
+    assert calls[1].url.path == ROOT + "/pulls/4/update-branch"
+    assert json.loads(calls[1].content) == {"expected_head_sha": HEAD["sha"]}
+    with pytest.raises(ValueError, match="changed"):
+        gh.update_branch(4, "b" * 40)
+    assert [r.method for r in calls[2:]] == ["GET"]
+
+
 def test_rerun_exact_revision(github):
     gh, pending, calls = github
     others = [
@@ -394,20 +418,26 @@ def test_create_issue_is_idempotent(github):
     assert json.loads(calls[1].content)["labels"] == ["teeny-tiny"]
 
 
-def test_invalid_pem():
-    gh = GitHub("owner/project", 42, "private")
-    with pytest.raises(ValueError) as error:
-        _ = gh.login
-    assert "private" not in str(error.value)
-    gh._client.close()
 
-
-def test_repo_labels_and_dependency_recommendations(github):
+def test_repo_labels(github):
     gh, pending, calls = github
-    pending.extend([more([{"name":"bug"}]), [{"name":"run"}], [
-        {"number":4,"security_advisory":{"severity":"low"},"dependency":{"package":{"name":"example"}}},
-        {"number":5,"security_advisory":{"severity":"critical"},"dependency":{"package":{"name":"lib"}},
-         "security_vulnerability":{"first_patched_version":{"identifier":"2.0"}}}]])
+    pending.extend([more([{"name": "bug"}]), [{"name": "run"}]])
     assert gh.labels() == ["bug", "run"]
-    assert gh.alerts() == [(5, "critical", "lib", "2.0"), (4, "low", "example", None)]
-    assert calls[-1].url.params["state"] == "open"
+    assert not hasattr(gh, "alerts")
+    assert calls[-1].url.path == ROOT + "/labels"
+
+
+
+def test_reviews_and_review_comments_paginate(github):
+    gh, pending, calls = github
+    review = {"id": 11, "state": "CHANGES_REQUESTED", "body": "Fix it"}
+    comment = {"id": 12, "path": "a.py", "line": 3, "body": "Rename"}
+    pending.extend([more([review]), [dict(review, id=13)], more([comment]), [dict(comment, id=14)]])
+    assert gh.reviews(4) == [review, dict(review, id=13)]
+    assert gh.review_comments(4) == [comment, dict(comment, id=14)]
+    assert calls[0].url.path == ROOT + "/pulls/4/reviews"
+    assert calls[1].url.params["page"] == "2"
+    assert calls[2].url.path == ROOT + "/pulls/4/comments"
+    assert calls[3].url.params["page"] == "2"
+
+

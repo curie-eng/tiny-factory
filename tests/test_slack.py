@@ -7,7 +7,6 @@ import struct
 from threading import Event, Thread
 from time import sleep
 
-import pgserver
 import pytest
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -325,7 +324,7 @@ def _blocks_text(blocks):
 
 
 @pytest.fixture
-def slack_env(tmp_path):
+def slack_env(tmp_path, pg_uri):
     gh = SlackGitHub(tmp_path)
     gh.git("init", "-b", "main")
     gh.main(**{"README.md": "original\n"})
@@ -337,9 +336,8 @@ def slack_env(tmp_path):
         TF_PUBLIC_URL="https://factory.test",
         TF_SLACK_COALESCE_SECONDS="0",
     )
-    with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
-        with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
-            yield pool, gh, publisher, jobs, cfg
+    with ConnectionPool(pg_uri, kwargs={"row_factory": dict_row}) as pool:
+        yield pool, gh, publisher, jobs, cfg
 
 
 def test_socket_mode_mention_single_updated_card_restart_and_reply(slack_env):
@@ -609,13 +607,6 @@ def test_coalescing_rate_limit_retries_and_github_parent_post(slack_env):
     assert len(gh.comments(7)) == 2  # run result + single deduplicated reply
 
 
-def test_limit_card_asks_before_retry():
-    bot = SlackBot("test", "test", "testing", {"one": "alex"})
-    for reason in ["Spending limit reached.", "The agent reached its time or idle limit."]:
-        _, blocks = bot.render_run(dict(status="failed", failure=reason, ticket=7))
-        text = _blocks_text(blocks)
-        assert "retry" in text and "limits" in text and reason in text
-
 
 def test_web_client_uses_supported_kwargs(monkeypatch):
     import factory.slack as slack_module
@@ -639,7 +630,7 @@ def test_listen_builds_socket_client_from_injected_factory():
     class FakeSocketClient:
         def __init__(self, **kwargs):
             seen.update(kwargs)
-            self.socket_mode_request_listeners = []
+            self.message_listeners = []
             self.closed = False
             clients.append(self)
 

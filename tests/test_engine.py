@@ -9,7 +9,6 @@ import sys
 import time
 from threading import Event, Thread
 
-import pgserver
 import pytest
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -20,6 +19,7 @@ from factory.engine import Engine
 from factory.gate import create_gate
 from factory.publish import Publisher
 from factory.store import Store
+from support import write_scripted_opencode
 from test_publish import Fake, encode
 
 
@@ -62,6 +62,7 @@ class Repo(Fake):
         assert not self.created
         self.branch = branch
         self.created = True
+        self.pr_body = body
         return self._make_pull()
 
     def comments(self, number):
@@ -95,17 +96,16 @@ class Jobs(Cluster):
 
 
 @pytest.fixture
-def system(tmp_path):
+def system(tmp_path, pg_uri):
     gh = Repo(tmp_path)
     gh.git("init", "-b", "main")
     gh.main(**{"README.md": "original\n"})
     publisher = Publisher(gh)
     jobs = Jobs()
-    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex", TF_SCRIPTED="true")
-    with pgserver.get_server(tmp_path / "db", cleanup_mode="delete") as pg:
-        with ConnectionPool(pg.get_uri(), kwargs={"row_factory": dict_row}) as pool:
-            nodes = [Engine(Store(pool), gh, gh, publisher, jobs, cfg) for _ in range(2)]
-            yield nodes, gh, jobs, pool
+    cfg = dict(TF_REPO=gh.repo, TF_ALLOWED_LOGINS="alex")
+    with ConnectionPool(pg_uri, kwargs={"row_factory": dict_row}) as pool:
+        nodes = [Engine(Store(pool), gh, gh, publisher, jobs, cfg) for _ in range(2)]
+        yield nodes, gh, jobs, pool
 
 
 def race(nodes, func):
@@ -128,13 +128,24 @@ def finish_pr(node, jobs, pool, files):
     node.tick()
 
 
+def finish_result(node, jobs, pool, files, **extra):
+    key = max(jobs.started)
+    response = create_gate(pool, {}).test_client().post(
+        "/result", json=dict(status="pr", summary="Done", files=files, **extra),
+        headers={"Authorization": "Bearer " + jobs.token(*key)})
+    assert response.status_code == 200
+    node.tick()
+
+
 def run_gate_worker(gate, jobs, key, tmp_path):
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
     server = make_server("127.0.0.1", 0, gate, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
-                   TF_GRANT=jobs.token(*key), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+                   TF_GRANT=jobs.token(*key), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}",
+                   OPENCODE_BIN=str(fake))
         subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
     finally:
         server.shutdown()
@@ -310,12 +321,14 @@ def test_two_nodes_worker_recovery_and_reconstruction(system, tmp_path):
     assert old.post("/result", json=dict(status="no_pr", summary="Late")).status_code == 401
     assert jobs.images == ["worker:v1", "worker:v1"]
     assert len(jobs.started) == 2
+    fake = write_scripted_opencode(tmp_path / "fake-opencode")
     server = make_server("127.0.0.1", 0, gate, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         env = dict(PATH="/usr/bin:/bin", HOME=str(tmp_path),
-                   TF_GRANT=jobs.token(key[0], 2), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}")
+                   TF_GRANT=jobs.token(key[0], 2), TF_INTERNAL=f"http://127.0.0.1:{server.server_port}",
+                   OPENCODE_BIN=str(fake))
         subprocess.run([sys.executable, "factory/worker.py"], check=True, env=env, timeout=20)
     finally:
         server.shutdown()
@@ -485,6 +498,96 @@ def test_contact_rotation_preserves_checkpoint_and_deadline_and_rejects_stale_gr
     running = a.state()["tickets"][0]
     assert running["status"] == "running"
     assert [s["state"] for s in running["steps"][:2]] == ["done", "live"]
+
+
+def test_review_and_revision_progress_states_and_costs(system):
+    (a, _), repo, jobs, pool = system
+    repo.workflow = lambda: (
+        "workflow:\n"
+        "  - name: Plan\n    do: Read\n    read_only: true\n"
+        "  - name: Implement\n    do: Edit\n"
+        "  - name: PR Review\n    do: Review\n    read_only: true\n    review: true\n"
+    )
+    a.sync()
+    start_worker(a, jobs)
+    key = next(iter(jobs.started))
+    gate = create_gate(pool, {}).test_client()
+    headers = {"Authorization": "Bearer " + jobs.token(*key)}
+    assert gate.get("/task", headers=headers).status_code == 200
+    a.tick()
+    steps = a.state()["tickets"][0]["steps"]
+    assert [s["state"] for s in steps] == ["live", "pending", "pending", "pending"]
+
+    def checkpoint(index, active, spent, cost_key=None):
+        with pool.connection() as c:
+            c.execute("UPDATE jobs SET spent=%s", (spent,))
+        body = dict(index=index, summary="step", files={}, active=active, partial=True)
+        if cost_key is not None:
+            body["cost_key"] = cost_key
+        assert gate.post("/checkpoint", json=body, headers=headers).status_code == 200
+        a.tick()
+        ticket = a.state()["tickets"][0]
+        states = [s["state"] for s in ticket["steps"]]
+        assert "live" in states
+        return ticket["steps"]
+
+    checkpoint(1, 1, 0.10)
+    steps = checkpoint(2, 2, 0.25)
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    steps = checkpoint(3, 3, 0.40)
+    assert steps[2]["cost_usd"] == pytest.approx(0.15)
+    steps = checkpoint(4, 1, 0.50)
+    assert [s["state"] for s in steps] == ["done", "live", "pending", "pending"]
+    steps = checkpoint(4, 3, 0.70, "5:1")
+    assert [s["state"] for s in steps] == ["done", "done", "done", "live"]
+    assert steps[1]["cost_usd"] == pytest.approx(0.35)
+    steps = checkpoint(4, 2, 0.70, "6:3")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[3]["cost_usd"] == pytest.approx(0.10)
+    steps = checkpoint(4, 2, 0.85, "7:2")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[2]["cost_usd"] == pytest.approx(0.30)
+
+
+def test_conflict_progress_attributes_prior_spend_to_implement_before_review(system):
+    (a, _), repo, jobs, pool = system
+    repo.workflow = lambda: (
+        "workflow:\n"
+        "  - name: Plan\n    do: Read\n    read_only: true\n"
+        "  - name: Implement\n    do: Edit\n"
+        "  - name: PR Review\n    do: Review\n    read_only: true\n    review: true\n"
+    )
+    a.sync()
+    start_worker(a, jobs)
+    key = next(iter(jobs.started))
+    gate = create_gate(pool, {}).test_client()
+    headers = {"Authorization": "Bearer " + jobs.token(*key)}
+    assert gate.get("/task", headers=headers).status_code == 200
+    a.tick()
+
+    def checkpoint(index, active, spent, cost_key):
+        with pool.connection() as c:
+            c.execute("UPDATE jobs SET spent=%s", (spent,))
+        body = dict(index=index, summary="step", files={}, active=active, partial=True, cost_key=cost_key)
+        assert gate.post("/checkpoint", json=body, headers=headers).status_code == 200
+        a.tick()
+        ticket = a.state()["tickets"][0]
+        states = [s["state"] for s in ticket["steps"]]
+        assert "live" in states
+        return ticket["steps"]
+
+    steps = checkpoint(0, 1, 0.0, "progress")
+    assert [s["state"] for s in steps] == ["done", "live", "pending", "pending"]
+    steps = checkpoint(0, 2, 0.40, "5:1")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[1]["cost_usd"] == pytest.approx(0.40)
+    steps = checkpoint(0, 2, 0.40, "progress")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[1]["cost_usd"] == pytest.approx(0.40)
+    steps = checkpoint(0, 2, 0.70, "6:2")
+    assert [s["state"] for s in steps] == ["done", "done", "live", "pending"]
+    assert steps[1]["cost_usd"] == pytest.approx(0.40)
+    assert steps[2]["cost_usd"] == pytest.approx(0.30)
 
 
 def test_merge_waits_for_matching_checks_and_can_cancel(system):
@@ -717,6 +820,62 @@ def test_web_reply_uses_token_and_tracks_sent_and_last_comment(system):
     assert ticket["messages"][-1]["name"] == "alex" and ticket["messages"][-1]["text"] == "Use the token path."
 
 
+def test_resume_context_for_answer_paths_carries_prior_question_summary_and_bounded_thread(system):
+    (a, _), gh, _, pool = system
+    a.sync()
+    gh.comment = lambda *args: {"id": 500}
+
+    def seed(messages=None):
+        with a.store.lock(7) as c:
+            ticket = a.store.ticket(c, 7)
+            ticket.update(status="question", question="Use A or B?",
+                          summary="Prior plan: choose A or B",
+                          messages=messages if messages is not None else [
+                              {"at": i, "who": "person", "name": "alex", "text": f"msg-{i}"} for i in range(20)
+                          ])
+            a.save(c, ticket)
+
+    def task_after():
+        a.tick()
+        a.tick()
+        with pool.connection() as c:
+            return a.store.job(c, 7)["task"]
+
+    def check(task, expected_request):
+        assert task["prior_question"] == "Use A or B?"
+        assert task["prior_summary"] == "Prior plan: choose A or B"
+        assert expected_request in task["request"]
+        assert "Use A or B?" in json.dumps(task)
+        assert 0 < len(task["recent_messages"]) <= 10
+        assert any("B" in m["text"] for m in task["recent_messages"])
+
+    seed()
+    a.action("answer", 7, {"id": "ctx-web", "text": "B"}, "alex", "token")
+    web_task = task_after()
+    check(web_task, "B")
+    assert len(web_task["recent_messages"]) == 10
+    assert "msg-19" in json.dumps(web_task["recent_messages"])
+    assert "msg-0" not in json.dumps(web_task["recent_messages"])
+    a.action("stop", 7, {}, "alex")
+
+    seed()
+    with a.store.lock(7) as c:
+        a.store.bind_slack_thread(c, "C1", "100.1", 7)
+    assert a.handle_slack(dict(login="alex", channel="C1", ts="100.2", thread_ts="100.1", text="B")) == 7
+    check(task_after(), "B")
+    a.action("stop", 7, {}, "alex")
+
+    gh.entries = [dict(id=600, body="@demo B", user=dict(login="alex", type="User"),
+                       created_at="2026-01-01T00:02:00Z")]
+    seed(messages=[])
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket["last_comment"] = 0
+        a.save(c, ticket)
+    a.sync()
+    check(task_after(), "B")
+
+
 def test_linear_reply_tracks_history_and_rejects_disconnected(system):
     (a, _), _, _, _ = system
     a.sync()
@@ -937,11 +1096,111 @@ def test_close_clears_saved_resume(system):
     assert stored["status"] == "closed" and "resume" not in stored
 
 
-def test_declined_work_is_done_and_retryable():
-    from factory.domain import view
-    declined = view({"number": 96, "status": "no_pr"})
-    assert declined["group"] == "done"
-    assert declined["can_retry"] and not declined["can_dismiss"]
+def test_closed_ticket_retry_resets_state_and_opens_fresh_pr(system):
+    (a, b), repo, jobs, pool = system
+    old_branch = "teeny-tiny/7-1"
+    repo.branch = old_branch
+    repo.git("checkout", "-b", old_branch)
+    repo.created = True
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["pr_number"] == 9
+    old_sha = ticket["head_sha"]
+    repo.merged = 1
+    closed_pull = dict(number=9, state="closed", head=dict(ref=old_branch, sha=old_sha),
+                       base=dict(ref="main"), html_url="https://example.test/9", ci="passed", mergeable=True)
+    repo.pulls = lambda: [closed_pull]
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "closed" and ticket["pr_number"] == 9
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t.update(cost_usd=1.25, conflict=True, ci="failed", ci_url="https://ci/9", behind=True, mergeable=False,
+                 resume=dict(branch=old_branch, head=old_sha, default_sha="x", checkpoint=dict(index=1)),
+                 auto_repairs=[["9", old_sha]], approval=dict(sha=old_sha, actor="alex", pr=9, at=1))
+        t["messages"].append(dict(at=1, who="person", name="alex", text="prior"))
+        a.save(c, t)
+    a.action("retry", 7, {}, "alex")
+    with pool.connection() as c:
+        t = a.store.ticket(c, 7)
+    assert t["status"] == "queued" and t["kind"] == "work"
+    for key in ("pr_number", "pr_url", "branch", "head_sha", "conflict", "ci", "ci_url",
+                "behind", "mergeable", "resume", "auto_repairs", "approval"):
+        assert key not in t
+    assert t["cost_usd"] == 1.25 and any(m.get("text") == "prior" for m in t["messages"])
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and "pr_number" not in ticket
+    a.action("stop", 7, {}, "alex")
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and "pr_number" not in ticket
+    a.action("retry", 7, {}, "alex")
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        t = a.store.ticket(c, 7)
+    new_branch = t["branch"]
+    assert new_branch != old_branch and t["kind"] == "work"
+    prs = {9: closed_pull}
+
+    def find_pull(branch):
+        return next((p for p in prs.values() if p["head"]["ref"] == branch), None)
+
+    def create_pull(branch, base, title, body):
+        assert base == "main"
+        p = dict(number=10, state="open", head=dict(ref=branch, sha=repo.git("rev-parse", branch)),
+                 base=dict(ref=base), html_url="https://example.test/10", ci="passed", mergeable=True)
+        prs[10] = p
+        return p
+
+    repo.find_pull = find_pull
+    repo.create_pull = create_pull
+    repo.pulls = lambda: list(prs.values())
+    repo.pr = lambda number: prs[number]
+    finish_pr(a, jobs, pool, {"README.md": encode("fresh\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["pr_number"] == 10
+    assert ticket["branch"] == new_branch and ticket["pr_url"].endswith("/10")
+    assert ticket["head_sha"] != old_sha
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["pr_number"] == 10
+
+
+def test_closed_ticket_message_replies_on_issue_and_queues_work(system):
+    (a, _), repo, _, pool = system
+    old_branch = "teeny-tiny/7-1"
+    repo.branch = old_branch
+    repo.git("checkout", "-b", old_branch)
+    repo.created = True
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    old_sha = ticket["head_sha"]
+    repo.merged = 1
+    repo.pulls = lambda: [dict(number=9, state="closed", head=dict(ref=old_branch, sha=old_sha),
+                               base=dict(ref="main"), html_url="https://example.test/9", ci="passed", mergeable=True)]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "closed"
+    calls = []
+    repo.comment = lambda number, body, marker, token=None: calls.append((number, body, marker)) or {"id": 55}
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t.update(cost_usd=0.5, pr_url="https://example.test/9", branch=old_branch, head_sha=old_sha,
+                 conflict=True, ci="failed", ci_url="x", behind=True, mergeable=False,
+                 resume=dict(x=1), auto_repairs=[[9]], approval=dict(sha=old_sha))
+        t["messages"].append(dict(at=1, who="person", name="alex", text="old"))
+        a.save(c, t)
+    a.action("message", 7, {"id": "m1", "text": "Start over."}, "alex")
+    assert calls and calls[0][0] == 7 and "Start over." in calls[0][1]
+    with pool.connection() as c:
+        t = a.store.ticket(c, 7)
+    assert t["status"] == "queued" and t["kind"] == "work" and t["request"] == "Start over."
+    for key in ("pr_number", "pr_url", "branch", "head_sha", "conflict", "ci", "ci_url",
+                "behind", "mergeable", "resume", "auto_repairs", "approval"):
+        assert key not in t
+    assert t["cost_usd"] == 0.5 and any(m["text"] == "old" for m in t["messages"])
+    assert t["messages"][-1]["text"] == "Start over."
+
 
 
 @pytest.mark.parametrize("reason", ["new_commit", "expired", "failed_checks"])
@@ -1020,6 +1279,11 @@ def test_external_merge_closing_issue_updates_cached_ticket(system):
     assert not jobs.started and gh.merged == 1
 
 
+def test_cold_start_default_model(system):
+    (a, _), _, _, _ = system
+    assert a.settings()["default_model"] == "deepseek/deepseek-v4.1-flash"
+
+
 def test_settings_concurrency_requires_at_least_one(system):
     (a, _), _, _, _ = system
     assert a.settings()["max_concurrent"] == 3
@@ -1031,36 +1295,38 @@ def test_settings_concurrency_requires_at_least_one(system):
             a.action("settings", None, {"max_concurrent": value}, "alex")
 
 
-def test_valid_model_accepts_multi_segment_ids():
-    from factory.domain import valid_model
 
-    for value in ("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
-                  "openai/gpt-4.1", "deepseek-chat", "a" * 160):
-        assert valid_model(value)
-    for value in ("", "/foo", "foo/", "foo//bar", "bad model", "foo/ bar",
-                  "foo@bar", "a" * 161, None, 4):
-        assert not valid_model(value)
-
-
-def test_workflow_model_overrides_are_snapshotted(system):
+def test_workflow_steps_come_from_repository_yaml_and_snapshot(system):
     (a, b), repo, _, pool = system
-    repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
+    repo.workflow = lambda: """timeout: 2h
+check: test -f README.md
+workflow:
+  - name: Plan
+    do: Read
+    read_only: true
+  - name: Plan review
+    do: Review
+    read_only: true
+    model: cpa/review
+  - name: Implement
+    do: Build
+"""
     a.sync()
     a.action("stop", 7, {}, "alex")
-    revision = a.settings()["workflow_revision"]
-    steps = [dict(name="Plan", do="Read", read_only=True),
-             dict(name="Plan review", do="Review", read_only=True, model="cpa/review"),
-             dict(name="Implement", do="Build", model="")]
-    def save(items, rev=revision):
-        a.action("settings", None, dict(workflow_edit=items, workflow_revision=rev,
-                                       default_model="cpa/base"), "alex")
-    for bad in [[], steps * 3, [dict(do="")], [dict(do="ok", model="bad model")]]:
-        with pytest.raises(ValueError):
-            save(bad)
-    save(steps)
+    with pool.connection() as c:
+        saved = a.store.get("settings", {}, c=c)
+        saved["custom_steps"] = [dict(name="Custom", do="Old")]
+        a.store.put(c, "settings", saved)
+    settings = a.settings()
+    assert "workflow_custom" not in settings
+    assert [s["name"] for s in settings["workflow_steps"]] == ["Plan", "Plan review", "Implement"]
+    assert settings["workflow_steps"][1]["model"] == "cpa/review"
+    revision = settings["workflow_revision"]
     with pytest.raises(ValueError, match="changed"):
-        save(steps)
-    assert b.settings()["workflow_custom"]
+        a.action("settings", None, dict(default_model="cpa/base", workflow_revision="stale"), "alex")
+    a.action("settings", None, dict(default_model="cpa/base", workflow_revision=revision), "alex")
+    with pool.connection() as c:
+        assert "custom_steps" not in a.store.get("settings", {}, c=c)
     a.action("retry", 7, {}, "alex")
     b.tick()
     b.tick()
@@ -1069,14 +1335,42 @@ def test_workflow_model_overrides_are_snapshotted(system):
     assert task["default_model"] == "cpa/base"
     assert task["steps"][1]["model"] == "cpa/review"
     assert task["timeout"] == 7200 and task["check"] == "test -f README.md"
-    save("reset", a.settings()["workflow_revision"])
-    assert not a.settings()["workflow_custom"]
-    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     with pool.connection() as c:
         assert a.store.job(c, 7)["task"] == task
     a.action("stop", 7, {}, "alex")
-    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
     assert a.state()["tickets"][0]["models"] == ["cpa/base", "cpa/review"]
+
+
+def test_missing_setup_reports_unconfigured_requirements(system):
+    (a, _), _, _, _ = system
+    base = dict(tickets="github", code="github", github={"configured": True},
+                linear={"configured": False}, jira={"configured": False}, model={"configured": True})
+
+    def with_status(**changes):
+        a.providers = SimpleNamespace(status=lambda: base | changes, model_config=lambda c=None: (None, None))
+
+    assert a.state()["missing_setup"] == []
+    with_status(github={"configured": False})
+    assert a.state()["missing_setup"] == ["tickets", "code"]
+    with_status(tickets="linear")
+    assert a.state()["missing_setup"] == ["tickets"]
+    with_status(code="bitbucket", bitbucket={"configured": False})
+    assert a.state()["missing_setup"] == ["code"]
+    with_status(model={"configured": False})
+    assert a.state()["missing_setup"] == ["model"]
+    with_status(tickets="both", linear={"configured": True}, github={"configured": False})
+    assert a.state()["missing_setup"] == ["tickets", "code"]
+    with_status(tickets="both", linear={"configured": True})
+    assert a.state()["missing_setup"] == []
+
+    def broken():
+        raise AttributeError("provider status unavailable")
+
+    a.providers = SimpleNamespace(status=broken, model_config=lambda c=None: (None, None))
+    assert a.state()["missing_setup"] == ["tickets", "code", "model"]
+    a.providers = SimpleNamespace(status=lambda: (_ for _ in ()).throw(KeyError("tickets")),
+                                  model_config=lambda c=None: (None, None))
+    assert a.state()["missing_setup"] == ["tickets", "code", "model"]
 
 
 def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, monkeypatch):
@@ -1099,12 +1393,19 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
     version, _ = first.read()
     first.update(dict(provider="model", action="connect", version=str(version),
                       base_url="https://provider.test/v1", key="old-key", model="openai/gpt-4.1"))
-    repo.workflow = lambda: "timeout: 2h\ncheck: test -f README.md"
+    repo.workflow = lambda: """timeout: 2h
+check: test -f README.md
+workflow:
+  - name: Plan
+    do: Read
+    read_only: true
+  - name: Implement
+    do: Build
+    model: anthropic/claude-3.5-sonnet
+"""
     a.sync()
     a.action("stop", 7, {}, "alex")
-    steps = [dict(name="Plan", do="Read", read_only=True),
-             dict(name="Implement", do="Build", model="anthropic/claude-3.5-sonnet")]
-    a.action("settings", None, dict(workflow_edit=steps, workflow_revision=a.settings()["workflow_revision"],
+    a.action("settings", None, dict(workflow_revision=a.settings()["workflow_revision"],
                                     default_model="openai/gpt-4.1"), "alex")
     stale_revision = a.settings()["workflow_revision"]
     a.action("retry", 7, {}, "alex")
@@ -1168,13 +1469,14 @@ def test_provider_save_serializes_with_claim_and_rejects_stale_workflow(system, 
                       base_url="https://provider.test/v1", key="rotated-key"))
     assert second.model()["key"] == "rotated-key" and second.read()[0] == version + 1
     assert second.model()["model"] == "openai/gpt-4.1"
+    repo.workflow = lambda: "timeout: 3h\ncheck: test -f README.md"
+    a.sync()
     with pytest.raises(ValueError, match="changed"):
-        a.action("settings", None, dict(workflow_edit="reset", workflow_revision=stale_revision,
+        a.action("settings", None, dict(workflow_revision=stale_revision,
                                         default_model="openai/gpt-4.1"), "alex")
-    assert a.settings()["workflow_custom"]
-    a.action("settings", None, dict(workflow_edit="reset", workflow_revision=a.settings()["workflow_revision"],
+    a.action("settings", None, dict(workflow_revision=a.settings()["workflow_revision"],
                                     default_model="openai/gpt-4.1"), "alex")
-    assert not a.settings()["workflow_custom"]
+    assert [s["name"] for s in a.settings()["workflow_steps"]] == ["Plan", "Implement"]
 
 
 def test_running_job_keeps_models_and_route_while_model_settings_save(system, monkeypatch):
@@ -1223,7 +1525,7 @@ def test_queued_ticket_picks_up_model_changes_on_claim(system, monkeypatch):
 
     from factory.providers import Providers
 
-    (a, b), _, _, pool = system
+    (a, b), repo, _, pool = system
     original_resolve = socket.getaddrinfo
 
     def resolve(host, port, *args, **kwargs):
@@ -1237,15 +1539,22 @@ def test_queued_ticket_picks_up_model_changes_on_claim(system, monkeypatch):
     version, _ = providers.read()
     providers.update(dict(provider="model", action="connect", version=str(version),
                           base_url="https://old.test/v1", key="old-key"))
+    default = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    repo.workflow = lambda: f"""workflow:
+  - name: Plan
+    do: Read
+    read_only: true
+    model: {default}
+  - name: Implement
+    do: Build
+    model: openai/gpt-4.1
+"""
     a.sync()
     assert a.state()["tickets"][0]["status"] == "queued"
     version, _ = providers.read()
     providers.update(dict(provider="model", action="save", version=str(version),
                           base_url="https://new.test/v1", key="new-key"))
-    default = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
-    steps = [dict(name="Plan", do="Read", read_only=True, model=default),
-             dict(name="Implement", do="Build", model="openai/gpt-4.1")]
-    a.action("settings", None, dict(workflow_edit=steps, workflow_revision=a.settings()["workflow_revision"],
+    a.action("settings", None, dict(workflow_revision=a.settings()["workflow_revision"],
                                     default_model=default), "alex")
     assert providers.model()["model"] == default and providers.model()["key"] == "new-key"
     b.tick()
@@ -1285,6 +1594,93 @@ def test_multi_label_and_bounded_repair(system):
         a.save(c,t)
     a.sync()
     assert a.state()["tickets"][0]["status"] != "queued"
+
+
+def test_removed_start_label_stops_queued_ticket_before_claim(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    repo.issues = lambda label: []
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and ticket["dismissed"]
+    assert ticket["summary"] == "Start label removed."
+    a.action("dismiss", None, {"tickets": [7]}, "alex")
+    assert a.state()["tickets"][0]["summary"] == "Cleared by you."
+    a.action("undo", None, {"tickets": [7]}, "alex")
+    assert a.state()["tickets"][0]["summary"] == "Start label removed."
+    a.action("dismiss", None, {"tickets": [7]}, "alex")
+    assert ticket["group"] == "done" and ticket["ended_at"] > 0
+    a.tick()
+    assert not jobs.started
+    with pool.connection() as c:
+        assert not a.store.job(c, 7)
+
+
+def test_running_label_removal_confirms_label_and_preserves_pr_tickets(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    real = repo.issues
+    calls = []
+
+    def transient(label):
+        calls.append(label)
+        return [] if len(calls) == 1 else real(label)
+
+    repo.issues = transient
+    a.sync()
+    with a.store.lock(7) as c:
+        assert a.store.ticket(c, 7)["status"] == "running"
+    assert len(calls) == 2 and jobs.started
+    repo.issues = real
+    key = next(iter(jobs.started))
+    gate = create_gate(pool, {}).test_client()
+    gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    assert gate.get("/task").status_code == 200
+    a.tick()
+    assert any(step["state"] == "live" for step in a.state()["tickets"][0]["steps"])
+    now = int(time.time())
+    with a.store.lock(8) as c:
+        a.store.save(c, dict(number=8, title="PR ticket", body="", created_at=now, updated_at=now,
+                             status="running", started_by="alex", run=1, pr_number=9, ci="running",
+                             mergeable=True, head_sha="abc", summary="", steps=[], messages=[]))
+    repo.issues = lambda label: []
+    a.sync()
+    tickets = {t["number"]: t for t in a.state()["tickets"]}
+    ticket = tickets[7]
+    assert ticket["status"] == "stopped" and ticket["dismissed"]
+    assert ticket["summary"] == "Start label removed."
+    assert all(step["state"] != "live" for step in ticket["steps"])
+    assert not jobs.started
+    with pool.connection() as c:
+        assert not a.store.job(c, 7)
+    pr_ticket = tickets[8]
+    assert pr_ticket["status"] == "running" and pr_ticket["pr_number"] == 9
+    assert pr_ticket["ci"] == "running" and pr_ticket["mergeable"] is True
+    assert not pr_ticket.get("dismissed") and pr_ticket["summary"] == ""
+
+
+def test_relabel_restarts_removed_ticket_only_for_authorized_actor(system):
+    (a, b), repo, jobs, _ = system
+    issue = repo.issues("teeny-tiny")[0]
+    a.sync()
+    repo.issues = lambda label: []
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "stopped"
+    repo.issues = lambda label: [dict(issue, label_actor="stranger")]
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and ticket["dismissed"]
+    assert ticket["summary"] == "Start label removed."
+    a.tick()
+    assert not jobs.started
+    repo.issues = lambda label: [dict(issue, label_actor="alex", label_id=2)]
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and not ticket["dismissed"]
+    assert ticket["summary"] == "" and ticket["started_by"] == "alex"
+    start_worker(a, jobs)
 
 
 def test_output_uses_ticket_run_numbers_even_with_other_jobs_and_paging(system):
@@ -1379,6 +1775,119 @@ def test_authorized_imported_conflict_uses_current_factory_pr_only(system):
     assert a.state()["tickets"][0]["kind"] == "conflict"
 
 
+def reset_pr_open(node, **fields):
+    with node.store.lock(7) as c:
+        t = node.store.ticket(c, 7)
+        t.update(status="pr_open", **fields)
+        node.save(c, t)
+
+
+def test_auto_conflict_repair_dedups_state_and_caps(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true"}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="passed", mergeable_state="dirty")
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert a.state()["tickets"][0]["kind"] == "conflict"
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    p = dict(p, base=dict(ref="main", sha="base-2"))
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 2
+
+
+def test_auto_ci_repair_dedups_head_and_caps(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="head-1"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert a.state()["tickets"][0]["kind"] == "ci"
+    reset_pr_open(a)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    p = dict(p, head=dict(ref="teeny-tiny/7-1", sha="head-2"))
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 2
+
+
+def test_branch_update_preserves_ownership_and_rejects_external_head(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="updated-head"),
+                base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda n: pull
+    repo.commits = lambda branch=None: [dict(
+        sha="updated-head", parents=[{"sha": "published-head"}, {"sha": "base-1"}],
+        author=dict(login="web-flow", type="User"), committer=dict(login="web-flow", type="User"))]
+    reset_pr_open(a, run=1, pr_number=9, head_sha="published-head",
+                  published_sha="published-head", started_by="alex")
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "ci"
+
+    external = dict(pull, head=dict(ref="teeny-tiny/7-1", sha="external-head"))
+    repo.pulls = lambda: [external]
+    repo.pr = lambda n: external
+    repo.commits = lambda branch=None: [dict(
+        sha="external-head", parents=[{"sha": "published-head"}, {"sha": "base-1"}],
+        author=dict(login="stranger", type="User"), committer=dict(login="stranger", type="User"))]
+    reset_pr_open(a, run=1, pr_number=9, head_sha="published-head",
+                  published_sha="published-head", started_by="alex")
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+
+
+def test_auto_repair_stops_at_five_attempts(system):
+    (a, _), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true"}, "alex")
+    a.sync()
+    for i in range(6):
+        p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+                 base=dict(ref="main", sha=f"base-{i}"), html_url="https://example.test/9",
+                 ci="passed", mergeable_state="dirty")
+        repo.pulls = lambda: [p]
+        repo.pr = lambda n: p
+        reset_pr_open(a)
+        a.sync()
+        expected = "queued" if i < 5 else "pr_open"
+        assert a.state()["tickets"][0]["status"] == expected
+    assert len(a.state()["tickets"][0]["auto_repairs"]) == 5
+
+
+def test_auto_repair_stops_at_spend_limit(system):
+    (a, b), repo, _, _ = system
+    a.action("settings", None, {"repair_conflicts": "true", "spend_limit_usd": 2}, "alex")
+    a.sync()
+    p = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+             base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+             ci="passed", mergeable_state="dirty")
+    repo.pulls = lambda: [p]
+    repo.pr = lambda n: p
+    reset_pr_open(a, cost_usd=2)
+    b.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    assert not a.state()["tickets"][0].get("auto_repairs")
+
+
 def test_sync_reconciles_tracked_pulls_without_label(system):
     (a, b), repo, _, _ = system
     a.sync()
@@ -1452,19 +1961,19 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     assert ticket["cost_usd"] == pytest.approx(0.184)
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
 
-    def fake_stream(method, url, **kwargs):
+    def fake_stream(self, method, url, **kwargs):
         if method == "GET":
             return nullcontext(httpx.Response(200, json={"data": [{
-                "id": "openai/gpt-4.1-mini",
+                "id": "deepseek/deepseek-v4.1-flash",
                 "pricing": {"prompt": "0", "completion": "0.000006"}}]}))
         return nullcontext(httpx.Response(200, json={"choices": [], "usage": {"cost": 0.0001}}))
 
-    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream)
     gate = create_gate(pool, {"TF_MODEL_KEY": "gate-key",
                               "TF_MODEL_UPSTREAM": "https://openrouter.ai/api/v1"}).test_client()
     gate.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + grant
     reply = gate.post("/v1/chat/completions", json={
-        "model": "openai/gpt-4.1-mini",
+        "model": "deepseek/deepseek-v4.1-flash",
         "messages": [{"role": "user", "content": "settle"}],
         "max_tokens": 1000,
     })
@@ -1477,3 +1986,820 @@ def test_pending_reservation_stays_out_of_displayed_spend(system, monkeypatch):
     ticket = node.state()["tickets"][0]
     assert ticket["cost_usd"] == pytest.approx(0.1841)
     assert f"${ticket['cost_usd']:.2f}" == "$0.18"
+
+
+def test_starter_github_identity_tracks_verified_sources(system):
+    (a, _), repo, _, _ = system
+    issue = repo.issues("teeny-tiny")[0]
+    repo.issues = lambda label: [dict(issue, label_actor_id=101, comments=0)]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["started_by"] == "alex" and ticket["started_by_id"] == 101
+
+    a.action("stop", 7, {}, "alex")
+    a.action("retry", 7, {}, "alex")
+    ticket = a.state()["tickets"][0]
+    assert ticket["started_by"] == "alex" and "started_by_id" not in ticket
+
+    a.action("stop", 7, {}, "alex")
+    a.action("retry", 7, {}, "alex", github_id=202)
+    assert a.state()["tickets"][0]["started_by_id"] == 202
+
+    a.action("stop", 7, {}, "alex")
+    repo.issues = lambda label: [dict(issue, label_actor_id=101, comments=1)]
+    comments = [dict(id=500, body="@demo pick this up", user=dict(login="alex", type="User", id=303),
+                     created_at="2026-01-01T00:01:00Z")]
+    repo.comments = lambda number: comments if number == 7 else []
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["started_by"] == "alex"
+    assert ticket["started_by_id"] == 303
+
+    a.action("stop", 7, {}, "alex")
+    comments[:] = [dict(comments[0], id=501, user=dict(login="alex", type="User"))]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["started_by"] == "alex"
+    assert "started_by_id" not in ticket
+
+
+def test_auto_repair_preserves_verified_starter_identity(system):
+    (a, b), repo, _, _ = system
+    issue = repo.issues("teeny-tiny")[0]
+    repo.issues = lambda label: [dict(issue, label_actor_id=404, comments=0)]
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        assert ticket["started_by"] == "alex" and ticket["started_by_id"] == 404
+        ticket.update(status="pr_open", run=1, pr_number=9, head_sha="abc", published_sha="abc")
+        a.save(c, ticket)
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="abc"),
+                base=dict(ref="main"), html_url="https://example.test/9", ci="failed")
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda number: pull
+    b.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "ci"
+    assert ticket["started_by"] == "alex" and ticket["started_by_id"] == 404
+
+
+
+def test_timeout_settings_save_apply_and_yaml_override(system):
+    (a, b), repo, _, pool = system
+    repo.workflow = lambda: "timeout: 1h\ncheck: test -f README.md"
+    a.sync()
+    a.action("stop", 7, {}, "alex")
+    for key in ("check_timeout_s", "step_timeout_s"):
+        for bad in ("0", "-1", "86401", "abc", "1.5", True):
+            with pytest.raises(ValueError, match="86400"):
+                a.action("settings", None, {key: bad}, "alex")
+    a.action("settings", None, {"check_timeout_s": "1200", "step_timeout_s": "2400"}, "alex")
+    assert b.settings()["check_timeout_s"] == 1200 and b.settings()["step_timeout_s"] == 2400
+    a.action("retry", 7, {}, "alex")
+    b.tick()
+    b.tick()
+    with pool.connection() as c:
+        task = a.store.job(c, 7)["task"]
+    assert task["check_timeout"] == 1200 and task["step_timeout"] == 2400
+    a.action("stop", 7, {}, "alex")
+    repo.workflow = lambda: "timeout: 1h\ncheck_timeout: 15m\nstep_timeout: 30m\ncheck: test -f README.md"
+    a.sync()
+    a.action("retry", 7, {}, "alex")
+    b.tick()
+    b.tick()
+    with pool.connection() as c:
+        task = a.store.job(c, 7)["task"]
+    assert task["check_timeout"] == 900 and task["step_timeout"] == 1800
+
+
+def test_finish_persists_impact_review_and_proof_of_work(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    response = create_gate(pool, {}).test_client().post(
+        "/result",
+        json=dict(
+            status="pr", summary="Done", files={"README.md": encode("new\n")},
+            tested=["ran `pytest`: passed"], checks=["pytest"], impact="high",
+            impact_reasons=["Protected path changed: deploy/k8s.yaml"],
+            review={"verdict": "revise", "findings": ["Needs a test"], "model": "cpa/reviewer"},
+        ),
+        headers={"Authorization": "Bearer " + jobs.token(*key)},
+    )
+    assert response.status_code == 200
+    a.tick()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open"
+    assert ticket["impact"] == "high"
+    assert ticket["impact_reasons"] == ["Protected path changed: deploy/k8s.yaml"]
+    assert ticket["review"] == {"verdict": "revise", "findings": ["Needs a test"], "model": "cpa/reviewer"}
+    body = repo.pr_body
+    assert "Proof of work" in body
+    assert "Impact: **high**" in body
+    assert "pytest" in body
+    assert "Reviewer: **revise** (cpa/reviewer)" in body
+    assert "Needs a test" in body
+
+
+def test_review_and_inline_comments_queue_once(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    review = {
+        "id": 501, "state": "CHANGES_REQUESTED", "body": "Please fix both files.",
+        "submitted_at": "2026-01-01T00:03:00Z", "user": {"login": "alex", "type": "User"},
+    }
+    comments = [
+        {"id": 502, "pull_request_review_id": 501, "path": "README.md", "line": 1,
+         "diff_hunk": "@@ -1 +1 @@\n-old\n+new", "body": "Rename this heading.",
+         "created_at": "2026-01-01T00:03:01Z", "user": {"login": "alex", "type": "User"}},
+        {"id": 503, "pull_request_review_id": 501, "path": "factory/x.py", "original_line": 2,
+         "diff_hunk": "@@ -1,2 +1,2 @@", "body": "Handle this case.",
+         "created_at": "2026-01-01T00:03:02Z", "user": {"login": "alex", "type": "User"}},
+    ]
+    repo.reviews = lambda number: [review]
+    repo.review_comments = lambda number: comments
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "message"
+    assert ticket["started_by"] == "alex"
+    for expected in ("Please fix both files.", "README.md:1", "Rename this heading.",
+                     "factory/x.py:2", "Handle this case.", "@@ -1 +1 @@"):
+        assert expected in ticket["request"]
+    assert len(jobs.started) == 1
+    a.action("stop", 7, {}, "alex")
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "stopped"
+
+
+def test_unauthorized_and_bot_reviews_do_not_queue(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    repo.reviews = lambda number: [
+        {"id": 601, "state": "CHANGES_REQUESTED", "body": "No", "submitted_at": "2026-01-01T00:03:00Z",
+         "user": {"login": "mallory", "type": "User"}},
+        {"id": 602, "state": "CHANGES_REQUESTED", "body": "Bot", "submitted_at": "2026-01-01T00:03:00Z",
+         "user": {"login": "demo[bot]", "type": "Bot"}},
+    ]
+    repo.review_comments = lambda number: [
+        {"id": 603, "pull_request_review_id": 601, "path": "README.md", "line": 1, "body": "@demo hi",
+         "created_at": "2026-01-01T00:03:01Z", "user": {"login": "mallory", "type": "User"}},
+        {"id": 604, "pull_request_review_id": 602, "path": "README.md", "line": 1, "body": "@demo bot",
+         "created_at": "2026-01-01T00:03:02Z", "user": {"login": "demo[bot]", "type": "Bot"}},
+    ]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "pr_open"
+    assert len(jobs.started) == 1
+
+
+def test_inline_mention_queues_followup_and_publish_comments_sha(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    repo.reviews = lambda number: [
+        {"id": 701, "state": "COMMENTED", "body": "Review note.", "submitted_at": "2026-01-01T00:03:00Z",
+         "user": {"login": "alex", "type": "User"}},
+    ]
+    repo.review_comments = lambda number: [
+        {"id": 702, "pull_request_review_id": 701, "path": "README.md", "line": 1,
+         "diff_hunk": "@@ -1 +1 @@", "body": "@demo please adjust this.",
+         "created_at": "2026-01-01T00:03:01Z", "user": {"login": "alex", "type": "User"}},
+    ]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "message"
+    assert "@demo please adjust this." in ticket["request"]
+    calls = []
+    repo.comment = lambda number, body, marker=None: calls.append((number, body, marker)) or {"id": 900}
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("second\n")})
+    sha = repo.pull()["head"]["sha"]
+    assert len(calls) == 1
+    number, body, marker = calls[0]
+    assert number == 9 and sha in body and "Done" in body and sha in marker
+    a.sync()
+    assert len(calls) == 1
+
+
+def test_low_auto_merge_merges_only_low_impact_bound_to_head_and_base(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    for bad in ("high", "auto", ""):
+        with pytest.raises(ValueError):
+            a.action("settings", None, {"auto_merge_level": bad}, "alex")
+    assert a.settings()["auto_merge_level"] == "off"
+    for level in ("shadow", "low_medium", "off"):
+        a.action("settings", None, {"auto_merge_level": level}, "alex")
+        assert a.settings()["auto_merge_level"] == level
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("low\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    sha = repo.pull()["head"]["sha"]
+    calls = []
+    original = repo.merge
+
+    def merge(number, sha, base=None):
+        calls.append((number, sha, base))
+        return original(number, sha, base=base)
+
+    repo.merge = merge
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "merged" and ticket["merged_by"] == "factory-auto"
+    assert calls == [(9, sha, "main")]
+    with pool.connection() as c:
+        rows = c.execute("SELECT kind, data FROM decision_events WHERE kind='auto_merge'").fetchall()
+    assert len(rows) == 1 and rows[0]["data"]["head_sha"] == sha and rows[0]["data"]["base"] == "main"
+
+
+
+def test_auto_merge_eligibility_blocks_and_then_merges(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("x\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "revise", "findings": []})
+    state = {"ci": "passed"}
+    repo.pr = lambda number: dict(repo.pull(), ci=state["ci"], mergeable=True)
+    repo.reviews = lambda number: []
+    a.sync()
+    assert repo.merged == 0
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t["review"] = {"verdict": "approve", "findings": []}
+        a.save(c, t)
+    repo.reviews = lambda number: [{"id": 0, "state": "CHANGES_REQUESTED", "body": "Fix",
+                                    "submitted_at": "2026-01-01T00:00:00Z", "user": {"login": "alex", "type": "User"}}]
+    a.sync()
+    assert repo.merged == 0
+    repo.reviews = lambda number: []
+    state["ci"] = "failed"
+    a.sync()
+    assert repo.merged == 0
+    state["ci"] = "passed"
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t["tested"] = []
+        a.save(c, t)
+    a.sync()
+    assert repo.merged == 0
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t["tested"] = ["ran `pytest`: passed"]
+        a.save(c, t)
+    a.sync()
+    assert repo.merged == 1 and a.state()["tickets"][0]["merged_by"] == "factory-auto"
+
+
+def test_behind_auto_merge_updates_branch_once_then_merges_after_ci(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("low\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    old, branch, updates = repo.pull()["head"]["sha"], repo.branch, []
+    repo.update_branch = lambda number, sha: updates.append((number, sha))
+    state = {"pull": dict(number=9, state="open", head=dict(ref=branch, sha=old),
+                          base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                          ci="passed", mergeable=False, mergeable_state="behind")}
+    repo.pulls = lambda: [state["pull"]]
+    repo.pr = lambda number: state["pull"]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert updates == [(9, old)] and repo.merged == 0
+    assert ticket["status"] == "pr_open" and ticket["branch_updates"] == [[9, old, "base-1"]]
+    a.sync()
+    assert updates == [(9, old)] and repo.merged == 0
+
+    updated = "b" * 40
+    repo.commits = lambda branch=None: [dict(
+        sha=updated, parents=[{"sha": old}, {"sha": "base-1"}],
+        author=dict(login="alex", type="User"), committer=dict(login="alex", type="User"))]
+    state["pull"] = dict(state["pull"], head=dict(ref=branch, sha=updated),
+                         mergeable=True, mergeable_state="clean")
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert updates == [(9, old)]
+    assert repo.merged == 1 and ticket["status"] == "merged" and ticket["merged_by"] == "factory-auto"
+
+
+def test_shadow_records_would_auto_merge_and_human_decisions_across_interfaces(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "shadow"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("x\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    repo.comment = lambda *args: {"id": 500}
+    with a.store.lock(8) as c:
+        stamp = int(time.time())
+        a.store.save(c, dict(number=8, title="Question", body="Which?", created_at=stamp,
+                             updated_at=stamp, status="question", question="Which?", started_by="alex",
+                             run=0, messages=[]))
+        a.store.bind_slack_thread(c, "C1", "100.1", 8)
+    assert a.handle_slack(dict(login="alex", channel="C1", ts="100.2", thread_ts="100.1", text="Use A.")) == 8
+    repo.reviews = lambda number: [{"id": 77, "state": "APPROVED", "body": "Looks good",
+                                    "submitted_at": "2026-01-01T00:00:00Z", "user": {"login": "alex", "type": "User"}}]
+    a.sync()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert repo.merged == 0 and ticket["status"] == "pr_open"
+    with pool.connection() as c:
+        rows = c.execute("SELECT data FROM decision_events WHERE kind='shadow'").fetchall()
+    assert len(rows) == 1 and rows[0]["data"]["would_auto_merge"] is True
+    a.action("merge", 7, {"sha": ticket["head_sha"]}, "alex")
+    state = a.state()
+    assert state["north_star"]["shadow_agreement_streak"] == 1
+    assert state["north_star"]["decisions_per_merged_pr"] == 4.0
+    with pool.connection() as c:
+        rows = [(r["kind"], r["interface"], r["actor"]) for r in c.execute(
+            "SELECT kind, interface, actor FROM decision_events ORDER BY id")]
+    assert ("answer", "slack", "alex") in rows
+    assert ("review", "github", "alex") in rows
+    assert ("review", "engine", "factory") in rows
+    assert ("merge", "web", "alex") in rows
+
+
+@pytest.mark.parametrize("reference", ["pr", "sha"])
+def test_revert_demotes_to_shadow_notifies_and_is_idempotent(system, reference):
+    (a, _), repo, jobs, pool = system
+    a.slack = True
+    a.sync()
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("x\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "merged"
+    repo.git("checkout", "main")
+    message = "Revert auto merge (#9)" if reference == "pr" else f"Revert commit {ticket['head_sha']}"
+    repo.git("commit", "--allow-empty", "-m", message)
+    a.sync()
+    state = a.state()
+    assert state["auto_merge_level"] == "shadow"
+    assert state["north_star"]["circuit_breaker"] == "tripped"
+    with pool.connection() as c:
+        events = c.execute("SELECT data FROM decision_events WHERE kind='circuit_breaker'").fetchall()
+        alerts = c.execute("SELECT ticket, payload FROM slack_runs WHERE run=0").fetchall()
+    assert len(events) == 1 and events[0]["data"]["pr_number"] == 9
+    assert len(alerts) == 1 and "revert" in alerts[0]["payload"]["summary"].lower()
+    a.sync()
+    with pool.connection() as c:
+        assert c.execute("SELECT count(*) AS n FROM decision_events WHERE kind='circuit_breaker'").fetchone()["n"] == 1
+        assert c.execute("SELECT count(*) AS n FROM slack_runs WHERE run=0").fetchone()["n"] == 1
+    a.action("settings", None, {"auto_merge_level": "off"}, "alex")
+    repo.git("commit", "--allow-empty", "-m", "Revert again (#9)")
+    a.sync()
+    assert a.settings()["auto_merge_level"] == "off"
+    with pool.connection() as c:
+        row = c.execute("SELECT data FROM decision_events WHERE kind='circuit_breaker' ORDER BY id DESC LIMIT 1").fetchone()
+    assert row and row["data"]["demoted"] is False
+
+
+def test_north_star_quality_metrics_and_idempotent_sync(system):
+    (a, _), repo, jobs, pool = system
+    empty = a.state()["north_star"]
+    assert empty["first_try_ci_pass_rate"] == 0.0
+    assert empty["auto_repair_count"] == 0
+    assert empty["review_revision_rate"] == 0.0
+    assert empty["cost_per_merged_pr"] == 0.0
+
+    a.action("settings", None, {"repair_ci": "true"}, "alex")
+    a.sync()
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="head-1"),
+                base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda number: pull
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-1", published_sha="head-1", started_by="alex")
+    a.sync()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert ticket["status"] == "queued" and ticket["kind"] == "ci"
+    metrics = a.state()["north_star"]
+    assert metrics["auto_repair_count"] == 1
+    assert metrics["first_try_ci_pass_rate"] == 0.0
+
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-1", published_sha="head-1", started_by="alex")
+    a.sync()
+    assert next(t for t in a.state()["tickets"] if t["number"] == 7)["status"] == "pr_open"
+    assert a.state()["north_star"]["auto_repair_count"] == 1
+
+    pull = dict(pull, head=dict(ref="teeny-tiny/7-1", sha="head-2"), ci="passed")
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    with pool.connection() as c:
+        rows = c.execute("SELECT event_key, data FROM decision_events WHERE kind='ci_result' ORDER BY id").fetchall()
+    assert [(r["data"]["first_try"], r["data"]["passed"]) for r in rows] == [(True, False), (False, True)]
+
+    review = {"id": 501, "state": "CHANGES_REQUESTED", "body": "Fix it",
+              "submitted_at": "2026-01-01T00:03:00Z", "user": {"login": "alex", "type": "User"}}
+    repo.reviews = lambda number: [review]
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    assert a.state()["north_star"]["review_revision_rate"] == 1.0
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    assert a.state()["north_star"]["review_revision_rate"] == 1.0
+
+    with pool.connection() as c:
+        a.store.save(c, dict(number=8, title="Fallback cost", body="", created_at=1, updated_at=1,
+                             status="merged", run=1, cost_usd=1.5, messages=[]))
+        a.store.save(c, dict(number=9, title="Recorded cost", body="", created_at=1, updated_at=1,
+                             status="merged", run=1, cost_usd=99.0, messages=[]))
+        a.store.record_decision(c, "ci_result", "ci_result:8:1:sha-a", 8, data=dict(
+            run=1, pr_number=10, head_sha="sha-a", status="passed", passed=True, first_try=True))
+        a.store.record_decision(c, "review", "decision:review:github:10:70", 9, "github", "alex",
+                                dict(state="APPROVED", pr_number=10, head_sha="sha-b"))
+        a.store.record_decision(c, "pr", "run:900:pr", 9, data=dict(status="pr", spend=2.5))
+    metrics = a.state()["north_star"]
+    assert metrics["first_try_ci_pass_rate"] == pytest.approx(1 / 3)
+    assert metrics["auto_repair_count"] == 1
+    assert metrics["review_revision_rate"] == 0.5
+    assert metrics["cost_per_merged_pr"] == pytest.approx(2.0)
+    assert metrics["merged_prs"] == 2
+
+    def event_counts():
+        with pool.connection() as c:
+            return {r["kind"]: r["n"] for r in c.execute(
+                "SELECT kind, count(*) AS n FROM decision_events GROUP BY kind")}
+    before = event_counts()
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    a.sync()
+    assert event_counts() == before
+
+
+def test_eval_case_promotion_pins_merged_base_and_captures_tests(system):
+    (a, _), repo, jobs, pool = system
+    branch = "teeny-tiny/7-19"
+    repo.git("checkout", "-b", branch)
+    head = repo.main(**{"tests/new_test.py": "assert True\n"})
+    repo.git("checkout", "main")
+    base = repo.git("rev-parse", "HEAD")
+    repo.git("merge", "--no-ff", branch, "-m", "Merge")
+    merge = repo.git("rev-parse", "HEAD")
+    a.sync()
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t.update(status="merged", pr_number=9, branch=branch, head_sha=head)
+        a.store.save(c, t)
+    repo.pr = lambda n: {"number": 9, "state": "closed", "merged": True, "merge_commit_sha": merge,
+                         "head": {"ref": branch, "sha": head}, "base": {"ref": "main", "sha": base}}
+    case = a.eval_case({"ticket": 7}, "alex")
+    assert case["base_sha"] == base and set(case["held_out_files"]) == {"tests/new_test.py"}
+    updated = a.update_eval_case(case["id"], {"prompt": "Updated", "enabled": False}, "alex")
+    assert updated["prompt"] == "Updated" and updated["enabled"] is False
+
+
+def test_eval_suite_queues_behind_live_work_and_runs_without_side_effects(system, tmp_path):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    case = a.eval_case({"ticket": 7, "prompt": "Do thing", "expected_outcome": "pr",
+                        "check_override": "test -f tests/held.py",
+                        "held_out_files": {"tests/held.py": encode("held\n")}}, "alex")
+    workflow_text = """workflow:
+  - name: Plan
+    do: Read
+    read_only: true
+  - name: Implement
+    do: Do
+  - name: PR Review
+    do: Review
+    review: true
+check: test -f README.md
+"""
+    suite = a.eval_suite({"cases": [case["id"]], "variants": [{"model": "cpa/candidate", "workflow": workflow_text}],
+                          "spend_limit_usd": 2.0}, "alex")
+    n = suite["runs"][0]
+    assert n > 1_000_000_000_000
+    assert a.store.active().index(7) < a.store.active().index(n)
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t.update(status="stopped")
+        a.store.save(c, t)
+    repo.create_pull = lambda *args: pytest.fail("eval must not open a PR")
+    repo.comment = lambda *args, **kwargs: pytest.fail("eval must not comment")
+    a.publisher.publish = lambda *args, **kwargs: pytest.fail("eval must not publish")
+    start_worker(a, jobs)
+    run_gate_worker(create_gate(pool, {}), jobs, max(jobs.started), tmp_path)
+    a.tick()
+    with a.store.lock(n) as c:
+        row = a.store.ticket(c, n)
+        assert row["status"] == "pr" and row["outcome_ok"] is True
+        assert row["repo_check_passed"] is False and row["held_out_passed"] is True
+        assert row["changed_files"] >= 1 and row["changed_lines"] >= 1 and row["duration_s"] >= 0
+    assert all(t["number"] != n for t in a.state()["tickets"])
+    results = a.eval_suite_results(suite["id"])
+    metrics = results["variants"][0]["metrics"]
+    assert metrics["outcome_pass_rate"] == 1.0 and metrics["repo_check_pass_rate"] == 0.0
+    assert metrics["held_out_pass_rate"] == 1.0 and metrics["review_approve_rate"] == 1.0
+
+
+def test_eval_case_validates_held_out_paths_and_content(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    with pytest.raises(ValueError):
+        a.eval_case({"ticket": 7, "held_out_files": {"../evil.py": encode("x\n")}}, "alex")
+    with pytest.raises(ValueError):
+        a.eval_case({"ticket": 7, "held_out_files": {"tests/held.py": "not base64!"}}, "alex")
+    case = a.eval_case({"ticket": 7}, "alex")
+    with pytest.raises(ValueError):
+        a.update_eval_case(case["id"], {"held_out_files": {"tests/held.py": "abc"}}, "alex")
+
+
+def test_eval_suite_cost_per_pass_is_none_without_passes(system):
+    (a, _), repo, jobs, pool = system
+    with a.store.lock(-6) as c:
+        a.store.put(c, "eval_suites", [{"id": 1, "cases": [1], "variants": [{"model": "cpa/m", "workflow": ""}],
+                                        "spend_limit_usd": 1.0, "runs": [99], "created_at": 1}])
+        a.store.save(c, {"number": 99, "kind": "eval", "status": "failed", "outcome_ok": False,
+                         "eval": {"suite_id": 1, "case_id": 1, "variant": 0}})
+    metrics = a.eval_suite_results(1)["variants"][0]["metrics"]
+    assert metrics["cost_per_pass_usd"] is None
+
+
+def test_eval_case_explicit_base_validates_reachability_and_skips_cross_merge_held_out(system):
+    (a, _), repo, jobs, pool = system
+    branch = "teeny-tiny/7-19"
+    repo.git("checkout", "-b", branch)
+    head = repo.main(**{"tests/new_test.py": "assert True\n"})
+    repo.git("checkout", "main")
+    base = repo.git("rev-parse", "HEAD")
+    repo.git("merge", "--no-ff", branch, "-m", "Merge")
+    merge = repo.git("rev-parse", "HEAD")
+    a.sync()
+    with a.store.lock(7) as c:
+        t = a.store.ticket(c, 7)
+        t.update(status="merged", pr_number=9, branch=branch, head_sha=head)
+        a.store.save(c, t)
+    repo.pr = lambda n: {"number": 9, "state": "closed", "merged": True, "merge_commit_sha": merge,
+                         "head": {"ref": branch, "sha": head}, "base": {"ref": "main", "sha": base}}
+    case = a.eval_case({"ticket": 7, "base_sha": base}, "alex")
+    assert case["base_sha"] == base and case["held_out_files"] == {}
+    with pytest.raises(ValueError, match="not reachable"):
+        a.eval_case({"ticket": 7, "base_sha": "0" * 40}, "alex")
+
+
+def test_eval_suite_allocates_synthetic_ticket_numbers_above_real_issues(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    case = a.eval_case({"ticket": 7, "prompt": "Do thing", "held_out_files": {}}, "alex")
+    variants = [{"model": "cpa/a", "workflow": ""}, {"model": "cpa/b", "workflow": ""}]
+    first = a.eval_suite({"cases": [case["id"]], "variants": variants, "spend_limit_usd": 2.0}, "alex")
+    second = a.eval_suite({"cases": [case["id"]], "variants": variants, "spend_limit_usd": 2.0}, "alex")
+    assert all(n > 1_000_000_000_000 for n in first["runs"])
+    assert second["runs"][0] > first["runs"][-1]
+
+
+def test_eval_suite_empty_workflow_variant_uses_default_workflow(system):
+    (a, _), repo, jobs, pool = system
+    repo.workflow = lambda: """workflow:
+  - name: Live Production
+    do: Production step
+check: test -f README.md
+"""
+    a.sync()
+    case = a.eval_case({"ticket": 7, "prompt": "Do thing", "held_out_files": {}}, "alex")
+    suite = a.eval_suite({"cases": [case["id"]], "variants": [{"model": "cpa/candidate", "workflow": ""}],
+                          "spend_limit_usd": 1.0}, "alex")
+    n = suite["runs"][0]
+    with a.store.lock(n) as c:
+        t = a.store.ticket(c, n)
+        a.advance(c, t)
+        a.store.save(c, t)
+    assert [s["name"] for s in t["steps"]] == ["Plan", "Implement", "Check"]
+    assert t["task"]["check"] == ""
+
+
+def test_followup_preserves_impact_floor_and_accumulates_run_history(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=1.5 WHERE id=%s", (key[0],))
+    finish_result(a, jobs, pool, {"README.md": encode("first\n")}, impact="high",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    t = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    first_sha = t["head_sha"]
+    assert t["first_published_sha"] == first_sha
+    assert t["total_cost_usd"] == pytest.approx(1.5)
+    first_history = t["run_history"][0]
+    assert first_history["run"] == 1 and first_history["status"] == "pr"
+    assert first_history["cost_usd"] == pytest.approx(1.5) and first_history["impact"] == "high"
+    assert first_history["verdict"] == "approve"
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        a.queue(c, ticket, "alex", "Follow up", "work")
+        a.save(c, ticket)
+    assert ticket["prior_impact"] == "high" and "impact" not in ticket
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        task = c.execute("SELECT task FROM jobs WHERE ticket=7").fetchone()["task"]
+    assert task["prior_impact"] == "high"
+    key = max(jobs.started)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.5 WHERE id=%s", (key[0],))
+    finish_result(a, jobs, pool, {"README.md": encode("second\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "revise", "findings": []})
+    t = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert t["impact"] == "high" and t["prior_impact"] == "high"
+    assert t["first_published_sha"] == first_sha and t["published_sha"] == t["head_sha"] != first_sha
+    assert t["cost_usd"] == pytest.approx(0.5) and t["total_cost_usd"] == pytest.approx(2.0)
+    assert len(t["run_history"]) == 2 and t["run_history"][0] == first_history
+    assert t["run_history"][1]["run"] == 2 and t["run_history"][1]["impact"] == "high"
+    assert t["run_history"][1]["verdict"] == "revise"
+    assert a.state()["north_star"]["review_revision_rate"] == 1.0
+
+
+@pytest.mark.parametrize("mode", ["timeout", "error"])
+def test_failed_and_timed_out_runs_accumulate_spend_and_history(system, mode, monkeypatch):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket.update(total_cost_usd=1.0, impact="medium", review={"verdict": "approve"})
+        a.save(c, ticket)
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.75 WHERE id=%s", (key[0],))
+    if mode == "timeout":
+        with pool.connection() as c:
+            c.execute("UPDATE jobs SET deadline=0 WHERE id=%s", (key[0],))
+    else:
+        def boom(*args, **kwargs):
+            raise ValueError("worker failed")
+        monkeypatch.setattr(a.cluster, "status", boom)
+    a.tick()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert ticket["status"] == "failed"
+    assert ticket["total_cost_usd"] == pytest.approx(1.75)
+    entry = ticket["run_history"][-1]
+    assert entry["run"] == 1 and entry["status"] == "failed"
+    assert entry["cost_usd"] == pytest.approx(0.75)
+    assert entry["impact"] == "medium" and entry["verdict"] == "approve"
+    assert entry["started_at"] and entry["ended_at"]
+
+
+@pytest.mark.parametrize("mode", ["timeout", "error"])
+def test_eval_failed_runs_accumulate_spend_and_history(system, mode, monkeypatch):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    case = a.eval_case({"ticket": 7, "prompt": "Do thing", "held_out_files": {}}, "alex")
+    suite = a.eval_suite({"cases": [case["id"]], "variants": [{"model": "cpa/candidate", "workflow": ""}],
+                          "spend_limit_usd": 1.0}, "alex")
+    n = suite["runs"][0]
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    with pool.connection() as c:
+        c.execute("UPDATE jobs SET spent=0.4, deadline=0 WHERE id=%s", (key[0],))
+    if mode == "error":
+        def boom(*args, **kwargs):
+            raise ValueError("eval worker failed")
+        monkeypatch.setattr(a.cluster, "status", boom)
+    a.tick()
+    with a.store.lock(n) as c:
+        ticket = a.store.ticket(c, n)
+    assert ticket["status"] == "failed"
+    assert ticket["cost_usd"] == pytest.approx(0.4) and ticket["total_cost_usd"] == pytest.approx(0.4)
+    entry = ticket["run_history"][-1]
+    assert entry["run"] == 1 and entry["status"] == "failed" and entry["cost_usd"] == pytest.approx(0.4)
+    assert entry["started_at"] and entry["ended_at"]
+
+
+def test_internal_review_approve_and_revise_rates(system):
+    (a, _), _, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    key = max(jobs.started)
+    finish_result(a, jobs, pool, {"README.md": encode("first\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "approve", "findings": []})
+    assert a.state()["north_star"]["review_revision_rate"] == 0.0
+    with pool.connection() as c:
+        rows = c.execute("SELECT kind, data FROM decision_events WHERE kind IN ('review', 'review_revision') ORDER BY id").fetchall()
+    assert [(r["kind"], r["data"]["pr_number"], r["data"]["review_id"]) for r in rows] == [("review", 9, key[0])]
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        a.queue(c, ticket, "alex", "Follow up", "work")
+        a.save(c, ticket)
+    start_worker(a, jobs)
+    finish_result(a, jobs, pool, {"README.md": encode("second\n")}, impact="low",
+                  tested=["ran `pytest`: passed"], review={"verdict": "revise", "findings": []})
+    assert a.state()["north_star"]["review_revision_rate"] == 1.0
+
+
+def test_auto_repair_logs_upcoming_run_and_uses_cumulative_spend(system):
+    (a, _), repo, _, pool = system
+    a.action("settings", None, {"repair_ci": "true", "spend_limit_usd": 2}, "alex")
+    a.sync()
+    pull = dict(number=9, state="open", head=dict(ref="teeny-tiny/7-1", sha="head-1"),
+                base=dict(ref="main", sha="base-1"), html_url="https://example.test/9",
+                ci="failed", failed_checks=["tests"])
+    repo.pulls = lambda: [pull]
+    repo.pr = lambda number: pull
+    reset_pr_open(a, run=1, pr_number=9, head_sha="head-1", published_sha="head-1",
+                  first_published_sha="head-1", started_by="alex")
+    a.sync()
+    with pool.connection() as c:
+        row = c.execute("SELECT data FROM decision_events WHERE kind='auto_repair' ORDER BY id DESC LIMIT 1").fetchone()
+    assert row["data"]["run"] == 2
+    reset_pr_open(a, run=2, pr_number=9, head_sha="head-2", published_sha="head-2", started_by="alex")
+    pull["head"]["sha"] = "head-2"
+    pull["ci"] = "passed"
+    a.sync()
+    with pool.connection() as c:
+        rows = c.execute("SELECT data FROM decision_events WHERE kind='ci_result' ORDER BY id").fetchall()
+    assert rows[-1]["data"]["first_try"] is False and rows[-1]["data"]["passed"] is True
+    assert a.state()["north_star"]["first_try_ci_pass_rate"] == 0.0
+    pull["ci"] = "failed"
+    pull["head"]["sha"] = "head-3"
+    reset_pr_open(a, run=2, pr_number=9, head_sha="head-3", published_sha="head-3",
+                  cost_usd=0, total_cost_usd=2, started_by="alex")
+    a.sync()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert ticket["status"] == "pr_open" and [9, "head-3"] not in ticket["auto_repairs"]
+
+
+def test_eval_cost_per_pass_counts_only_validated_passes(system):
+    (a, _), repo, _, pool = system
+    with a.store.lock(-6) as c:
+        a.store.put(c, "eval_suites", [{"id": 1, "cases": [1], "variants": [{"model": "cpa/m", "workflow": ""}],
+                                        "spend_limit_usd": 1.0, "runs": [99, 100, 101, 102], "created_at": 1}])
+        base = {"kind": "eval", "eval": {"suite_id": 1, "case_id": 1, "variant": 0}}
+        for n, kw in [(99, dict(outcome_ok=True, repo_check_passed=True, held_out_passed=True, cost_usd=2.0)),
+                      (100, dict(outcome_ok=True, repo_check_passed=True, held_out_passed=False, cost_usd=1.0,
+                                 eval={"suite_id": 1, "case_id": 1, "variant": 0, "held_out_files": {"tests/x.py": "eA=="}})),
+                      (101, dict(outcome_ok=True, repo_check_passed=False, held_out_passed=True, cost_usd=1.0)),
+                      (102, dict(outcome_ok=False, repo_check_passed=True, held_out_passed=True, cost_usd=1.0))]:
+            a.store.save(c, dict(base, number=n, status="pr", **kw))
+    metrics = a.eval_suite_results(1)["variants"][0]["metrics"]
+    assert metrics["outcome_pass_rate"] == 0.75
+    assert metrics["cost_per_pass_usd"] == pytest.approx(5.0)
+
+
+def test_sync_failures_are_logged_and_counted_per_ticket(system, caplog, monkeypatch):
+    (a, _), repo, _, _ = system
+    a.sync()
+    def boom(*args, **kwargs):
+        raise ValueError("sync boom")
+    monkeypatch.setattr(a, "refresh", boom)
+    with caplog.at_level("WARNING"):
+        a.sync()
+        a.sync()
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == 7)
+    assert ticket["sync_error_count"] == 2
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "ticket 7" in r.getMessage()]
+    assert len(warnings) >= 2 and all("ValueError" in message for message in warnings)
+
+
+def test_eval_events_do_not_pollute_review_revision_rate(system):
+    (a, _), repo, _, pool = system
+    a.sync()
+    with pool.connection() as c:
+        a.store.save(c, dict(number=1_000_000_000_001, kind="eval", status="pr", run=1,
+                             review={"verdict": "revise"}, cost_usd=0, messages=[]))
+        a.store.record_decision(c, "review_revision", "review_revision:internal:eval",
+                                1_000_000_000_001, data=dict(pr_number=99, review_id=1, head_sha="sha"))
+        a.store.record_decision(c, "review_revision", "review_revision:no-pr", 7, data={})
+    metrics = a.state()["north_star"]
+    assert metrics["review_revision_rate"] == 0.0
+
+
+def test_sync_label_and_cancel_failures_are_logged_and_counted(system, caplog, monkeypatch):
+    (a, _), repo, _, _ = system
+    a.sync()
+    with a.store.lock(50) as c:
+        a.store.save(c, {"number": 50, "title": "Queued", "body": "", "created_at": 1, "updated_at": 1,
+                         "status": "queued", "run": 1, "kind": "work", "messages": []})
+    calls = {"n": 0}
+    def fail_label(label):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise ValueError("label boom")
+        return []
+    monkeypatch.setattr(repo, "issues", fail_label)
+    with caplog.at_level("WARNING"):
+        a.sync()
+    with a.store.lock(50) as c:
+        assert a.store.ticket(c, 50)["sync_error_count"] == 1
+    assert any("ticket 50" in r.getMessage() and "ValueError" in r.getMessage() for r in caplog.records)
+    monkeypatch.setattr(repo, "issues", lambda label: [])
+    def cancel_boom(c, t):
+        raise RuntimeError("cancel boom")
+    monkeypatch.setattr(a, "_cancel_job", cancel_boom)
+    with caplog.at_level("WARNING"):
+        a.sync()
+    with a.store.lock(50) as c:
+        assert a.store.ticket(c, 50)["sync_error_count"] == 2
+    assert any("ticket 50" in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records)

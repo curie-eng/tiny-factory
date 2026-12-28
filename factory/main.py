@@ -17,7 +17,6 @@ from .github import GitHub
 from .hooks import hooks
 from .jira import JiraTracker
 from .linear import Linear
-from .notifications import Slack
 from .publish import Publisher
 from .providers import Providers, model_url
 from .slack import SlackBot
@@ -82,7 +81,6 @@ def provider_store(pool, config, secret):
         else:
             env_model = dict(host=host, name="OpenRouter" if host == "openrouter.ai" else host)
     key = config.get("TF_PROVIDER_KEY") or secret("provider-key") or config["TF_WORKER_SECRET"]
-    config["TF_PROVIDER_KEY"] = key
     directory = Path(config.get("TF_SECRETS_DIR", "/secrets"))
 
     def local_admin():
@@ -95,6 +93,13 @@ def provider_store(pool, config, secret):
 
 
 class Disconnected:
+    can_reopen = False
+    commits = None
+    login = ""
+    author_email = ""
+
+    def reviews(self, number): return []
+    def review_comments(self, number): return []
     def __getattr__(self, name):
         raise ValueError("Connect a code host in Admin first.")
 
@@ -110,10 +115,8 @@ def refresh_providers(engine, providers, public_url=""):
     bitbucket = providers.bitbucket(values["bitbucket"]) if values.get("bitbucket") else None
     host = (bitbucket if code == "bitbucket" else github) or Disconnected()
     tracker = github
-    external = (providers.jira(values["jira"]) if tickets == "jira" and values.get("jira")
-                else providers.linear(values["linear"]) if tickets == "linear" and values.get("linear")
-                else providers.linear(values["linear"]) if tickets == "both" and values.get("linear")
-                else providers.jira(values["jira"]) if tickets == "both" and values.get("jira") else None)
+    external = (providers.linear(values["linear"]) if tickets in ("linear", "both") and values.get("linear")
+                else providers.jira(values["jira"]) if tickets in ("jira", "both") and values.get("jira") else None)
     engine.host, engine.tracker, engine.external, engine.ticket_source = host, tracker, external, tickets
     engine.publisher = Publisher(host) if not isinstance(host, Disconnected) else host
     if getattr(engine, "slack_bot", None):
@@ -143,9 +146,7 @@ def main():
                           min_size=2, max_size=16, timeout=5, check=ConnectionPool.check_connection)
     store = Store(pool)
     providers = provider_store(pool, config, secret)
-    slack_url = secret("slack-webhook")
-    slack = Slack(slack_url, config["TF_PUBLIC_URL"]) if slack_url else None
-    engine = Engine(store, None, None, None, Cluster(config), config, notifications=bool(slack))
+    engine = Engine(store, None, None, None, Cluster(config), config)
     refresh_providers(engine, providers, config.get("TF_PUBLIC_URL", ""))
     app = create_app(engine, pool, config, providers)
     webhook = secret("webhook-secret").encode()
@@ -155,8 +156,6 @@ def main():
     if webhook or linear_hook or jira_hook or bb_hook:
         signed = hooks(store, engine.repo, webhook, linear_hook, jira_hook, bb_hook)
         Thread(target=serve, args=(signed,), kwargs=dict(port=8083, threads=4), daemon=True).start()
-    if slack:
-        Thread(target=loop, args=(lambda: store.deliver(slack), 1), daemon=True).start()
 
     def listen():
         if bot := engine.slack_bot:
@@ -200,7 +199,7 @@ def main():
         Thread(target=loop, args=(step, delay), daemon=True).start()
     gate = create_gate(pool, config, providers)
     Thread(target=serve, args=(gate,), kwargs=dict(port=8081, threads=12), daemon=True).start()
-    serve(app, port=8080, threads=144, connection_limit=512, expose_tracebacks=False)
+    serve(app, port=8080, threads=32, connection_limit=512, expose_tracebacks=False)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Two-way Slack Socket Mode and Block Kit adapter for one configured channel."""
+import json
 import re
 from contextlib import suppress
 from threading import Event
@@ -14,6 +15,7 @@ STATUS_LABELS = {
     "waiting_ci": "Waiting on checks", "merging": "Merging after checks", "pr_open": "PR ready",
     "question": "Needs answer", "merged": "Merged", "failed": "Failed",
     "stopped": "Stopped", "no_pr": "Done (no PR)", "closed": "Closed",
+    "circuit_breaker": "Auto-merge paused",
 }
 
 class SlackRateLimit(RuntimeError):
@@ -43,6 +45,7 @@ class SlackBot:
         self.users, self.public = dict(users), public_url.rstrip("/")
         self.api, self.socket_client = api.rstrip("/"), socket_client
         self.web_client = web_client or WebClient(token=bot_token, base_url=self.api, timeout=15, retry_handlers=[])
+        self._bot_user_id = ""
         self._channel_id = self.channel if re.fullmatch(r"[CG][A-Z0-9]{8,}", self.channel) else ""
 
     def _call(self, method, payload=None):
@@ -63,8 +66,10 @@ class SlackBot:
         return response.data
 
     def auth(self):
-        self._bot_user_id = getattr(self, "_bot_user_id", "") or self._call("auth.test").get("user_id") or ""
-        if not self._bot_user_id: raise RuntimeError("Slack auth.test did not return user_id.")
+        if not self._bot_user_id:
+            self._bot_user_id = self._call("auth.test").get("user_id") or ""
+            if not self._bot_user_id:
+                raise RuntimeError("Slack auth.test did not return user_id.")
         return self._bot_user_id
 
     def resolve_channel(self):
@@ -162,29 +167,59 @@ class SlackBot:
             app_token=self.app_token, web_client=self.web_client, auto_reconnect_enabled=False)
         done, failure = Event(), []
 
-        def handle_request(sock, request):
+        def finish(*_):
+            client.current_session = None
+            if runner := getattr(client, "current_session_runner", None):
+                runner.event.set()
+            done.set()
+
+        def handle_message(sock, message, _raw):
             try:
-                if request.type == "events_api" and (parsed := self.parse_event(request.to_dict())):
+                if message.get("type") == "events_api" and (parsed := self.parse_event(message)):
                     for attempt in range(5):
                         try:
                             on_event(parsed)
                             break
                         except BlockingIOError:
-                            if attempt == 4: raise
+                            if attempt == 4:
+                                raise
                             sleep(0.2 * (attempt + 1))
-                if request.envelope_id:
-                    sock.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
-                if request.type == "disconnect": done.set()
+                if eid := message.get("envelope_id"):
+                    sock.send_socket_mode_response(SocketModeResponse(envelope_id=eid))
             except BaseException as exc:
                 failure.append(exc)
-                done.set()
+                finish()
 
-        client.socket_mode_request_listeners.append(handle_request)
+        def handle_raw(_ws, raw):
+            with suppress(Exception):
+                msg = json.loads(raw)
+                if msg.get("type") == "disconnect":
+                    if eid := msg.get("envelope_id"):
+                        client.send_socket_mode_response(SocketModeResponse(envelope_id=eid))
+                    finish()
+
+        if hasattr(client, "message_listeners"):
+            client.message_listeners.append(handle_message)
+        has_hooks = hasattr(client, "on_close_listeners")
+        if has_hooks:
+            client.on_close_listeners.append(finish)
+            client.on_error_listeners.append(finish)
+            client.on_message_listeners.append(handle_raw)
+            client.connect_to_new_endpoint = finish
         try:
             client.connect()
-            while not done.is_set() and not (stop and stop.is_set()) and client.is_connected():
+            while not done.is_set() and not (stop and stop.is_set()) and (has_hooks or client.is_connected()):
                 done.wait(0.05)
-            if failure: raise failure[0]
+            queue = getattr(client, "message_queue", None)
+            for _ in range(40):
+                if not queue or queue.empty() or failure:
+                    break
+                sleep(0.025)
         finally:
             with suppress(Exception):
+                finish()
+                if (q := getattr(client, "message_queue", None)) is not None:
+                    q.put(None)
                 client.close()
+        if failure:
+            raise failure[0]

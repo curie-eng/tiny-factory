@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from atlassian import Jira
 from requests import HTTPError, RequestException, Session
 
+from .domain import dedupe_comment, member_user
+
 JIRA_URL = re.compile(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net")
 
 
@@ -59,6 +61,29 @@ class JiraTracker:
         except (RequestException, ValueError, KeyError, TypeError):
             raise RuntimeError("Jira request failed.") from None
 
+    def _paged(self, fn, *args, key="values", total=False, **params):
+        start = 0
+        while True:
+            page = self._call(fn, *args, params=dict(startAt=start, maxResults=100, **params)) or {}
+            rows = page.get(key) or []
+            if not rows:
+                return
+            yield rows
+            start += len(rows)
+            if page.get("isLast", start >= int(page.get("total", start)) if total else True):
+                return
+
+    def _jql(self, jql, fields, expand=None):
+        token = None
+        while True:
+            extra = {"expand": expand} if expand else {}
+            page = self._call(self.client.enhanced_jql, jql, fields=fields, nextPageToken=token, limit=50, **extra) or {}
+            for row in page.get("issues") or []:
+                yield row
+            token = page.get("nextPageToken")
+            if not token or page.get("isLast"):
+                break
+
     def _myself(self):
         if not self._me:
             self._me = (self._call(self.client.myself) or {}).get("accountId")
@@ -80,11 +105,8 @@ class JiraTracker:
 
     def _user(self, user):
         aid = (user or {}).get("accountId")
-        if aid in self.users:
-            return dict(login=self.users[aid], type="User")
-        if aid and aid == self._me:
-            return dict(login=self.login, type="Bot")
-        return dict(login=(user or {}).get("displayName") or "Jira", type="Unmapped")
+        return member_user(self.users, aid, (user or {}).get("displayName") or "Jira",
+                           bool(aid and aid == self._me), self.login)
 
     def _is_bot_comment(self, row):
         aid = (row.get("author") or {}).get("accountId")
@@ -112,79 +134,53 @@ class JiraTracker:
         histories = list(cl.get("histories") or []) if isinstance(cl, dict) else []
         if isinstance(cl, dict) and "total" in cl and int(cl["total"]) <= len(histories):
             return histories
-        start, items = 0, []
-        while True:
-            page = self._call(self.client.get, f"rest/api/3/issue/{row['id']}/changelog",
-                              params=dict(startAt=start, maxResults=100)) or {}
-            values = page.get("values") or []
-            items.extend(values)
-            start += len(values)
-            if not values or page.get("isLast", start >= int(page.get("total", len(items)))):
-                return items
+        return [item for values in self._paged(self.client.get, f"rest/api/3/issue/{row['id']}/changelog", total=True)
+                for item in values]
 
     def labels(self):
-        start, names = 0, set()
-        while True:
-            page = self._call(self.client.get, "rest/api/3/label", params=dict(startAt=start, maxResults=100)) or {}
-            values = page.get("values") or []
+        names = set()
+        for values in self._paged(self.client.get, "rest/api/3/label"):
             names.update(v for v in values if isinstance(v, str) and v)
-            if page.get("isLast", True) or not values:
-                return sorted(names)
-            start += len(values)
+        return sorted(names)
 
     def issues(self, label):
         self._myself()
         jql = f'project = "{self.project}" AND labels = "{_jql_quote(label)}" AND statusCategory != Done'
-        token, fields = None, ["summary", "description", "labels", "creator", "created", "updated"]
-        while True:
-            page = self._call(self.client.enhanced_jql, jql, fields=fields, nextPageToken=token, limit=50, expand="changelog") or {}
-            for row in page.get("issues") or []:
-                f = row["fields"]
-                if label not in (f.get("labels") or []):
-                    continue
-                histories = sorted(self._changelog(row), key=lambda h: (h.get("created", ""), str(h.get("id", ""))))
-                actor, label_id, saw_event = "", None, False
-                for hist in histories:
-                    for item in hist.get("items") or []:
-                        if item.get("field") != "labels":
-                            continue
-                        before, after = set((item.get("fromString") or "").split()), set((item.get("toString") or "").split())
-                        if label in after - before:
-                            saw_event = True
-                            actor = self.users.get((hist.get("author") or {}).get("accountId"), "")
-                            label_id = (hist.get("id") or hist.get("created")) if actor else None
-                        elif label in before - after:
-                            saw_event, actor, label_id = True, "", None
-                if not saw_event:
-                    actor = self.users.get((f.get("creator") or {}).get("accountId"), "")
-                    label_id = f"created:{row['id']}" if actor else None
-                yield self._issue_row(row["id"], row["key"], f.get("summary"), _text(f.get("description")),
-                                      self._user(f.get("creator")), f["created"], f["updated"],
-                                      comments=True, label_actor=actor, label_id=label_id)
-            token = page.get("nextPageToken")
-            if not token or page.get("isLast"):
-                break
+        fields = ["summary", "description", "labels", "creator", "created", "updated"]
+        for row in self._jql(jql, fields, expand="changelog"):
+            f = row["fields"]
+            if label not in (f.get("labels") or []):
+                continue
+            histories = sorted(self._changelog(row), key=lambda h: (h.get("created", ""), str(h.get("id", ""))))
+            actor, label_id, saw_event = "", None, False
+            for hist in histories:
+                for item in hist.get("items") or []:
+                    if item.get("field") != "labels":
+                        continue
+                    before, after = set((item.get("fromString") or "").split()), set((item.get("toString") or "").split())
+                    if label in after - before:
+                        saw_event = True
+                        actor = self.users.get((hist.get("author") or {}).get("accountId"), "")
+                        label_id = (hist.get("id") or hist.get("created")) if actor else None
+                    elif label in before - after:
+                        saw_event, actor, label_id = True, "", None
+            if not saw_event:
+                actor = self.users.get((f.get("creator") or {}).get("accountId"), "")
+                label_id = f"created:{row['id']}" if actor else None
+            yield self._issue_row(row["id"], row["key"], f.get("summary"), _text(f.get("description")),
+                                  self._user(f.get("creator")), f["created"], f["updated"],
+                                  comments=True, label_actor=actor, label_id=label_id)
 
     def comments(self, uid):
         self._myself()
-        start, items = 0, []
-        while True:
-            page = self._call(self.client.get, f"rest/api/2/issue/{uid}/comment",
-                              params=dict(startAt=start, maxResults=100, expand="properties")) or {}
-            rows = page.get("comments") or []
-            items.extend(self._normalize_comment(row) for row in rows)
-            start += len(rows)
-            if not rows or start >= int(page.get("total", len(items))):
-                return items
+        return [self._normalize_comment(row) for rows in self._paged(
+            self.client.get, f"rest/api/2/issue/{uid}/comment", key="comments", total=True, expand="properties")
+            for row in rows]
 
     def comment(self, uid, body, marker):
-        if not marker or not marker.strip():
-            raise ValueError("Missing comment marker.")
-        self._myself()
-        for existing in self.comments(uid):
-            if existing["user"]["type"] == "Bot" and marker in existing["body"]:
-                return existing
-        full = body if marker in body else body + "\n\n" + marker
+        existing, full = dedupe_comment(lambda: self.comments(uid), body, marker, self.login, True)
+        if existing:
+            return existing
         props = [dict(key="tf_bot", value=dict(marker=marker))]
         created = self._call(self.client.post, f"rest/api/2/issue/{uid}/comment", data=dict(body=full, properties=props))
         return self._normalize_comment(dict(created, properties=props))
@@ -194,17 +190,12 @@ class JiraTracker:
             raise ValueError("Missing issue title or marker.")
         self._myself()
         jql = f'project = "{self.project}" AND description ~ "{_jql_quote(marker)}"'
-        token, fields = None, ["summary", "description", "creator", "created", "updated"]
-        while True:
-            page = self._call(self.client.enhanced_jql, jql, fields=fields, nextPageToken=token, limit=50) or {}
-            for row in page.get("issues") or []:
-                f = row["fields"]
-                if marker in _text(f.get("description")) and (f.get("creator") or {}).get("accountId") == self._me:
-                    return self._issue_row(row["id"], row["key"], f.get("summary"), _text(f.get("description")),
-                                           dict(login=self.login, type="Bot"), f["created"], f["updated"])
-            token = page.get("nextPageToken")
-            if not token or page.get("isLast"):
-                break
+        fields = ["summary", "description", "creator", "created", "updated"]
+        for row in self._jql(jql, fields):
+            f = row["fields"]
+            if marker in _text(f.get("description")) and (f.get("creator") or {}).get("accountId") == self._me:
+                return self._issue_row(row["id"], row["key"], f.get("summary"), _text(f.get("description")),
+                                       dict(login=self.login, type="Bot"), f["created"], f["updated"])
         full = body if marker in body else (f"{body}\n\n{marker}" if body else marker)
         created = self._call(self.client.issue_create, fields=dict(
             project=dict(key=self.project), summary=title.strip()[:255], description=full,

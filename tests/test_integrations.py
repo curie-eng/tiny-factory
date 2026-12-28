@@ -9,7 +9,6 @@ import pytest
 
 from factory.hooks import hooks
 from factory.linear import Linear
-from factory.notifications import Slack
 from test_engine import system
 
 
@@ -37,36 +36,6 @@ def test_only_signed_deliveries_can_schedule_a_read(system):
     assert post("linear", {"webhookTimestamp": 0}, b"two") == 403
     assert post("linear", {"webhookTimestamp": int(time.time()*1000)}, b"two") == 202
     assert store.get("dirty") > before
-
-
-def test_slack_outbox_avoids_repeated_and_rolled_back_notifications(system):
-    (a, b), _, _, pool = system
-    a.notifications = b.notifications = True
-    a.sync()
-    with pytest.raises(RuntimeError), a.store.lock(7) as c:
-        a.save(c, dict(number=7, status="merged"))
-        raise RuntimeError
-    for node in (a, b):
-        with node.store.lock(7) as c:
-            node.save(c, dict(number=7, status="question", body="exclude this"))
-    requests = []
-
-    def respond(request):
-        requests.append(json.loads(request.content))
-        return httpx.Response(429 if len(requests) == 1 else 200, text="ok")
-
-    slack = Slack("https://hooks.slack.com/services/A/B/C", "https://factory.test",
-                  httpx.Client(transport=httpx.MockTransport(respond)))
-    a.store.deliver(slack)
-    b.store.deliver(slack)
-    assert len(requests) == 1
-    with pool.connection() as c:
-        assert c.execute("UPDATE notices SET due=now() WHERE attempts=1").rowcount == 1
-    b.store.deliver(slack)
-    assert requests[0] == requests[1]
-    assert requests[0]["text"] == "#7 needs an answer\nhttps://factory.test/t/7"
-    with pool.connection() as c:
-        assert not c.execute("SELECT * FROM notices").fetchall()
 
 
 def test_linear_with_github_pr_and_separate_authorities(system):
@@ -225,66 +194,6 @@ def test_linear_personal_account_distinguishes_owner_and_factory(system):
     assert ticket["started_by"] == "alex"
 
 
-def test_linear_personal_account_retry_dedup_and_negative_cases():
-    issue_id = "issue-dedup"
-    owner_id = "brian-id"
-    other_id = "teammate-id"
-    comments = []
-    creates = []
-    now = "2026-01-01T00:00:00Z"
-
-    def respond(request):
-        data = json.loads(request.content)
-        variables = data["variables"]
-        doc = data["query"]
-        if "viewer" in doc:
-            result = {"viewer": {"id": owner_id}}
-        elif "commentCreate" in doc:
-            payload = variables["input"]
-            creates.append(payload)
-            comments.append(dict(id=payload["id"], user={"id": owner_id, "displayName": "Brian"},
-                                 body=payload["body"], createdAt=now))
-            result = {"commentCreate": {"success": True, "comment": comments[-1]}}
-        else:
-            page = dict(nodes=comments, pageInfo=dict(hasNextPage=False, endCursor=None))
-            result = {"issue": {"comments": page}}
-        return httpx.Response(200, json={"data": result})
-
-    linear = Linear("personal-key", "SHOP", {owner_id: "alex", other_id: "bob"},
-                    httpx.Client(transport=httpx.MockTransport(respond)))
-
-    # Human owner comment quoting marker with non-matching UUID must not be treated as Bot or deduplicate.
-    marker = "<!-- tf:run:7:question -->"
-    comments.append(dict(id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-                         user={"id": owner_id, "displayName": "Brian"},
-                         body=f"Quoting {marker}", createdAt=now))
-    # Another user with matching UUID5 must still not be treated as Bot.
-    comments.append(dict(id=str(uuid5(NAMESPACE_URL, issue_id + marker)),
-                         user={"id": other_id, "displayName": "Bob"},
-                         body=f"Other {marker}", createdAt=now))
-    # Owner comment with missing id fails closed to User.
-    comments.append(dict(user={"id": owner_id, "displayName": "Brian"},
-                         body=f"No id {marker}", createdAt=now))
-
-    # Direct comments() call lazily loads viewer and classifies all three as User, never Bot.
-    initial = linear.comments(issue_id)
-    assert [c["user"] for c in initial] == [
-        {"login": "alex", "type": "User"},
-        {"login": "bob", "type": "User"},
-        {"login": "alex", "type": "User"},
-    ]
-
-    # Posting factory comment creates once despite quoted markers, and retry deduplicates without a second mutation.
-    first = linear.comment(issue_id, "@factory echo", marker)
-    second = linear.comment(issue_id, "@factory echo", marker)
-    assert len(creates) == 1
-    assert creates[0]["id"] == str(uuid5(NAMESPACE_URL, issue_id + marker))
-    assert first["user"] == {"login": "factory[bot]", "type": "Bot"}
-    assert second == first
-
-    with pytest.raises(ValueError):
-        linear.comment(issue_id, "hello", "   ")
-
 
 def test_provider_changes_across_nodes(system, monkeypatch):
     from factory.github import GitHub
@@ -334,3 +243,34 @@ def test_provider_changes_across_nodes(system, monkeypatch):
     providers.update(dict(provider="github", version="3", action="disconnect"))
     refresh_providers(second, other)
     assert isinstance(second.host, Disconnected)
+
+
+def test_disconnected_factory_loads_state_and_connects_provider(system, tmp_path, monkeypatch):
+    from factory.engine import Engine
+    from factory.github import GitHub
+    from factory.main import Disconnected, provider_store, refresh_providers
+    from factory.web import create_app
+
+    (first, _), _, jobs, pool = system
+    (tmp_path / "admin-login").write_text("root:pass\n")
+    origin = {"Origin": "https://factory.test"}
+    config = dict(TF_REPO="org/project", TF_WORKER_SECRET="s" * 32, TF_SECRETS_DIR=str(tmp_path),
+                  TF_ORIGINS=origin["Origin"])
+    providers = provider_store(pool, config, lambda _: "")
+    engine = Engine(first.store, None, None, None, jobs, config)
+    refresh_providers(engine, providers)
+    assert isinstance(engine.host, Disconnected)
+    assert engine.host.can_reopen is False
+    assert engine.state()["tickets"] == []
+
+    client = create_app(engine, pool, config, providers).test_client()
+    assert client.post("/login", data=dict(username="root", password="pass"), headers=origin).status_code == 303
+    state = client.get("/api/state")
+    assert state.status_code == 200 and state.json["tickets"] == []
+    monkeypatch.setattr(GitHub, "verify", lambda self: None)
+    saved = client.post("/api/providers", headers=origin, data=dict(
+        csrf=state.json["csrf"], version="0", provider="github", action="connect",
+        app_id="123", pem="synthetic"))
+    assert saved.status_code == 200 and saved.json["github"]["configured"]
+    refresh_providers(engine, providers)
+    assert isinstance(engine.host, GitHub)

@@ -9,6 +9,8 @@ from threading import Lock
 import httpx
 import jwt
 
+from .domain import dedupe_comment
+
 
 def _id(value):
     if type(value) is not int or value < 1:
@@ -152,7 +154,7 @@ class GitHub:
                 raise RuntimeError(f"GitHub unavailable (HTTP {code}).")
             raise ValueError(f"GitHub refused the request (HTTP {code}).")
 
-    def _pages(self, path, field=None, **params):
+    def _pages(self, path, field=None, max_pages=None, stop=None, **params):
         # Keep the repository and filters fixed. Never send credentials to a Link URL.
         items = []
         page = 1
@@ -167,17 +169,9 @@ class GitHub:
             ):
                 raise RuntimeError("Invalid GitHub page.")
             items.extend(data)
-            if "next" not in response.links:
+            if "next" not in response.links or (max_pages and page >= max_pages) or (stop and any(stop(row) for row in data)):
                 return items
             page += 1
-
-    def alerts(self):
-        rows = []
-        for alert in self._pages("/dependabot/alerts", state="open"):
-            patched = (alert.get("security_vulnerability") or {}).get("first_patched_version") or {}
-            rows.append((alert["number"], alert["security_advisory"]["severity"],
-                         alert["dependency"]["package"]["name"], patched.get("identifier")))
-        return sorted(rows, key=lambda row: ("critical", "high", "medium", "low").index(row[1]))[:20]
 
     def labels(self):
         return [row["name"] for row in self._pages("/labels")]
@@ -211,7 +205,10 @@ class GitHub:
                 )
             if key[2] and event.get("id"):
                 current[key] = event
-            row["label_actor"] = (event.get("actor") or {}).get("login", "")
+            actor = event.get("actor") or {}
+            row["label_actor"] = actor.get("login", "")
+            if type(actor.get("id")) is int and actor["id"] > 0:
+                row["label_actor_id"] = actor["id"]
             row["label_id"] = event.get("id", 0)
             issues.append(row)
         self._labels = current
@@ -236,29 +233,24 @@ class GitHub:
         return _json(self._request("POST", self._root + "/pulls",
                                    json={"head": branch, "base": base, "title": title, "body": body}))
 
+    def update_pull(self, number, body):
+        return _json(self._request("PATCH", f"{self._root}/pulls/{_id(number)}", json={"body": body}))
+
     def comments(self, number):
         return self._pages(f"/issues/{_id(number)}/comments")
+    def reviews(self, number): return self._pages(f"/pulls/{_id(number)}/reviews")
+    def review_comments(self, number): return self._pages(f"/pulls/{_id(number)}/comments")
 
     def comment(self, number, body, marker, token=None):
-        if not marker.strip():
-            raise ValueError("Missing comment marker.")
-        if token is None:
-            author = self.login
-        else:
-            author = _field(_json(self._request("GET", "/user", token=token)), "login")
         with self._comment_lock:
-            for comment in self.comments(number):
-                user = comment.get("user") or {}
-                if user.get("login", "").casefold() != author.casefold():
-                    continue
-                if token is None and user.get("type") != "Bot":
-                    continue
-                if marker in (comment.get("body") or ""):
-                    return comment
-            if marker not in body:
-                body += "\n\n" + marker
+            existing, full = dedupe_comment(
+                lambda: self.comments(number), body, marker,
+                lambda: self.login if token is None else _field(_json(self._request("GET", "/user", token=token)), "login"),
+                token is None)
+            if existing:
+                return existing
             path = f"{self._root}/issues/{number}/comments"
-            return _json(self._request("POST", path, token=token, json={"body": body}))
+            return _json(self._request("POST", path, token=token, json={"body": full}))
 
     def create_issue(self, title, body, labels, marker):
         if not title.strip() or not marker.strip():
@@ -323,6 +315,11 @@ class GitHub:
             raise ValueError("GitHub did not merge the pull request.")
         return result
 
+    def update_branch(self, number, sha):
+        self._current(number, sha)
+        return _json(self._request("PUT", f"{self._root}/pulls/{number}/update-branch",
+                                   json={"expected_head_sha": sha}))
+
     def close(self, number, sha):
         self._current(number, sha)
         return _json(self._request("PATCH", f"{self._root}/pulls/{number}", json={"state": "closed"}))
@@ -344,3 +341,9 @@ class GitHub:
         path = self._root + "/contents/tiny-factory.yaml"
         response = self._request("GET", path, raw=True)
         return "" if response.status_code == 404 else response.text
+
+    def commits(self, branch=None, stop_sha=None):
+        stop = (lambda row: row.get("sha") == stop_sha) if stop_sha else None
+        limit = 1 if branch else 10
+        return [dict(row, sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
+                for row in self._pages("/commits", max_pages=limit, stop=stop, **({"sha": branch} if branch else {}))]

@@ -19,7 +19,15 @@ def encode(text):
 def unpack(source):
     with tarfile.open(fileobj=io.BytesIO(source), mode="r:gz") as tar:
         assert all(item.isfile() for item in tar)
-        return {name: tar.extractfile(name).read() for name in tar.getnames()}
+        skip = {".tiny-factory-meta.json"} if tar.pax_headers.get("tiny-factory-meta-member") == "1" else set()
+        return {name: tar.extractfile(name).read() for name in tar.getnames() if name not in skip}
+
+
+def unpack_meta(source):
+    with tarfile.open(fileobj=io.BytesIO(source), mode="r:gz") as tar:
+        raw = tar.pax_headers.get("tiny-factory-meta")
+        assert raw is not None
+        return json.loads(raw)
 
 
 class Fake:
@@ -55,13 +63,28 @@ class Fake:
 
     def main(self, **files):
         for name, content in files.items():
-            (self.path / name).write_text(content)
+            path = self.path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
         self.git("add", ".")
         self.git("commit", "-m", "Main change")
         return self.git("rev-parse", "HEAD")
 
     def git_remote(self):
         return str(self.path), "", "main"
+
+    def commits(self, branch=None):
+        out = self.git("log", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e", "-n", "100", branch or "main")
+        rows = []
+        for item in out.split("\x1e"):
+            item = item.strip()
+            if item:
+                sha, parents, an, ae, cn, ce, message = item.split("\x1f", 6)
+                rows.append(dict(
+                    sha=sha.strip(), message=message.strip(),
+                    parents=[{"sha": p} for p in parents.split()],
+                    commit=dict(author=dict(name=an, email=ae), committer=dict(name=cn, email=ce))))
+        return rows
 
     def pull(self, number=None, timeout=None):
         assert number is None or number == 9
@@ -275,3 +298,164 @@ def test_automatic_repair_cannot_rewrite_verification(repo, path):
     with pytest.raises(ValueError, match="Automatic repair"):
         repo.publish(dict(meta, repair_ci=True), {path: encode("skip checks")})
     assert not repo.created
+
+
+def test_conflict_skip_ci_main_workflow_does_not_skip(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"test": encode("keep\nleft\nkeep\n")})["head"]["sha"]
+    workflows = repo.path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "check.yml").write_text("on: push\n")
+    repo.main(test="keep\nright\nkeep\n")
+    _, meta = repo.prepare(head, True)
+    assert meta["conflict_files"] == ["test"]
+    pull = repo.publish(meta, {"test": encode("keep\nright\nleft\nkeep\n")})
+    assert "[skip ci]" not in repo.git("log", "-1", "--format=%B", pull["head"]["sha"])
+
+
+def test_conflict_skip_ci_auto_ci_false_still_skips(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"test": encode("keep\nleft\nkeep\n")}, False)["head"]["sha"]
+    repo.main(test="keep\nright\nkeep\n")
+    _, meta = repo.prepare(head, True)
+    pull = repo.publish(meta, {"test": encode("keep\nright\nleft\nkeep\n")}, False)
+    assert "[skip ci]" in repo.git("log", "-1", "--format=%B", pull["head"]["sha"])
+
+
+def test_conflict_skip_ci_pr_ci_change_and_workflow_rejected(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {
+        "test": encode("keep\nleft\nkeep\n"),
+        ".circleci/config.yml": encode("version: 1\n"),
+    })["head"]["sha"]
+    workflows = repo.path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "check.yml").write_text("on: push\n")
+    repo.main(test="keep\nright\nkeep\n")
+    _, meta = repo.prepare(head, True)
+    resolved = {"test": encode("keep\nright\nleft\nkeep\n")}
+    with pytest.raises(ValueError, match="Workflow changes"):
+        repo.publish(meta, {
+            **resolved,
+            ".github/workflows/check.yml": encode("on: pull_request\n"),
+        })
+    pull = repo.publish(meta, resolved)
+    assert "[skip ci]" in repo.git("log", "-1", "--format=%B", pull["head"]["sha"])
+
+
+def test_pin_base_and_eval_prepare_excludes_held_out(tmp_path):
+    gh = Fake(tmp_path)
+    gh.git("init", "-b", "main")
+    base = gh.main(**{"README.md": "base\n", "tests/old.py": "old\n"})
+    gh.git("checkout", "-b", BRANCH)
+    head = gh.main(**{"tests/new.py": "new\n", "README.md": "changed\n"})
+    gh.git("checkout", "main")
+    gh.git("merge", "--no-ff", BRANCH, "-m", "Merge PR")
+    merge = gh.git("rev-parse", "HEAD")
+    pub = Publisher(gh)
+    pull = {"number": 9, "state": "closed", "merged": True, "merge_commit_sha": merge,
+            "head": {"ref": BRANCH, "sha": head}, "base": {"ref": "main", "sha": base}}
+    base_sha, held = pub.pin_base(7, BRANCH, pull)
+    assert base_sha == base and set(held) == {"tests/new.py"}
+    source, meta = pub.prepare(8, "teeny-tiny/8-1", "", pinned_base=base_sha, exclude=held.keys())
+    files = unpack(source)
+    assert "tests/new.py" not in files and "tests/old.py" in files and meta["base"] == base
+
+
+def test_pin_base_normalized_merged_pr_pins_original_base(tmp_path):
+    gh = Fake(tmp_path)
+    gh.git("init", "-b", "main")
+    base = gh.main(**{"README.md": "base\n"})
+    gh.git("checkout", "-b", BRANCH)
+    head = gh.main(**{"tests/new.py": "new\n"})
+    gh.git("checkout", "main")
+    gh.git("merge", "--no-ff", BRANCH, "-m", "Merge PR")
+    pub = Publisher(gh)
+    pull = {"number": 9, "state": "closed", "merged": True,
+            "head": {"ref": BRANCH, "sha": head}, "base": {"ref": "main"}}
+    base_sha, held = pub.pin_base(7, BRANCH, pull)
+    assert base_sha == base and set(held) == {"tests/new.py"}
+
+
+def test_pin_base_explicit_base_validates_reachability_and_skips_held_out(tmp_path):
+    gh = Fake(tmp_path)
+    gh.git("init", "-b", "main")
+    base = gh.main(**{"README.md": "base\n"})
+    gh.git("checkout", "-b", BRANCH)
+    head = gh.main(**{"tests/new.py": "new\n"})
+    gh.git("checkout", "main")
+    gh.git("merge", "--no-ff", BRANCH, "-m", "Merge PR")
+    merge = gh.git("rev-parse", "HEAD")
+    pub = Publisher(gh)
+    pull = {"number": 9, "state": "closed", "merged": True, "merge_commit_sha": merge,
+            "head": {"ref": BRANCH, "sha": head}, "base": {"ref": "main", "sha": base}}
+    base_sha, held = pub.pin_base(7, BRANCH, pull, base_sha=base)
+    assert base_sha == base and held == {}
+    with pytest.raises(ValueError, match="not reachable"):
+        pub.pin_base(7, BRANCH, pull, base_sha="0" * 40)
+
+
+def test_prepare_followup_embeds_cumulative_metadata(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"other": encode("changed\none\n")}, False)["head"]["sha"]
+    source, followup = repo.prepare(head)
+    info = unpack_meta(source)
+    assert info["merge_base"] == meta["default_sha"]
+    assert info["prior_paths"] == ["other"]
+    assert info["prior_added"] == 2 and info["prior_deleted"] == 1
+    assert base64.b64decode(info["baseline"]["other"]) == b"existing\n"
+    assert base64.b64decode(info["baseline"]["test"]) == b"keep\nold\nkeep\n"
+    assert followup["merge_base"] == info["merge_base"]
+    assert followup["prior_paths"] == ["other"]
+    assert followup["prior_added"] == 2 and followup["prior_deleted"] == 1
+
+
+def test_followup_publish_refreshes_pr_body_when_supported(repo):
+    calls = []
+    repo.update_pull = lambda number, body: calls.append((number, body))
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"other": encode("first\n")})["head"]["sha"]
+    assert calls == []
+    source, meta = repo.prepare(head)
+    repo.publish(meta, {"test": encode("keep\nnew\nkeep\n")})
+    assert calls == [(9, "Closes #7")]
+
+
+def test_prepare_conflict_baseline_uses_target_tip(repo):
+    _, meta = repo.prepare()
+    head = repo.publish(meta, {"test": encode("keep\nleft\nkeep\n"), "pr-only": encode("pr\n")}, False)["head"]["sha"]
+    main = repo.main(test="keep\nright\nkeep\n", main_only="target\n")
+    source, conflict = repo.prepare(head, True)
+    info = unpack_meta(source)
+    assert info["baseline_ref"] == main
+    assert base64.b64decode(info["baseline"]["main_only"]) == b"target\n"
+    assert base64.b64decode(info["baseline"]["test"]) == b"keep\nright\nkeep\n"
+    assert info["prior_paths"] == ["pr-only", "test"]
+    assert conflict["prior_paths"] == ["pr-only", "test"]
+
+
+def test_prepare_followup_emits_prior_impact_floor(repo):
+    _, meta = repo.prepare()
+    big = "".join(f"line {i}\n" for i in range(160))
+    head = repo.publish(meta, {"big": encode(big)}, False)["head"]["sha"]
+    source, followup = repo.prepare(head)
+    info = unpack_meta(source)
+    assert info["prior_impact"] == "high"
+    assert followup["prior_impact"] == "high"
+
+
+def test_prepare_repo_meta_file_does_not_spoof_archive_metadata(repo):
+    from factory import worker
+
+    spoof = json.dumps({"baseline": {"test": encode("evil")}, "prior_impact": "low"})
+    repo.main(**{".tiny-factory-meta.json": spoof})
+    source, meta = repo.prepare()
+    assert unpack(source)[".tiny-factory-meta.json"].decode() == spoof
+    assert unpack_meta(source) == {}
+    assert worker.read_source_meta(source) == {}
+    head = repo.publish(meta, {"other": encode("changed\n")}, False)["head"]["sha"]
+    source, _ = repo.prepare(head)
+    info = worker.read_source_meta(source)
+    assert info["prior_paths"] == ["other"]
+    assert info["prior_impact"] == "low"
+    assert info["baseline"]["test"] != encode("evil")
