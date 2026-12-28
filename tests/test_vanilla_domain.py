@@ -82,6 +82,35 @@ def test_workflow_check_and_step_timeouts_parse_validate_and_clamp():
                 "step_timeout: -1m", "check_timeout: 1d"):
         with pytest.raises(ValueError):
             workflow(bad)
+def test_workflow_step_labels_validate_normalize_and_filter():
+    from factory.domain import select_steps, workflow
+
+    plan = workflow("""workflow:
+  - name: Triage
+    do: Read
+    read_only: true
+    labels: [" Bug ", "Bug", "ci-failure"]
+  - name: Plan
+    do: Plan
+    read_only: true
+  - name: Replicate
+    do: Repro
+    labels: [documentation]
+  - name: Implement
+    do: Edit
+""")
+    steps = plan["steps"]
+    assert steps[0]["labels"] == ["Bug", "ci-failure"]
+    assert [s["name"] for s in select_steps(steps, ["bug"])] == [
+        "Triage", "Plan", "Implement", "Check"]
+    assert [s["name"] for s in select_steps(steps, ["DOCUMENTATION", "bug"])] == [
+        "Triage", "Plan", "Replicate", "Implement", "Check"]
+    assert [s["name"] for s in select_steps(steps, [])] == ["Plan", "Implement", "Check"]
+    with pytest.raises(ValueError, match="No workflow steps match this ticket's labels."):
+        select_steps([steps[0], steps[-1]], ["docs"])
+    for bad in ("labels: []", "labels: bug", "labels: [bug, 1]", "labels: [' ']", "labels: null"):
+        with pytest.raises(ValueError):
+            workflow(f"workflow:\n  - name: Plan\n    do: Plan\n    {bad}\n")
 def test_auto_merge_impact_policy():
     engine = Engine.__new__(Engine)
     engine.tracker = SimpleNamespace(login="demo[bot]")

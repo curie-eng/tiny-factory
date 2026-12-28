@@ -121,6 +121,35 @@ def test_jira_and_bitbucket_end_to_end_with_real_git_and_engine(tmp_path, pg_uri
         assert engine.state()["tickets"][0]["status"] == "merged" and cloud.prs[1].is_merged
 
 
+def test_jira_issue_labels_are_normalized():
+    client = FakeJiraClient(me="user-acc", project="RD")
+    client.issues_data.append({
+        "id": "777", "key": "RD-777",
+        "fields": {"summary": "Labeled", "description": "Text",
+                   "labels": [" teeny-tiny ", "teeny-tiny", "bug"],
+                   "creator": {"accountId": "user-acc"},
+                   "created": "2026-01-01T00:00:00+0000", "updated": "2026-01-01T00:00:00+0000"},
+        "changelog": {"histories": []},
+    })
+    jira = JiraTracker("https://org.atlassian.net", "bot@org.com", "tok", "RD",
+                       {"user-acc": "alex"}, client=client)
+    rows = list(jira.issues("teeny-tiny"))
+    assert rows[0]["labels"] == ["teeny-tiny", "bug"]
+    assert rows[0]["label_actor"] == "alex"
+
+
+def test_jira_create_issue_returns_normalized_labels():
+    client = FakeJiraClient(me="user-acc", project="RD")
+    jira = JiraTracker("https://org.atlassian.net", "bot@org.com", "tok", "RD",
+                       {"user-acc": "alex"}, client=client)
+    marker = "<!-- tf:local:slack:C1:1.1 -->"
+    created = jira.create_issue("New", "Body", [" teeny-tiny ", "teeny-tiny", "bug"], marker)
+    assert created["labels"] == ["teeny-tiny", "bug"]
+    found = jira.create_issue("New", "Body", ["other"], marker)
+    assert found["number"] == created["number"]
+    assert found["labels"] == ["teeny-tiny", "bug"]
+
+
 def test_migration_provenance_mixed_host_slack_and_provider_switching(system, monkeypatch):
     (first, second), repo, _, pool = system
     store = first.store

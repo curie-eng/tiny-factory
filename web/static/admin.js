@@ -117,6 +117,7 @@ function buildWorkflowSection(set) {
   const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' },
     ...steps.map((st, i) => h('li.wf-step', h('span.wf-step-num', { text: `${i + 1}.` }),
       h('span.wf-step-name', { text: st.name || st.key || '' }),
+      ...(Array.isArray(st.labels) ? st.labels : []).map((label) => h('span.wf-tag', { text: label })),
       st.read_only && h('span.wf-tag', { text: 'read only' }))));
   section.append(list, checkRow, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
     h('div.code-box', h('pre', { text: wfText }))));

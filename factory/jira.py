@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from atlassian import Jira
 from requests import HTTPError, RequestException, Session
 
-from .domain import dedupe_comment, member_user
+from .domain import dedupe_comment, member_user, normalize_labels
 
 JIRA_URL = re.compile(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net")
 
@@ -169,7 +169,8 @@ class JiraTracker:
                 label_id = f"created:{row['id']}" if actor else None
             yield self._issue_row(row["id"], row["key"], f.get("summary"), _text(f.get("description")),
                                   self._user(f.get("creator")), f["created"], f["updated"],
-                                  comments=True, label_actor=actor, label_id=label_id)
+                                  comments=True, labels=normalize_labels(f.get("labels") or []),
+                                  label_actor=actor, label_id=label_id)
 
     def comments(self, uid):
         self._myself()
@@ -189,17 +190,19 @@ class JiraTracker:
         if not title.strip() or not marker.strip():
             raise ValueError("Missing issue title or marker.")
         self._myself()
+        clean = normalize_labels(labels or [])
         jql = f'project = "{self.project}" AND description ~ "{_jql_quote(marker)}"'
-        fields = ["summary", "description", "creator", "created", "updated"]
+        fields = ["summary", "description", "labels", "creator", "created", "updated"]
         for row in self._jql(jql, fields):
             f = row["fields"]
             if marker in _text(f.get("description")) and (f.get("creator") or {}).get("accountId") == self._me:
                 return self._issue_row(row["id"], row["key"], f.get("summary"), _text(f.get("description")),
-                                       dict(login=self.login, type="Bot"), f["created"], f["updated"])
+                                       dict(login=self.login, type="Bot"), f["created"], f["updated"],
+                                       labels=normalize_labels(f.get("labels") or []))
         full = body if marker in body else (f"{body}\n\n{marker}" if body else marker)
         created = self._call(self.client.issue_create, fields=dict(
             project=dict(key=self.project), summary=title.strip()[:255], description=full,
-            issuetype=dict(name="Task"), labels=[v for v in (labels or []) if v]))
+            issuetype=dict(name="Task"), labels=clean))
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         return self._issue_row(created["id"], created["key"], title.strip()[:255], full,
-                               dict(login=self.login, type="Bot"), now, now)
+                               dict(login=self.login, type="Bot"), now, now, labels=clean)

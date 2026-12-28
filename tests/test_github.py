@@ -108,7 +108,7 @@ def test_issue_event_identity_and_cache(github):
     gh, pending, calls = github
     issue = {
         "number": 3,
-        "labels": [{"name": "Ship it"}],
+        "labels": [{"name": " Ship it "}, {"name": "Ship it"}, {"name": "bug"}],
         "updated_at": "today",
         "title": "Keep",
     }
@@ -133,8 +133,8 @@ def test_issue_event_identity_and_cache(github):
             [],
         ]
     )
-    assert gh.issues("Ship it") == [dict(issue, label_actor="last", label_id=5,
-                                         label_actor_id=501)]
+    assert gh.issues("Ship it") == [dict(issue, labels=["Ship it", "bug"],
+                                         label_actor="last", label_id=5, label_actor_id=501)]
     assert gh.issues("ship it")[0]["label_id"] == 5
     assert gh.issues("ship it")[0]["label_id"] == 0
     assert calls[1].url.params["labels"] == "Ship it"
@@ -408,11 +408,13 @@ def test_create_issue_is_idempotent(github):
         title="Fix bug",
         body="alex\nFix bug\n\n" + marker,
         user=dict(login="factory[bot]", type="Bot"),
+        labels=[dict(name=" teeny-tiny "), dict(name="teeny-tiny"), dict(name="bug")],
     )
     pending.extend([[], existing, [existing]])
     first = gh.create_issue("Fix bug", "alex\nFix bug", ["teeny-tiny"], marker)
     second = gh.create_issue("Fix bug", "alex\nFix bug", ["teeny-tiny"], marker)
     assert first["number"] == second["number"] == 12
+    assert first["labels"] == second["labels"] == ["teeny-tiny", "bug"]
     assert [c.method for c in calls] == ["GET", "POST", "GET"]
     assert calls[1].url.path == ROOT + "/issues"
     assert json.loads(calls[1].content)["labels"] == ["teeny-tiny"]
