@@ -4,7 +4,7 @@
 
 ![Animation: a "Stop babysitting" cold open, then the Tiny Factory horizon logo with three outcomes (PR ready, one question, no code needed), a two-agent planner and implementer pipeline taking GitHub issue #40 to PR #42, a Slack one-question thread on #41 answered to PR #44, an honest audit of #38 flagging a browser test as NOT TESTED, and an end card for github.com/curie-eng/tiny-factory.](docs/workflow.gif)
 
-Label a GitHub or Linear issue, or describe a change in Slack. The factory plans the work, edits the code and runs your checks. If it needs a decision, it asks in Slack or the shared inbox.
+Label a GitHub, Linear or Jira issue, describe a change in Slack, or use the MCP endpoint. GitHub and Bitbucket host code. The factory plans the work, edits the code and runs your checks. If it needs a decision, it asks in Slack or the shared inbox. Run telemetry, including steps, tool counts, spend, logs and audit history, is stored in PostgreSQL.
 
 **[Get started with one ticket](docs/DEPLOYMENT.md#try-one-ticket)**
 

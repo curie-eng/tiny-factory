@@ -5,8 +5,8 @@ One installation serves one repository. Both replicas can handle a request or pi
 ```text
 Private browser  -> HTTPS proxy -> web :8080   -> Engine -> Store -> PostgreSQL
 Signed providers -> HTTPS proxy -> hooks :8083 ---------> Store
-                                    Engine -> GitHub or Linear (tickets)
-                                    Engine -> GitHub (Git, PRs, checks)
+                                    Engine -> GitHub, Linear or Jira (tickets)
+                                    Engine -> GitHub or Bitbucket (Git, PRs, checks)
                                     Engine -> Kubernetes Job -> gate :8081 -> model
                                                                  |-> PostgreSQL
                                     Slack Socket Mode & Block Kit <-> slack_threads / slack_runs
@@ -15,7 +15,7 @@ Signed providers -> HTTPS proxy -> hooks :8083 ---------> Store
 ## Where to change things
 
 1. [Domain](../factory/domain.py) turns provider data into status, permissions and workflow steps. It does no I/O. A declined result belongs in Done and remains retryable.
-2. [Engine](../factory/engine.py) decides when to act. Its constructor takes objects with the methods it needs. The tracker reads issues and writes comments, the host checks and merges PRs, the publisher prepares and publishes Git changes, and the cluster manages attempts. [Main](../factory/main.py) supplies concrete implementations. GitHub plays both tracker and host by default. Linear replaces only ticket operations for its team.
+2. [Engine](../factory/engine.py) decides when to act. Its constructor takes objects with the methods it needs. The tracker reads issues and writes comments, the host checks and merges PRs, the publisher prepares and publishes Git changes, and the cluster manages attempts. [Main](../factory/main.py) supplies concrete implementations. GitHub plays both tracker and host by default. Linear and Jira replace only ticket operations, and Bitbucket can replace code hosting.
 3. [Web](../factory/web.py) checks sessions, roles, origin and request tokens. Admins manage settings and pause, members act on tickets, viewers read. A local login speaks through the app. GitHub sign-in uses the user's token for comments. A shared database holds sessions and audit entries. Each replica caches its own inbox by revision. The browser polls `/api/state` with `ETag` conditional requests and reads run output incrementally from `/api/output`.
 4. [Store](../factory/store.py) owns SQL for the engine. Hooks also use Store. Gate and web execute their own SQL. [Boundary checks](../deploy/check-boundaries.py) catch imports across layers. They cannot verify adapter behavior. [Engine tests](../tests/test_engine.py) substitute the remote providers and cluster while keeping real Git and PostgreSQL.
 
@@ -43,8 +43,14 @@ GitHub         Replica A            PostgreSQL         Replica B           Job
 3. The [cluster adapter](../factory/cluster.py) names Jobs by job ID and attempt. The [worker](../factory/worker.py) gets source, task and saved progress through the [gate](../factory/gate.py). It has a run grant, no repository key or Kubernetes token. A missing Job can be recreated under the same attempt. A replacement increments the attempt and invalidates the old grant. A step interrupted before its checkpoint can repeat.
 4. The [publisher](../factory/publish.py) applies the worker result against Git history. It refuses edits under `.github/workflows/` and marks commits to skip CI if automatic CI is off, the PR changes `.github/` or the edit touches recognized CI configuration. A person approves a PR and head SHA. Running checks can defer that specific approval. A changed head, failed checks, conflict or expired approval invalidates it. Inspect the new diff before approving again.
 
+## Telemetry and integrations
+
+Run telemetry is persisted in PostgreSQL. Steps, tool counts, spend, logs and audit history live in the shared database alongside tickets, checkpoints, settings and sessions. The engine prunes finished logs after seven days and retains the last 10,000 audit actions. No separate OpenTelemetry, ClickHouse, Prometheus or Loki stack is required.
+
+The factory integrates with GitHub, Bitbucket, Linear, Jira and Slack. GitHub and Bitbucket provide code hosting; GitHub Issues, Linear and Jira provide tickets; Slack provides chat. An authenticated `/mcp` JSON-RPC endpoint exposes state, tickets, output, settings, actions and evaluations to scripts and agents under the role of the API token, as described in [deployment](DEPLOYMENT.md#api-tokens-and-mcp).
+
 ## Failure boundaries
 
-GitHub and Linear retain visible work. The database also holds unpublished source, checkpoints, costs, approvals, settings, sessions and Slack run state. A tracker import cannot recover those. A remote write and a SQL commit are separate operations. After an ambiguous failure, compare the branch, PR and comment history before retrying. Slack can deliver twice. See [recovery](DEPLOYMENT.md#recover) before replacing a database.
+GitHub, Bitbucket, Linear and Jira retain visible work. The database also holds unpublished source, checkpoints, costs, approvals, settings, sessions and Slack run state. A tracker import cannot recover those. A remote write and a SQL commit are separate operations. After an ambiguous failure, compare the branch, PR and comment history before retrying. Slack can deliver twice. See [recovery](DEPLOYMENT.md#recover) before replacing a database.
 
 Two processes on one machine cover a process crash. A host outage also needs independent placement, reachable ingress, a surviving database and a working Kubernetes control plane. The manifest merely prefers separate hosts. The [test guide](TESTING.md) distinguishes repeatable checks from infrastructure drills.
