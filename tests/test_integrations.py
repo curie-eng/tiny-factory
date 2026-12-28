@@ -62,9 +62,13 @@ def test_linear_with_github_pr_and_separate_authorities(system):
             if kind == "issues":
                 assert variables["filter"]["team"]["key"]["eq"] == "SHOP"
             more = kind == "issues" and variables["after"] is None
-            nodes = dict(issues=[dict(id=issue_id, identifier="SHOP-7", title="Shop", description="task",
-                                      url="https://linear.app/example/issue/SHOP-7", creator=None,
-                                      createdAt=now, updatedAt=now)],
+            issue_row = dict(id=issue_id, identifier="SHOP-7", title="Shop", description="task",
+                             url="https://linear.app/example/issue/SHOP-7", creator=None,
+                             createdAt=now, updatedAt=now)
+            if "labels" in doc:
+                issue_row["labels"] = {"nodes": [
+                    dict(name=" teeny-tiny "), dict(name="teeny-tiny"), dict(name="bug")]}
+            nodes = dict(issues=[issue_row],
                          labels=[dict(id="label", name="teeny-tiny")],
                          history=[dict(actorId=actor[0], createdAt=now, addedLabelIds=["label"], removedLabelIds=[])],
                          comments=comments)[kind]
@@ -77,6 +81,7 @@ def test_linear_with_github_pr_and_separate_authorities(system):
     linear, github = engine.state()["tickets"]
     n = linear["number"]
     assert linear["identifier"] == "SHOP-7" and 2**52 <= n < 2**53 and github["number"] == 7
+    assert linear["labels"] == ["teeny-tiny", "bug"]
     assert linear["status"] == "stopped"
     actor[0] = "mapped"
     with pool.connection() as c:

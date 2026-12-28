@@ -9,7 +9,7 @@ from threading import Lock
 import httpx
 import jwt
 
-from .domain import dedupe_comment
+from .domain import dedupe_comment, normalize_labels
 
 
 def _id(value):
@@ -35,6 +35,11 @@ def _label_name(label):
     if isinstance(label, dict):
         label = label.get("name")
     return (label or "").casefold()
+
+
+def _issue_labels(issue):
+    issue["labels"] = normalize_labels([x.get("name") if isinstance(x, dict) else x for x in issue.get("labels") or []])
+    return issue
 
 
 class GitHub:
@@ -206,6 +211,7 @@ class GitHub:
             if key[2] and event.get("id"):
                 current[key] = event
             actor = event.get("actor") or {}
+            _issue_labels(row)
             row["label_actor"] = actor.get("login", "")
             if type(actor.get("id")) is int and actor["id"] > 0:
                 row["label_actor_id"] = actor["id"]
@@ -265,10 +271,10 @@ class GitHub:
                 if user.get("type") != "Bot" or user.get("login", "").casefold() != self.login.casefold():
                     continue
                 if marker in (issue.get("body") or ""):
-                    return issue
+                    return _issue_labels(issue)
             full_body = body if marker in body else (f"{body}\n\n{marker}" if body else marker)
             payload = {"title": title.strip()[:256], "body": full_body, "labels": clean_labels}
-            return _json(self._request("POST", f"{self._root}/issues", json=payload))
+            return _issue_labels(_json(self._request("POST", f"{self._root}/issues", json=payload)))
 
     def pull(self, number, timeout=None):
         extra = {} if timeout is None else {"timeout": timeout}

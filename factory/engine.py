@@ -3,8 +3,8 @@ import hashlib
 import logging
 import re
 import time
-from .domain import (ACTIVE, epoch, generated_path, missing_setup, normalize_review, normalize_review_comment,
-                     project_pr, restore, review_comment_text, safe_path, thread, valid_model, validate_settings, view, workflow)
+from .domain import (ACTIVE, epoch, generated_path, missing_setup, normalize_labels, normalize_review, normalize_review_comment,
+                     project_pr, restore, review_comment_text, safe_path, select_steps, thread, valid_model, validate_settings, view, workflow)
 
 def now():
     return int(time.time())
@@ -92,7 +92,8 @@ class Engine:
 
     def _issue_ticket(self, issue):
         ticket = dict(number=issue["number"], title=issue["title"], body=issue.get("body") or "",
-                      created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"])
+                      created_at=epoch(issue["created_at"]), ticket_url=issue["html_url"],
+                      labels=normalize_labels(issue.get("labels") or []))
         if issue.get("external_id"):
             ticket.update(external_id=issue["external_id"], external_source=issue.get("external_source"), identifier=issue["identifier"])
         return ticket
@@ -1019,8 +1020,11 @@ class Engine:
             plan = workflow(eval_workflow, dict(check_timeout=s["check_timeout_s"], step_timeout=s["step_timeout_s"]))
             if ev:
                 plan["check"] = ev.get("check_override") or plan["check"]
+                if t.get("labels"):
+                    plan["steps"] = select_steps(plan["steps"], t["labels"])
             else:
                 plan["steps"][:-1] = s["workflow_steps"]
+                plan["steps"] = select_steps(plan["steps"], t.get("labels"))
             default_model, spend = (ev["model"], ev["spend_limit_usd"]) if ev else (s["default_model"], s["spend_limit_usd"])
             models = [step.get("model") or default_model for step in plan["steps"][:-1]]
             job_id = self.store.claim(c, n, s["max_concurrent"], now())

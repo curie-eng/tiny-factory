@@ -6,7 +6,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 
-from .domain import dedupe_comment, member_user
+from .domain import dedupe_comment, member_user, normalize_labels
 
 MARKER = re.compile(r"<!--[^>]{1,200}-->")
 
@@ -98,20 +98,21 @@ class Linear:
         self._viewer()
         filters = dict(team={"key": {"eq": self.team}}, labels={"some": {"name": {"eq": label}}},
                        state={"type": {"nin": ["canceled", "completed"]}})
-        fields = "id identifier title description url createdAt updatedAt creator{id displayName}"
+        fields = "id identifier title description url createdAt updatedAt creator{id displayName} labels{nodes{name}}"
         for row in self.pages("issues", fields, filter=filters):
             uid = row["id"]
-            labels = {item["id"] for item in self.pages("labels", "id name", id=uid) if item["name"] == label}
+            label_ids = {item["id"] for item in self.pages("labels", "id name", id=uid) if item["name"] == label}
             events = self.pages("history", "createdAt actorId addedLabelIds removedLabelIds", id=uid)
-            latest = max((e for e in events if labels.intersection((e["addedLabelIds"] or []) +
-                                                                  (e["removedLabelIds"] or []))),
+            latest = max((e for e in events if label_ids.intersection((e["addedLabelIds"] or []) +
+                                                                     (e["removedLabelIds"] or []))),
                          key=lambda e: e["createdAt"], default=None)
-            actor = self.users.get(latest["actorId"], "") if latest and labels.intersection(latest["addedLabelIds"] or []) else ""
+            actor = self.users.get(latest["actorId"], "") if latest and label_ids.intersection(latest["addedLabelIds"] or []) else ""
+            issue_labels = normalize_labels([x.get("name") for x in (row.get("labels") or {}).get("nodes") or []])
             # Reserve the high half of JavaScript's safe integer range for Linear.
             number = (1 << 52) | int(hashlib.sha256(uid.encode()).hexdigest()[:13], 16)
             yield dict(number=number, external_id=uid, external_source=self.source, identifier=row["identifier"],
                        title=row["title"], html_url=row["url"], body=row["description"], user=self.user(row["creator"]),
-                       created_at=row["createdAt"], updated_at=row["updatedAt"], comments=True,
+                       created_at=row["createdAt"], updated_at=row["updatedAt"], comments=True, labels=issue_labels,
                        label_actor=actor, label_id=latest["createdAt"] if actor else None)
 
     def normalize(self, row, issue_id=None):

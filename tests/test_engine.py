@@ -1296,6 +1296,88 @@ def test_settings_concurrency_requires_at_least_one(system):
 
 
 
+def test_step_labels_persist_and_filter_run_plan(system):
+    (a, _), repo, jobs, pool = system
+    issue = repo.issues("teeny-tiny")[0]
+    repo.issues = lambda label: [dict(issue, labels=[" BUG ", "bug", "teeny-tiny"])]
+    repo.workflow = lambda: """workflow:
+  - name: Triage
+    do: Read
+    read_only: true
+    labels: [bug, " ci-failure "]
+    model: cpa/triage
+  - name: Plan
+    do: Plan
+    read_only: true
+  - name: Replicate
+    do: Repro
+    labels: [documentation]
+    model: cpa/repro
+  - name: Implement
+    do: Edit
+check: test -f README.md
+"""
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["labels"] == ["BUG", "teeny-tiny"]
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        task = a.store.job(c, 7)["task"]
+    assert [s["name"] for s in task["steps"]] == ["Triage", "Plan", "Implement", "Check"]
+    assert a.state()["tickets"][0]["models"] == ["cpa/triage", a.settings()["default_model"]]
+    assert [s["name"] for s in a.settings()["workflow_steps"]] == [
+        "Triage", "Plan", "Replicate", "Implement"]
+
+
+def test_slack_created_ticket_keeps_labels_for_first_run(system):
+    (a, _), repo, jobs, pool = system
+    repo.workflow = lambda: """workflow:
+  - name: Triage
+    do: Read
+    read_only: true
+    labels: [teeny-tiny]
+  - name: Implement
+    do: Edit
+check: test -f README.md
+"""
+    repo.create_issue = lambda title, body, labels, marker: dict(
+        number=11, title=title, body=body, html_url="https://test/11",
+        created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+        user=dict(login=repo.login, type="Bot"), labels=labels)
+    a.sync()
+    n = a.handle_slack(dict(login="alex", channel="C1", ts="1.1", text="Do thing", mentioned=True))
+    ticket = next(t for t in a.state()["tickets"] if t["number"] == n)
+    assert ticket["labels"] == ["teeny-tiny"]
+    start_worker(a, jobs)
+    with pool.connection() as c:
+        task = a.store.job(c, n)["task"]
+    assert [s["name"] for s in task["steps"]] == ["Triage", "Implement", "Check"]
+
+
+def test_eval_run_filters_steps_when_ticket_has_labels(system):
+    (a, _), repo, jobs, pool = system
+    repo.workflow = lambda: "check: test -f README.md\n"
+    a.sync()
+    case = a.eval_case({"ticket": 7, "held_out_files": {}}, "alex")
+    wf = """workflow:
+  - name: Triage
+    do: Read
+    read_only: true
+    labels: [bug]
+  - name: Plan
+    do: Plan
+    read_only: true
+"""
+    suite = a.eval_suite({"cases": [case["id"]], "variants": [{"model": "cpa/candidate", "workflow": wf}],
+                          "spend_limit_usd": 1.0}, "alex")
+    n = suite["runs"][0]
+    with a.store.lock(n) as c:
+        t = a.store.ticket(c, n)
+        t["labels"] = ["BUG"]
+        a.advance(c, t)
+        assert [s["name"] for s in t["steps"]] == ["Triage", "Plan", "Check"]
+
+
 def test_workflow_steps_come_from_repository_yaml_and_snapshot(system):
     (a, b), repo, _, pool = system
     repo.workflow = lambda: """timeout: 2h

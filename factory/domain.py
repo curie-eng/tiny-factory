@@ -91,6 +91,30 @@ def validate_settings(fields, repo=None):
     return None
 
 
+def normalize_labels(values, *, required=False):
+    if (not isinstance(values, list) or (required and not values)
+            or not all(isinstance(v, str) and v.strip() for v in values)):
+        if required:
+            raise ValueError
+        values = [v for v in values if isinstance(v, str) and v.strip()] if isinstance(values, list) else []
+    labels, seen = [], set()
+    for value in values:
+        clean = value.strip()
+        if clean.casefold() not in seen:
+            seen.add(clean.casefold())
+            labels.append(clean)
+    return labels
+
+
+def select_steps(steps, ticket_labels):
+    wanted = {label.casefold() for label in normalize_labels(ticket_labels)}
+    agents = [s for s in steps if s.get("key") != "check"]
+    chosen = [s for s in agents if not s.get("labels") or any(l.casefold() in wanted for l in s["labels"])]
+    if not chosen:
+        raise ValueError("No workflow steps match this ticket's labels.")
+    return chosen + [s for s in steps if s.get("key") == "check"]
+
+
 def workflow(text, defaults=None):
     try:
         data = yaml.safe_load(text) or {}
@@ -120,13 +144,15 @@ def workflow(text, defaults=None):
         for i, item in enumerate(items):
             if isinstance(item, str):
                 item = {"do": item}
-            if not isinstance(item, dict) or set(item) - {"do", "name", "read_only", "model", "review"}: raise ValueError
+            if not isinstance(item, dict) or set(item) - {"do", "name", "read_only", "model", "review", "labels"}: raise ValueError
             name = item.get("name") or item["do"][:40]
             review = is_review(item)
             if (not isinstance(item.get("review", False), bool) or not item["do"].strip()
                     or (not review and not isinstance(item.get("read_only", False), bool))
                     or not name.strip() or (item.get("model", "") != "" and not valid_model(item["model"]))): raise ValueError
             step = {**item, "name": name.strip(), "key": f"s{i}", "state": "pending"}
+            if "labels" in item:
+                step["labels"] = normalize_labels(item["labels"], required=True)
             if review:
                 step.update(read_only=True, review=True, **({"model": review_model} if review_model else {}))
             steps.append(step)

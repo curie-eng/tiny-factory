@@ -1291,6 +1291,7 @@ workflow:
     read_only: true
   - name: Implement
     do: Make the change.
+    labels: [bug, "ci-failure"]
 """
     with node.store.lock(0) as c:
         node.store.put(c, "base", "feature/a#b")
@@ -1310,6 +1311,7 @@ workflow:
         expect(workflow.locator("#f-default_model")).to_have_count(0)
         expect(workflow.locator(".wf-steps .wf-step")).to_have_count(2)
         expect(workflow.locator(".wf-steps .wf-step-name")).to_have_text(["Plan", "Implement"])
+        expect(workflow.locator(".wf-steps .wf-step").nth(1).locator(".wf-tag")).to_have_text(["bug", "ci-failure"])
         expect(workflow.locator(".wf-check-row")).to_contain_text("Check")
         expect(workflow.locator("[data-wf-editor], [data-wf-add], [data-wf-row]")).to_have_count(0)
         edit = workflow.locator(".wf-edit-btn")
