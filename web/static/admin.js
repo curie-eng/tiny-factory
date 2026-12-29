@@ -29,7 +29,10 @@ const fixedField = (label, value, attrs = {}, hint = '', cls = '') => h('div.fie
   h('span.col-label', { text: label }), h('div.fixed-value', { ...attrs, text: value }), hint && h('p.hint', { text: hint }));
 const adminSecHead = (title, desc, extra) => h('div.form-sec-head',
   h('h2.sec-label', icon(ADMIN_ICONS[title], 15), h('span', { text: title })), desc && h('p', { text: desc }), extra);
-const adminSection = (title, desc, body, cls = '', attrs = {}, extra = null) => h('section.form-sec' + (cls ? '.' + cls : ''), attrs, adminSecHead(title, desc, extra), body);
+const adminSection = (title, desc, body, cls = '', attrs = {}, extra = null) =>
+  h('section.form-sec' + (cls ? '.' + cls : ''), attrs, adminSecHead(title, desc, extra), body);
+const copyText = (value) => navigator.clipboard.writeText(value)
+  .then(() => showToast('Copied.'), () => window.prompt('Copy this value', value));
 export let labelPickerApi = null;
 let defaultModelDraft = false;
 
@@ -43,11 +46,11 @@ function buildLabelPicker() {
   const picker = h('details.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
   const sync = () => {
     const state = picker.dataset.state || 'loading';
-    empty.hidden = !(state === 'empty' || state === 'error');
-    empty.textContent = state === 'error' ? 'Labels unavailable. Reload to retry.' : state === 'empty' ? 'No labels available.' : '';
+    empty.hidden = state !== 'empty' && state !== 'error';
+    empty.textContent = { error: 'Labels unavailable. Reload to retry.', empty: 'No labels available.' }[state] || '';
     const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
-    value.textContent = state === 'loading' ? 'Loading labels…' : state === 'empty' ? 'No labels available' : state === 'error' ? 'Labels unavailable'
-      : !selected.length ? 'Select labels' : selected.slice(0, 2).join(', ');
+    value.textContent = { loading: 'Loading labels…', empty: 'No labels available', error: 'Labels unavailable' }[state]
+      || (selected.length ? selected.slice(0, 2).join(', ') : 'Select labels');
     more.hidden = state !== 'ready' || selected.length <= 2;
     more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
   };
@@ -61,8 +64,12 @@ function buildLabelPicker() {
       const { data } = await fetchJson('/api/labels');
       if (!data?.labels) throw Error();
       box.dataset.source = data.source;
-      box.replaceChildren(...data.labels.map((name) => h('label.wf-check.label-option',
-        h('input', { type: 'checkbox', name: 'labels', value: name, checked: data.selected.includes(name), 'data-saved': String(data.selected.includes(name)) }), h('span', { text: name }))));
+      box.replaceChildren(...data.labels.map((name) => {
+        const checked = data.selected.includes(name);
+        return h('label.wf-check.label-option',
+          h('input', { type: 'checkbox', name: 'labels', value: name, checked, 'data-saved': String(checked) }),
+          h('span', { text: name }));
+      }));
       picker.dataset.state = data.labels.length ? 'ready' : 'empty';
     } catch { picker.dataset.state = 'error'; }
     sync();
@@ -180,16 +187,9 @@ function providerSetup() {
   const button = (title, run, primary = false, attrs = {}) =>
     Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title), { onclick: run });
   const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
-  const copy = (title, value) => button(title, async () => {
-    try { await navigator.clipboard.writeText(value); showToast('Copied.'); }
-    catch { window.prompt('Copy this value', value); }
-  });
+  const copy = (title, value) => button(title, () => copyText(value));
   const actionBar = (...kids) => h('div.provider-actions', ...kids);
-  const formShell = (...kids) => Object.assign(h('form.provider-form.field', ...kids), { onsubmit: (e) => e.preventDefault(), hidden: true });
-  const toggleButton = (label, run) => button(label, run, false, { 'aria-expanded': 'false' });
-  const providerField = (label, input) => h('label', label, input);
   const providerTag = (tag) => h('span.provider-tag' + (tag === 'Required' ? '.is-required' : ''), { text: tag });
-  const providerHead = (label, brand, tag) => h('strong.provider-name', brandIcon(brand), h('span', { text: label }), tag && providerTag(tag));
   const defaultModelInput = fieldInput({ id: 'f-default_model', name: 'default_model', form: 'settings-form',
     value: S.settings.default_model ?? '', placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' });
   defaultModelInput.addEventListener('input', () => {
@@ -197,11 +197,8 @@ function providerSetup() {
     setAdminDirty(true);
   });
   const defaultModel = h('div.field.provider-default', h('label', { for: 'f-default_model', text: 'Default model' }),
-    h('div.input-wrap', defaultModelInput), h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
-  const providerCard = (kind, head, middle, status, toggle, kids = []) => {
-    const row = h('div.provider-row', head, middle, status, toggle);
-    return { row, card: h('div.provider-card', { 'data-provider-row': kind }, row, ...kids) };
-  };
+    h('div.input-wrap', defaultModelInput),
+    h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const specs = {
     github: ['Code · GitHub', [
       h('p', 'Create a private GitHub App (webhooks off) installed on ' + repo + ' only. Enter its App ID and .pem key; leave the key blank to reuse a saved one.'),
@@ -279,19 +276,21 @@ function providerSetup() {
         value: name, selected: name === initial, text: kind === 'tickets' && name === 'github' ? 'GitHub Issues' : providerName(name) })));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
       const tag = kind === 'chat' || isSignin ? 'Optional' : 'Required';
-      const headIcon = providerHead(label, isSignin ? 'github' : initial, tag), rowStatus = h('span', { 'data-provider-status': '' });
+      const headIcon = h('strong.provider-name', brandIcon(isSignin ? 'github' : initial), h('span', { text: label }), providerTag(tag));
+      const rowStatus = h('span', { 'data-provider-status': '' });
       const forms = {};
       let open = null, apply = null;
       const current = () => (picker ? picker.value : options[0]);
-      const toggle = toggleButton('Configure', () => { open = open === current() ? null : current(); sync(); });
-      const { row, card } = providerCard(kind, headIcon, picker || h('span', { text: 'OAuth login' }), rowStatus, toggle);
+      const toggle = button('Configure', () => { open = open === current() ? null : current(); sync(); }, false, { 'aria-expanded': 'false' });
+      const row = h('div.provider-row', headIcon, picker || h('span', { text: 'OAuth login' }), rowStatus, toggle);
+      const card = h('div.provider-card', { 'data-provider-row': kind }, row);
       for (const name of options) {
         const state = stateOf(name), status = h('p.hint', { role: 'status' });
         const shared = name === 'github' && kind === 'tickets' && state.configured;
         const intro = shared ? [h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.')]
           : isSignin ? [...specs[name][1], actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', state.callback || ''))]
           : specs[name][1];
-        const form = formShell(...intro);
+        const form = Object.assign(h('form.provider-form.field', ...intro), { onsubmit: (e) => e.preventDefault(), hidden: true });
         const inputs = {};
         let pem = '';
         if (!shared) for (const [key, fieldLabel, placeholder, secret, ro] of specs[name][2]) {
@@ -302,7 +301,7 @@ function providerSetup() {
               try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } }
               catch { status.textContent = 'Could not read the key file.'; }
             };
-            form.append(providerField(fieldLabel, file));
+            form.append(h('label', fieldLabel, file));
             continue;
           }
           const input = key === 'users'
@@ -312,7 +311,7 @@ function providerSetup() {
                 value: key === 'callback' ? (state.callback || '') : (state.fields?.[key] || ''), autocapitalize: 'none' });
           if (!ro) inputs[key] = input;
           if (key === 'users') input.value = Object.entries(JSON.parse(state.fields.users || '{}')).map(([id, login]) => `${id}=${login}`).join('\n');
-          form.append(providerField(fieldLabel, input));
+          form.append(h('label', fieldLabel, input));
         }
         if (name === 'model') form.append(defaultModel);
         const send = (action) => {
@@ -379,15 +378,21 @@ function analyticsMetrics() {
     first_try_ci_pass_rate: pct(ns.first_try_ci_pass_rate), auto_repair_count: String(ns.auto_repair_count ?? 0),
     review_revision_rate: pct(ns.review_revision_rate), cost_per_merged_pr: fmtCost(ns.cost_per_merged_pr ?? 0) };
 }
+const ANALYTICS_CELLS = [
+  ['decisions_per_merged_pr', 'Decisions / merged PR', 'Human decisions per merged pull request'],
+  ['stopped_declined', 'Stopped / declined', 'Tickets stopped or finished without a PR'],
+  ['shadow_agreement_streak', 'Shadow agreement streak', 'Consecutive shadow merges matching a human merge'],
+  ['circuit_breaker', 'Circuit breaker', 'Tripped after a revert of a factory auto-merge'],
+  ['first_try_ci_pass_rate', 'First-try CI pass', 'Passed CI results before any auto repair'],
+  ['auto_repair_count', 'Auto repairs', 'Recorded automatic CI or conflict repairs'],
+  ['review_revision_rate', 'Review revisions', 'Reviewed pull requests with a changes-requested review'],
+  ['cost_per_merged_pr', 'Cost / merged PR', 'Average run spend per merged pull request']
+];
 function buildAnalyticsSection() {
   const m = analyticsMetrics();
-  const cell = (key, label, title) => fixedField(label, m[key], { 'data-metric': key, title });
   return adminSection('Analytics', 'North-star decisions from recorded events.',
     h('div.form-grid.analytics-grid', { 'data-north-star': '' },
-      cell('decisions_per_merged_pr', 'Decisions / merged PR', 'Human decisions per merged pull request'), cell('stopped_declined', 'Stopped / declined', 'Tickets stopped or finished without a PR'),
-      cell('shadow_agreement_streak', 'Shadow agreement streak', 'Consecutive shadow merges matching a human merge'), cell('circuit_breaker', 'Circuit breaker', 'Tripped after a revert of a factory auto-merge'),
-      cell('first_try_ci_pass_rate', 'First-try CI pass', 'Passed CI results before any auto repair'), cell('auto_repair_count', 'Auto repairs', 'Recorded automatic CI or conflict repairs'),
-      cell('review_revision_rate', 'Review revisions', 'Reviewed pull requests with a changes-requested review'), cell('cost_per_merged_pr', 'Cost / merged PR', 'Average run spend per merged pull request')),
+      ANALYTICS_CELLS.map(([key, label, title]) => fixedField(label, m[key], { 'data-metric': key, title }))),
     'analytics', { 'data-analytics-panel': '' });
 }
 
@@ -464,7 +469,7 @@ function buildTokensSection() {
   };
   const show = (token) => {
     const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
-    copy.onclick = () => navigator.clipboard.writeText(token).then(() => showToast('Copied.'), () => window.prompt('Copy this token', token));
+    copy.onclick = () => copyText(token);
     secret.replaceChildren(h('label', { for: 'new-token', text: 'New token (shown once)' }), h('div.provider-actions.token-reveal-row',
       fieldInput({ id: 'new-token', value: token, readOnly: true, 'aria-label': 'New API token' }), copy));
     secret.hidden = false;
