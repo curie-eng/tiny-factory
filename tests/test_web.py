@@ -98,6 +98,9 @@ def test_actions_and_audit(web):
     client, _, engine, pool, _ = web
     fields = dict(csrf=login(client, "write"), sha="head", text="private text", id="a")
     assert client.get("/api/settings").status_code == 403
+    cfg = client.get("/api/config")
+    assert cfg.status_code == 200 and cfg.json["repo"] == engine.settings.return_value["repo"]
+    assert "people" not in cfg.json and "channel" not in cfg.json and "token" not in str(cfg.json).lower()
     for route in ("pause", "resume", "settings"):
         assert client.post("/api/" + route, headers=ORIGIN, data=fields).status_code == 403
     assert client.post("/api/retry?t=8", headers=ORIGIN).status_code == 403

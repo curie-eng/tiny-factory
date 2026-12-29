@@ -379,17 +379,30 @@ function buildThreadMessage(m) {
     md('div', 'msg-text md', m.text_html, text));
 }
 
+function parseOptions(text) {
+  const opts = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)[.)]\s+(.+?)\s*$/);
+    if (!m || Number(m[1]) !== opts.length + 1 || opts.length >= 10) { if (m) break; continue; }
+    const rec = /\(?\brecommended\b\)?/i.test(m[2]) && /\*\*|\(/.test(m[2]);
+    const label = m[2].replace(/\*\*/g, '').trim();
+    if (label) opts.push({ num: Number(m[1]), label, rec });
+  }
+  return opts.length >= 2 ? opts : [];
+}
+
 function buildLessonCapture(t) {
   if (isViewer()) return null;
-  const text = h('textarea.in', { rows: '1', placeholder: 'Lesson from review', 'aria-label': 'Lesson text',
+  const tid = `lc-text-${t.number}`, sid = `lc-step-${t.number}`;
+  const text = h('textarea.in', { id: tid, rows: '1', placeholder: 'Lesson from review', 'aria-label': 'Lesson text',
     'data-lesson-capture-text': '' });
-  const step = h('input.in', { type: 'text', placeholder: 'Target step', 'aria-label': 'Target step',
+  const step = h('input.in', { id: sid, type: 'text', placeholder: 'Target step', 'aria-label': 'Target step',
     'data-lesson-capture-step': '' });
   const save = btn('button.btn.sm.primary', { type: 'submit', 'data-lesson-capture-save': '' }, h('span', { text: 'Save lesson' }));
-  const form = h('form.form-grid.lesson-capture', { 'data-lesson-capture': '' },
-    h('div.field', h('label', { text: 'Lesson text' }), text),
-    h('div.field', h('label', { text: 'Target step' }), step),
-    h('div.field.wide.provider-actions', save));
+  const form = h('form.lesson-capture', { 'data-lesson-capture': '' },
+    h('div.field.lesson-capture-text', h('label', { for: tid, text: 'Lesson text' }), text),
+    h('div.field.lesson-capture-step', h('label', { for: sid, text: 'Target step' }), step),
+    save);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const value = text.value.trim(); if (!value) return text.focus();
@@ -619,9 +632,22 @@ export function buildComposer(t) {
   ta.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendAnswer(t.number); }
   });
+  const opts = t.status === 'question' && t.can_answer === true ? parseOptions(t.question) : [];
+  const choices = opts.length > 0 && h('div.decision-options', { role: 'group', 'aria-label': 'Options', 'data-decision-options': '' },
+    opts.map((opt) => {
+      const b = btn('button.decision-opt', { class: opt.rec ? 'is-recommended' : null, 'data-decision-option': String(opt.num),
+        disabled: S.pending.has(t.number), title: `Send option ${opt.num}` },
+      h('span.decision-num', { text: opt.num + '.' }), h('span.decision-label', { text: opt.label }),
+      opt.rec && h('span.decision-rec', { text: 'Recommended' }));
+      b.addEventListener('click', () => { const val = `${opt.num}. ${opt.label}`;
+        ta.value = val; setDraft(t.number, val); autosizeAnswer(ta);
+        updateComposerPrimary(primary, findTicket(t.number) || t, val); sendAnswer(t.number); });
+      return b;
+    }));
   const err = S.answerErrors.get(t.number);
   return h('div.thread-composer', { 'data-key': 'composer-' + t.number, 'data-composer-ticket': String(t.number) },
     err && h('p.answer-error.composer-error', { role: 'alert', text: err }),
+    choices,
     h('div.composer-bar.composer-surface', { 'data-composer': String(t.number) }, ta,
       h('div.composer-row', h('div.composer-status', statusIcon(t, false), h('span.composer-status-text', { text: composerStatusText(t) })),
         h('div.composer-actions', ...acts), primary)));

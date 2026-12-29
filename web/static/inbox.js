@@ -7,7 +7,7 @@ import { $, $$, GROUPS, S, SHELF_KEYS, TICKET_TABS, btn, changeCounts, chatAtBot
   syncChatLatest, syncLive, tabButton, tabPanel, updateChrome, updateDocTitle, updateNav, visibleTickets } from './state.js';
 import { autosizeAnswer, buildComposer, buildDetailTabs, buildThreadHeader, buildTracker, countsNode,
   impactBadge, tickLive, updateLivePanelDom } from './detail.js';
-import { updateAnalytics } from './admin.js';
+import { loadConfig, renderConfig, updateAnalytics } from './admin.js';
 /* ---------- quick switcher ---------- */
 
 const quickHintText = () => (/Mac|iPhone|iPad|iPod/i.test((navigator.platform || '') + ' ' + (navigator.userAgent || ''))
@@ -36,6 +36,7 @@ function quickCommandsList() {
     ['cmd-working', 'Working', 'play', true, () => setFilter('working')],
     ['cmd-done', 'Done', 'check', true, () => setFilter('done')],
     ['cmd-admin', 'Admin', 'sliders', admin, navigateAdmin],
+    ['cmd-config', 'Config', 'sliders', !admin, openConfig],
     ['cmd-clear-finished', 'Clear finished', 'checkAll', !isViewer(), clearFinished],
     ['cmd-pause', S.data?.paused ? 'Resume' : 'Pause', S.data?.paused ? 'play' : 'pause', admin, doPauseToggle],
     ['cmd-mine', S.mineOnly ? 'Show all' : 'Show mine', 'ticket', hasStartedBy(), () => setMineOnly(!S.mineOnly)],
@@ -203,9 +204,29 @@ export function initQuickUI() {
 export const loadShelfState = () => SHELF_KEYS.forEach(([p, k]) => { S.shelves[p] = storeGet(k) !== '0'; });
 export const saveShelfState = () => SHELF_KEYS.forEach(([p, k]) => storeSet(k, S.shelves[p] ? '1' : '0'));
 
+export function openConfig() {
+  if (location.pathname !== '/config') history.pushState({}, '', '/config');
+  S.detailOpen = false; syncConfigButton(); renderConfig();
+  if (!S.config) loadConfig().then(() => { if (location.pathname === '/config') renderConfig(); });
+}
+
+function syncConfigButton() {
+  const b = $('[data-config-open]'); if (!b) return;
+  b.hidden = !S.data || S.data.role === 'admin';
+  const on = location.pathname === '/config';
+  b.classList.toggle('is-on', on); on ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
+}
+
 export function initShellUI() {
   for (const [sel, name] of [['[data-icon-admin]', 'sliders'], ['[data-icon-search]', 'search'], ['[data-icon-logout]', 'logout']]) {
     $(sel)?.replaceChildren(icon(name, 16));
+  }
+  const adminBtn = $('[data-go="admin"]');
+  if (adminBtn && !$('[data-config-open]')) {
+    const cfgBtn = btn('button.side-icon-btn', { 'data-config-open': '', title: 'Config', 'aria-label': 'Config', hidden: true },
+      icon('sliders', 16));
+    cfgBtn.addEventListener('click', (e) => { e.preventDefault(); openConfig(); });
+    adminBtn.after(cfgBtn);
   }
   const sideMain = $('#side-main');
   sideMain?.addEventListener('scroll', () => {
@@ -334,9 +355,14 @@ export function renderInbox(opts = {}) {
     }));
   }
 
+  syncConfigButton();
   const selectedRow = $('.shelf-list .row.is-selected');
   if (selectedRow && (opts.reveal || !opts.preserve || selectedRow.classList.contains('is-gliding'))) selectedRow.scrollIntoView({ block: 'nearest' });
   if (S.route === 'admin') { updateAnalytics(); return updateNav(); }
+  if (location.pathname === '/config') {
+    if (!S.config) loadConfig().then(() => { if (location.pathname === '/config') renderConfig(); });
+    return renderConfig();
+  }
   const sel = S.missingTicket !== null ? null : (S.selected !== null ? findTicket(S.selected) : null);
   if (sel && isMergeStatus(sel) && mergeShaReady(sel) && !S.reviewed.has(sel.number)) S.reviewed.set(sel.number, sel.head_sha);
   ensureOutputState(sel);
