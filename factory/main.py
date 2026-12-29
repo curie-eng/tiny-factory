@@ -59,11 +59,11 @@ def provider_store(pool, config, secret):
         defaults["slack"] = dict(bot_token=secret("slack-bot-token"), app_token=secret("slack-app-token"),
                                  channel=config["TF_SLACK_CHANNEL"], users=secret("slack-users.json") or "{}")
 
-    def github(v):
-        return GitHub(config["TF_REPO"], v["app_id"], v["pem"], config.get("TF_GITHUB_API", "https://api.github.com"))
+    def github(v, repo=None):
+        return GitHub(repo or config["TF_REPO"], v["app_id"], v["pem"], config.get("TF_GITHUB_API", "https://api.github.com"))
 
-    def bitbucket(v):
-        return Bitbucket(config["TF_REPO"], v["token"], v.get("username", ""), config.get("TF_BITBUCKET_API", "https://api.bitbucket.org/"),
+    def bitbucket(v, repo=None):
+        return Bitbucket(repo or config["TF_REPO"], v["token"], v.get("username", ""), config.get("TF_BITBUCKET_API", "https://api.bitbucket.org/"),
                          json.loads(secret("bitbucket-users.json") or "{}"))
 
     def linear(v):
@@ -109,6 +109,7 @@ def refresh_providers(engine, providers, public_url=""):
     version, changes = providers.read()
     if version == getattr(engine, "provider_version", None):
         return
+    if hasattr(engine, "_hosts"): engine._hosts.clear()
     values = providers.defaults | changes
     code, tickets = values.get("code", "github"), values["tickets"]
     github = providers.github(values["github"]) if values.get("github") else None
@@ -119,6 +120,28 @@ def refresh_providers(engine, providers, public_url=""):
                 else providers.jira(values["jira"]) if tickets in ("jira", "both") and values.get("jira") else None)
     engine.host, engine.tracker, engine.external, engine.ticket_source = host, tracker, external, tickets
     engine.publisher = Publisher(host) if not isinstance(host, Disconnected) else host
+
+    def make(repo):
+        gh = providers.github(values["github"], repo) if values.get("github") else None
+        bb = providers.bitbucket(values["bitbucket"], repo) if values.get("bitbucket") else None
+        h = (bb if code == "bitbucket" else gh) or Disconnected()
+        return h, gh, Publisher(h) if not isinstance(h, Disconnected) else h
+
+    def host_for(repo):
+        if repo.lower() == engine.repo.lower():
+            return engine.host, engine.tracker, engine.publisher
+        key = repo.lower()
+        if key not in engine._hosts: engine._hosts[key] = make(repo)
+        return engine._hosts[key]
+
+    def verify_repo(repo):
+        if code == "bitbucket":
+            if values.get("bitbucket"): return providers.bitbucket(values["bitbucket"], repo).verify()
+        elif values.get("github"):
+            return providers.github(values["github"], repo).verify()
+        raise ValueError("Connect a code host before registering repositories.")
+
+    engine.host_for, engine.verify_repo = host_for, verify_repo
     if getattr(engine, "slack_bot", None):
         engine.slack_bot.stop.set()
     bot = None
@@ -145,6 +168,7 @@ def main():
     pool = ConnectionPool(config["TF_DATABASE_URL"], kwargs={"row_factory": dict_row},
                           min_size=2, max_size=16, timeout=5, check=ConnectionPool.check_connection)
     store = Store(pool)
+    store.seed_repo(config["TF_REPO"])
     providers = provider_store(pool, config, secret)
     runtime = DockerCluster(config) if config.get("TF_RUNTIME", "").strip().lower() == "docker" else Cluster(config)
     engine = Engine(store, None, None, None, runtime, config)

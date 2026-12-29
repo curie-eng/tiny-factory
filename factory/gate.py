@@ -92,9 +92,13 @@ def create_gate(db, config, providers=None):
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token or len(token) > 512: abort(401)
         g.digest = hashlib.sha256(token.encode()).hexdigest()
-        fields = "source, model_route" if request.endpoint == "source" else "task, checkpoint, deadline, model_route"
+        fields = ("source, model_route, task->>'repo' AS repo" if request.endpoint == "source"
+                  else "task, checkpoint, deadline, model_route, task->>'repo' AS repo")
         with db.connection() as conn:
             g.job = conn.execute(f"UPDATE jobs SET contacted=coalesce(contacted,{NOW}) WHERE {LIVE} RETURNING {fields}", (g.digest,)).fetchone()
+            if g.job and g.job["repo"] and not conn.execute(
+                    "SELECT 1 FROM repos WHERE lower(repo)=lower(%s)", (g.job["repo"],)).fetchone():
+                abort(403)
         if not g.job: abort(401)
         current = providers.model() if providers else None
         g.provider = (providers.route(g.job["model_route"]) if providers else {}) or None if g.job.get("model_route") else current

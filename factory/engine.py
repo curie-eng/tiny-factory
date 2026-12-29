@@ -16,6 +16,10 @@ def safe(text):
 def _check(condition, message):
     if not condition: raise ValueError(message)
 
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]{1,5})?(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
+                    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-fA-F]{64})?")
+
 def set_starter(t, value):
     t.pop("started_by_id", None)
     if type(value) is int and 0 < value < 2**53: t["started_by_id"] = value
@@ -40,6 +44,44 @@ class Engine:
         self.output = store.output
         self.revision = store.revision
         self.run_trace = store.run_trace
+        self._hosts = {}
+    def repos(self):
+        return self.store.repos()
+    def upsert_repo(self, repo, agent_image="", labels=None):
+        parts = repo.split("/") if isinstance(repo, str) else []
+        _check(isinstance(repo, str) and _REPO.fullmatch(repo) and ".." not in repo
+               and all(part not in (".", "..") for part in parts),
+               "Enter a valid owner/repository name.")
+        _check(isinstance(agent_image, str) and len(agent_image) <= 512
+               and (not agent_image or _IMAGE.fullmatch(agent_image)),
+               "Enter a valid container image reference.")
+        labels = normalize_labels(labels)
+        if repo.lower() == self.repo.lower(): labels = []
+        if hasattr(self, "verify_repo"):
+            verify = self.verify_repo
+            _check(callable(verify), "Connect a code host before registering repositories.")
+            verify(repo)
+        else:
+            _check(getattr(self, "host", None), "Connect a code host before registering repositories.")
+        with self.store.lock(-8) as c:
+            return self.store.upsert_repo(c, repo, agent_image, labels)
+    def delete_repo(self, repo):
+        _check(isinstance(repo, str) and repo, "A repository is required.")
+        _check(repo.lower() != self.repo.lower(), "The primary repository cannot be deleted.")
+        with self.store.lock(-8) as c:
+            found = bool(self.store.repo_config(repo, c))
+            if found:
+                for n in self.store.active(c, repo):
+                    with self.store.lock(n) as tc:
+                        t = self.store.ticket(tc, n)
+                        if t.get("repo", "").lower() == repo.lower() and t.get("status") in ACTIVE:
+                            self._cancel_job(tc, t)
+                            t.pop("resume", None)
+                            t.update(status="stopped", ended_at=now(), updated_at=now())
+                            self.save(tc, t)
+                found = self.store.delete_repo(c, repo)
+        if found: self._hosts.pop(repo.lower(), None)
+        return found
     def save(self, c, t):
         if t.get("kind") == "eval":
             self.store.save(c, t)
@@ -107,7 +149,7 @@ class Engine:
 
     def _cancel_job(self, c, t):
         job = self.store.job(c, t["number"])
-        if job:
+        if job and self.cluster:
             self.cluster.delete(job["id"], job["attempt"])
         self.store.cancel(c, t["number"])
 

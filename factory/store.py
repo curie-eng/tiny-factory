@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS slack_runs(
 CREATE TABLE IF NOT EXISTS decision_events(id bigserial PRIMARY KEY, at bigint NOT NULL,
  event_key text UNIQUE NOT NULL, ticket bigint, interface text, actor text, kind text NOT NULL,
  data jsonb NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS repos(repo text PRIMARY KEY, agent_image text NOT NULL DEFAULT '',
+ labels jsonb NOT NULL DEFAULT '[]'::jsonb, created_at timestamptz NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX IF NOT EXISTS repos_lower_idx ON repos(lower(repo));
+CREATE SEQUENCE IF NOT EXISTS ticket_seq START 100000000000;
+CREATE TABLE IF NOT EXISTS repo_tickets(repo text NOT NULL, issue_number bigint NOT NULL,
+ number bigint NOT NULL UNIQUE, PRIMARY KEY (repo, issue_number));
 """
 
 class Store:
@@ -92,6 +98,39 @@ class Store:
     def tickets(self, c=None):
         with self._conn(c) as c:
             return [r["data"] for r in c.execute("SELECT data FROM inbox ORDER BY number DESC")]
+
+    def seed_repo(self, repo):
+        with self.pool.connection() as c:
+            c.execute("INSERT INTO repos(repo,agent_image,labels) VALUES(%s,'','[]'::jsonb) ON CONFLICT DO NOTHING", (repo,))
+
+    def repos(self, c=None):
+        with self._conn(c) as c:
+            return [dict(r) for r in c.execute("SELECT repo,agent_image,labels,created_at FROM repos ORDER BY lower(repo)")]
+
+    def repo_config(self, repo, c=None):
+        with self._conn(c) as c:
+            row = c.execute("SELECT repo,agent_image,labels,created_at FROM repos WHERE lower(repo)=lower(%s)", (repo,)).fetchone()
+        return dict(row) if row else None
+
+    def upsert_repo(self, c, repo, agent_image="", labels=None):
+        row = c.execute("""INSERT INTO repos(repo,agent_image,labels) VALUES(%s,%s,%s)
+                           ON CONFLICT DO NOTHING RETURNING repo,agent_image,labels,created_at""",
+                        (repo, agent_image, Jsonb(labels or []))).fetchone()
+        if row: return dict(row), True
+        row = c.execute("""UPDATE repos SET repo=%s,agent_image=%s,labels=%s WHERE lower(repo)=lower(%s)
+                           RETURNING repo,agent_image,labels,created_at""",
+                        (repo, agent_image, Jsonb(labels or []), repo)).fetchone()
+        return dict(row), False
+
+    def delete_repo(self, c, repo):
+        return bool(c.execute("DELETE FROM repos WHERE lower(repo)=lower(%s) RETURNING repo", (repo,)).fetchone())
+
+    def resolve_ticket(self, c, primary_repo, repo, issue_number):
+        if repo.lower() == primary_repo.lower(): return issue_number
+        c.execute("""INSERT INTO repo_tickets(repo,issue_number,number) VALUES(lower(%s),%s,nextval('ticket_seq'))
+                   ON CONFLICT (repo,issue_number) DO NOTHING""", (repo, issue_number))
+        return c.execute("SELECT number FROM repo_tickets WHERE repo=lower(%s) AND issue_number=%s",
+                         (repo, issue_number)).fetchone()["number"]
 
     _RUN_ORDINALS = """
         WITH runs AS (
@@ -180,14 +219,15 @@ class Store:
     def pending_reviews(self, c):
         return c.execute("""SELECT number FROM inbox WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
 
-    def active(self, c=None):
+    def active(self, c=None, repo=None):
         sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
-               "ORDER BY (data->>'status'='queued'),"
+               + ("AND lower(coalesce(data->>'repo',''))=lower(%s) " if repo is not None else "")
+               + "ORDER BY (data->>'status'='queued'),"
                "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
                "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 WHEN 'eval' THEN 3 ELSE 2 END END,"
-               "data->>'updated_at',number LIMIT 32")
+               "data->>'updated_at',number" + ("" if repo is not None else " LIMIT 32"))
         with self._conn(c) as c:
-            return [r["number"] for r in c.execute(sql)]
+            return [r["number"] for r in c.execute(sql, (repo,) if repo is not None else ())]
 
     def prune(self, c, before):
         c.execute("DELETE FROM deliveries WHERE received<now()-interval '1 day'")
