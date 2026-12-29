@@ -15,22 +15,13 @@ from .domain import dedupe_comment, normalize_labels
 def _id(value):
     if type(value) is not int or value < 1: raise ValueError("Expected a positive GitHub number.")
     return value
-
-
 def _json(response):
     try: return response.json()
     except ValueError: raise RuntimeError("GitHub returned invalid JSON.") from None
-
-
 def _field(obj, key):
     if not isinstance(obj, dict) or not obj.get(key): raise RuntimeError("GitHub returned incomplete data.")
     return obj[key]
-
-
-def _label_name(label):
-    return ((label.get("name") if isinstance(label, dict) else label) or "").casefold()
-
-
+def _label_name(label): return ((label.get("name") if isinstance(label, dict) else label) or "").casefold()
 def _issue_labels(issue):
     issue["labels"] = normalize_labels([x.get("name") if isinstance(x, dict) else x for x in issue.get("labels") or []])
     return issue
@@ -52,26 +43,32 @@ class GitHub:
         try: return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": self._app_id}, self._pem, algorithm="RS256")
         except (jwt.PyJWTError, TypeError, ValueError): raise ValueError("Invalid GitHub App signing key.") from None
 
+    def _api(self, method, path, **kwargs): return _json(self._request(method, path, **kwargs))
+    def _is_bot(self, obj):
+        user = obj.get("user") or {}
+        return user.get("type") == "Bot" and user.get("login", "").casefold() == self.login.casefold()
+
     @property
     def login(self):
         with self._auth_lock:
-            if self._login is None: self._login = _field(_json(self._request("GET", "/app", token=self._jwt())), "slug") + "[bot]"
+            if self._login is None: self._login = _field(self._api("GET", "/app", token=self._jwt()), "slug") + "[bot]"
             return self._login
 
     @property
     def author_email(self): return self.login + "@users.noreply.github.com"
 
     def git_remote(self):
-        default = _field(_json(self._request("GET", self._root)), "default_branch")
-        return f"https://github.com/{self.repo}.git", "Basic " + base64.b64encode(f"x-access-token:{self._installation_token()}".encode()).decode(), default
+        default = _field(self._api("GET", self._root), "default_branch")
+        auth = "Basic " + base64.b64encode(f"x-access-token:{self._installation_token()}".encode()).decode()
+        return f"https://github.com/{self.repo}.git", auth, default
 
     def verify(self):
         try:
-            permissions = _json(self._request("GET", self._root + "/installation", token=self._jwt()))["permissions"]
-            if any(permissions.get(k) != "write" for k in ("contents", "issues", "pull_requests", "actions")):
+            perms = self._api("GET", self._root + "/installation", token=self._jwt())["permissions"]
+            if any(perms.get(k) != "write" for k in ("contents", "issues", "pull_requests", "actions")):
                 raise ValueError("Grant write access to contents, issues, pull requests and Actions.")
-            if permissions.get("checks") not in ("read", "write"): raise ValueError("Grant read access to checks.")
-            if _json(self._request("GET", self._root))["full_name"].lower() != self.repo.lower():
+            if perms.get("checks") not in ("read", "write"): raise ValueError("Grant read access to checks.")
+            if self._api("GET", self._root)["full_name"].lower() != self.repo.lower():
                 raise ValueError("Install the app on the configured repository.")
         finally: self._client.close()
 
@@ -79,8 +76,8 @@ class GitHub:
         with self._auth_lock:
             if time.time() < self._expires: return self._token
             signed = self._jwt()
-            installation = _id(_field(_json(self._request("GET", self._root + "/installation", token=signed)), "id"))
-            data = _json(self._request("POST", f"/app/installations/{installation}/access_tokens", token=signed))
+            inst = _id(_field(self._api("GET", self._root + "/installation", token=signed), "id"))
+            data = self._api("POST", f"/app/installations/{inst}/access_tokens", token=signed)
             token = _field(data, "token")
             try: expires = datetime.fromisoformat(_field(data, "expires_at")).timestamp()
             except (TypeError, ValueError): raise RuntimeError("Invalid GitHub token expiry.") from None
@@ -93,7 +90,8 @@ class GitHub:
         if not token: raise ValueError("Missing GitHub token.")
         accept = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
         for attempt in range(3):
-            try: response = self._client.request(method, path, headers={"Authorization": f"Bearer {token}", "Accept": accept}, **kwargs)
+            try:
+                response = self._client.request(method, path, headers={"Authorization": f"Bearer {token}", "Accept": accept}, **kwargs)
             except (httpx.HTTPError, UnicodeError):
                 if method != "GET" or attempt == 2: raise RuntimeError("GitHub connection failed.") from None
                 time.sleep(0.25 * 2**attempt)
@@ -157,29 +155,21 @@ class GitHub:
         return issues
 
     def owned_pull(self, pull):
-        user, head = pull.get("user") or {}, pull.get("head") or {}
-        source = head.get("repo") or {}
-        return (user.get("type") == "Bot" and user.get("login", "").casefold() == self.login.casefold()
-                and source.get("full_name", "").casefold() == self.repo.casefold()
+        head = pull.get("head") or {}
+        return (self._is_bot(pull)
+                and (head.get("repo") or {}).get("full_name", "").casefold() == self.repo.casefold()
                 and head.get("ref", "").startswith("teeny-tiny/"))
 
     def pulls(self):
-        return [p for p in self._pages("/pulls", state="open")
-                if self.owned_pull(p) and p.get("state", "open") == "open"]
-
+        return [p for p in self._pages("/pulls", state="open") if self.owned_pull(p) and p.get("state", "open") == "open"]
     def find_pull(self, branch):
         pulls = self._pages("/pulls", state="all", head=f"{self.repo.split('/')[0]}:{branch}")
         return next((p for p in pulls if p["head"]["ref"] == branch), None)
-
     def create_pull(self, branch, base, title, body):
-        return _json(self._request("POST", self._root + "/pulls",
-                                   json={"head": branch, "base": base, "title": title, "body": body}))
-
+        return self._api("POST", self._root + "/pulls", json=dict(head=branch, base=base, title=title, body=body))
     def update_pull(self, number, body):
-        return _json(self._request("PATCH", f"{self._root}/pulls/{_id(number)}", json={"body": body}))
-
-    def comments(self, number):
-        return self._pages(f"/issues/{_id(number)}/comments")
+        return self._api("PATCH", f"{self._root}/pulls/{_id(number)}", json={"body": body})
+    def comments(self, number): return self._pages(f"/issues/{_id(number)}/comments")
     def reviews(self, number): return self._pages(f"/pulls/{_id(number)}/reviews")
     def review_comments(self, number): return self._pages(f"/pulls/{_id(number)}/comments")
 
@@ -187,29 +177,24 @@ class GitHub:
         with self._comment_lock:
             existing, full = dedupe_comment(
                 lambda: self.comments(number), body, marker,
-                lambda: self.login if token is None else _field(_json(self._request("GET", "/user", token=token)), "login"),
+                lambda: self.login if token is None else _field(self._api("GET", "/user", token=token), "login"),
                 token is None)
-            if existing:
-                return existing
-            path = f"{self._root}/issues/{number}/comments"
-            return _json(self._request("POST", path, token=token, json={"body": full}))
+            return existing or self._api("POST", f"{self._root}/issues/{number}/comments", token=token, json={"body": full})
 
     def create_issue(self, title, body, labels, marker):
         if not title.strip() or not marker.strip(): raise ValueError("Missing issue title or marker.")
-        clean_labels = [label for label in (labels or []) if label]
+        clean_labels = [label for label in labels or () if label]
         params = dict(state="all", **({"labels": ",".join(clean_labels)} if clean_labels else {}))
         with self._comment_lock:
             for issue in self._pages("/issues", **params):
-                user = issue.get("user") or {}
-                if ("pull_request" not in issue and user.get("type") == "Bot"
-                        and user.get("login", "").casefold() == self.login.casefold() and marker in (issue.get("body") or "")):
+                if "pull_request" not in issue and self._is_bot(issue) and marker in (issue.get("body") or ""):
                     return _issue_labels(issue)
             full_body = body if marker in body else (f"{body}\n\n{marker}" if body else marker)
-            return _issue_labels(_json(self._request("POST", f"{self._root}/issues",
-                                                     json={"title": title.strip()[:256], "body": full_body, "labels": clean_labels})))
+            return _issue_labels(self._api("POST", f"{self._root}/issues",
+                                           json=dict(title=title.strip()[:256], body=full_body, labels=clean_labels)))
 
     def pull(self, number, timeout=None):
-        pull = _json(self._request("GET", f"{self._root}/pulls/{_id(number)}", **({} if timeout is None else {"timeout": timeout})))
+        pull = self._api("GET", f"{self._root}/pulls/{_id(number)}", **({} if timeout is None else {"timeout": timeout}))
         if not self.owned_pull(pull): raise ValueError("This pull request does not belong to the factory.")
         _field(pull["head"], "sha")
         return pull
@@ -230,7 +215,7 @@ class GitHub:
         pull = self.pull(number)
         head = pull["head"]
         checks = self._pages(f"/commits/{head['sha']}/check-runs", "check_runs") + self._runs(head)
-        combined = _json(self._request("GET", f"{self._root}/commits/{head['sha']}/status"))
+        combined = self._api("GET", f"{self._root}/commits/{head['sha']}/status")
         if isinstance(combined, dict) and combined.get("statuses"):
             state = {"success": ("completed", "success"), "pending": ("in_progress", None)}
             check_status, conclusion = state.get(combined.get("state"), ("completed", "failure"))
@@ -238,40 +223,33 @@ class GitHub:
         ci = ("none" if not checks else "running" if any(c.get("status") != "completed" for c in checks)
               else "passed" if all(c.get("conclusion") in ("success", "neutral", "skipped") for c in checks) else "failed")
         failed = [c["name"] for c in checks if c.get("name") and c.get("conclusion") in ("failure", "timed_out")]
-        if failed:
-            pull["failed_checks"] = list(dict.fromkeys(failed))[:8]
+        if failed: pull["failed_checks"] = list(dict.fromkeys(failed))[:8]
         pull.update(ci=ci, ci_url=pull["html_url"].rstrip("/") + "/checks")
         return pull
 
     def merge(self, number, sha, base=None):
         self._current(number, sha, base=base)
-        result = _json(self._request("PUT", f"{self._root}/pulls/{number}/merge", json={"sha": sha}))
+        result = self._api("PUT", f"{self._root}/pulls/{number}/merge", json={"sha": sha})
         if result.get("merged") is not True: raise ValueError("GitHub did not merge the pull request.")
         return result
-
     def update_branch(self, number, sha):
         self._current(number, sha)
-        return _json(self._request("PUT", f"{self._root}/pulls/{number}/update-branch", json={"expected_head_sha": sha}))
-
+        return self._api("PUT", f"{self._root}/pulls/{number}/update-branch", json={"expected_head_sha": sha})
     def close(self, number, sha):
         self._current(number, sha)
-        return _json(self._request("PATCH", f"{self._root}/pulls/{number}", json={"state": "closed"}))
-
+        return self._api("PATCH", f"{self._root}/pulls/{number}", json={"state": "closed"})
     def reopen(self, number):
         self.pull(number)
-        return _json(self._request("PATCH", f"{self._root}/pulls/{number}", json={"state": "open"}))
-
+        return self._api("PATCH", f"{self._root}/pulls/{number}", json={"state": "open"})
     def rerun(self, number, sha):
         runs = self._runs(self._current(number, sha)["head"])
         if not runs: raise ValueError("No workflow run found for this revision.")
         latest = max(runs, key=lambda run: run["id"])
         if latest.get("status") != "completed": raise ValueError("The workflow is still running.")
         self._request("POST", f"{self._root}/actions/runs/{_id(latest['id'])}/rerun")
-
     def workflow(self):
         response = self._request("GET", self._root + "/contents/tiny-factory.yaml", raw=True)
         return "" if response.status_code == 404 else response.text
-
     def commits(self, branch=None, stop_sha=None):
         stop = (lambda row: row.get("sha") == stop_sha) if stop_sha else None
         rows = self._pages("/commits", max_pages=1 if branch else 10, stop=stop, **({"sha": branch} if branch else {}))

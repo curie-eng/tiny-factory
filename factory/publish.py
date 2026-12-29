@@ -23,16 +23,18 @@ _CI_FILES = {".gitlab-ci.yml", ".travis.yml", "azure-pipelines.yml", "appveyor.y
 _CI_DIRS = (".github/", ".circleci/", ".buildkite/", ".gitlab/", ".woodpecker")
 _SHA_RE = re.compile(r"[a-f0-9]{40}")
 
+_MARKERS = ("<<<<<<<", "=======", ">>>>>>>", "|||||||")
+_MARKER_RE = re.compile(rb"(?m)^(?:<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)")
+
+
 class PublicationUnconfirmed(ValueError):
     def __init__(self, sha, number):
         super().__init__("Publication is unconfirmed: the commit was pushed, but GitHub did not confirm it in time.")
         self.sha, self.number = sha, number
 
-def _ci(path):
-    return path.startswith(_CI_DIRS) or path in _CI_FILES
-
+def _ci(path): return path.startswith(_CI_DIRS) or path in _CI_FILES
 def _check_markers(data, message):
-    if re.search(rb"(?m)^(<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)", data): raise ValueError(message)
+    if _MARKER_RE.search(data): raise ValueError(message)
 
 def _validate_meta(meta, branch, default, sha):
     head, base = meta["head"], meta["base"]
@@ -61,60 +63,52 @@ def _iter_blobs(git, entries):
     blobs = io.BytesIO(git("cat-file", "--batch", data=ids))
     for path, (mode, sha) in entries.items():
         digest, kind, size = blobs.readline().decode().split()
-        if digest != sha or kind != "blob":
-            raise ValueError("Missing repository file.")
+        if digest != sha or kind != "blob": raise ValueError("Missing repository file.")
         yield path, mode, int(size), blobs
         blobs.read(1)
 
-def _file_entries(entries):
-    return {p: e for p, e in sorted(entries.items()) if e[0] not in ("120000", "160000")}
-
+def _file_entries(entries): return {p: e for p, e in sorted(entries.items()) if e[0] not in ("120000", "160000")}
 def _contents(git, entries):
     return {p: base64.b64encode(blobs.read(size)).decode("ascii")
             for p, _, size, blobs in _iter_blobs(git, _file_entries(entries))}
+
+def _tar_add(tar, path, mode, size, body):
+    item = tarfile.TarInfo(path)
+    item.mode, item.size = mode, size
+    tar.addfile(item, body)
 
 def _archive(git, entries, extra=None):
     data, entries = io.BytesIO(), _file_entries(entries)
     meta, member = json.dumps(extra or {}, sort_keys=True), _SOURCE_META not in entries
     headers = {_META_KEY: meta, **({_META_MEMBER_KEY: "1"} if member else {})}
     with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers=headers) as tar:
-        for path, mode, size, blobs in _iter_blobs(git, entries):
-            item = tarfile.TarInfo(path)
-            item.mode, item.size = int(mode[-3:], 8), size
-            tar.addfile(item, blobs)
+        for path, mode, size, blobs in _iter_blobs(git, entries): _tar_add(tar, path, int(mode[-3:], 8), size, blobs)
         if member:
             raw = meta.encode("utf-8")
-            item = tarfile.TarInfo(_SOURCE_META)
-            item.mode, item.size = 0o600, len(raw)
-            tar.addfile(item, io.BytesIO(raw))
+            _tar_add(tar, _SOURCE_META, 0o600, len(raw), io.BytesIO(raw))
     return data.getvalue()
 
 def _prior_impact(paths, added, deleted):
-    files, total = len(set(paths)), added + deleted
-    protected = any(any(t.lower() in path.lower() for t in _PROTECTED_PATHS) for path in paths)
-    return "high" if protected or files > 5 or total > 150 else "low"
+    protected = any(t.lower() in path.lower() for path in paths for t in _PROTECTED_PATHS)
+    return "high" if protected or len(set(paths)) > 5 or added + deleted > 150 else "low"
 
 def _snapshot(git, meta):
     head, default = meta["base"], meta["default_sha"]
     original = _tree(git, head)
-    if not meta["conflict"]:
-        return original, original, {}, []
+    if not meta["conflict"]: return original, original, {}, []
     trusted = _tree(git, default)
     raw = git("merge-tree", "--write-tree", "--name-only", "-z", head, default, allow=1)
     tree, *names = raw.decode().split("\0\0", 1)[0].rstrip("\0").split("\0")
-    merged = _tree(git, tree)
-    conflicts = []
+    merged, conflicts = _tree(git, tree), []
     for path in names:
         if _generated(path):
             merged.pop(path, None)
-            if path in trusted:
-                merged[path] = trusted[path]
+            if path in trusted: merged[path] = trusted[path]
             continue
         if path not in merged or any(path not in side or side[path][0] != merged[path][0] for side in (original, trusted)):
             raise ValueError("Unsupported conflict in " + path)
         for side in (original, trusted):
-            lines = _lines(git("cat-file", "blob", side[path][1]))
-            if any(s.startswith(("<<<<<<<", "=======", ">>>>>>>", "|||||||")) or not s.endswith("\n") for s in lines):
+            if any(s.startswith(_MARKERS) or not s.endswith("\n") for s in _lines(git("cat-file", "blob", side[path][1]))):
                 raise ValueError("Ambiguous conflict boundaries in " + path)
         conflicts.append(path)
     if not names and merged == trusted and original != _tree(git, git("merge-base", head, default).decode().strip()):
@@ -136,7 +130,6 @@ def _apply(git, directory, meta, files):
         data = base64.b64decode(encoded, validate=True)
         if meta["conflict"]: _check_markers(data, "Lost resolution or remaining conflict markers.")
         result[path] = merged.get(path, ("100644",))[0], git("hash-object", "-w", "--stdin", data=data).decode().strip()
-
     # Consult only ignore rules from the prepared snapshot.
     if added := result.keys() - merged.keys():
         for path, (_, sha) in merged.items():
@@ -203,22 +196,16 @@ class Publisher:
                 if git("rev-parse", "FETCH_HEAD").decode().strip() != remote: raise ValueError("Branch moved during fetch.")
             yield git, directory, default, sha, remote, remote_url
 
-    def _commit(self, git, ref):
-        return git("rev-parse", "--verify", "--quiet", ref + "^{commit}", allow=1).decode().strip()
-
+    def _commit(self, git, ref): return git("rev-parse", "--verify", "--quiet", ref + "^{commit}", allow=1).decode().strip()
     def _fetch_commit(self, git, remote_url, ref):
         if not self._commit(git, ref):
-            try:
-                git("fetch", "--no-tags", remote_url, ref, allow=1)
+            try: git("fetch", "--no-tags", remote_url, ref, allow=1)
             except RuntimeError as exc:
-                if not any(text in str(exc) for text in ("not our ref", "couldn't find remote ref", "could not find remote ref")):
-                    raise
+                if not any(text in str(exc) for text in ("not our ref", "couldn't find remote ref", "could not find remote ref")): raise
                 return ""
         return self._commit(git, ref)
-
     def _require_commit(self, git, remote_url, sha, message):
-        if not _SHA_RE.fullmatch(sha) or not self._fetch_commit(git, remote_url, sha):
-            raise ValueError(message)
+        if not _SHA_RE.fullmatch(sha) or not self._fetch_commit(git, remote_url, sha): raise ValueError(message)
 
     def pin_base(self, number, branch, pull=None, deadline=None, base_sha=None):
         pull = pull or {}
@@ -226,10 +213,8 @@ class Publisher:
             if base_sha is not None:
                 self._require_commit(git, remote_url, base_sha, "Eval base commit is not reachable.")
                 return base_sha, {}
-            base = pull.get("base") or {}
-            ref = base.get("ref") or default
-            if ref != default:
-                git("fetch", "--no-tags", remote_url, "refs/heads/" + ref, allow=1)
+            base, ref = pull.get("base") or {}, (pull.get("base") or {}).get("ref") or default
+            if ref != default: git("fetch", "--no-tags", remote_url, "refs/heads/" + ref, allow=1)
             merged = bool(pull.get("merged") or pull.get("merged_at") or pull.get("state") == "merged")
             base_sha, held, diff_ref = base.get("sha") or sha, {}, ""
             if merged:
@@ -242,8 +227,7 @@ class Publisher:
                     diff_ref = head_sha if head_sha and self._fetch_commit(git, remote_url, head_sha) else ""
                     base_sha = base.get("sha") or ""
                     if not _SHA_RE.fullmatch(base_sha):
-                        if not diff_ref:
-                            raise ValueError("Eval base commit is not reachable.")
+                        if not diff_ref: raise ValueError("Eval base commit is not reachable.")
                         for row in git("rev-list", "--first-parent", "--parents", sha).decode().splitlines():
                             parents = row.split()
                             if len(parents) > 2 and diff_ref in parents[1:]:
@@ -258,10 +242,8 @@ class Publisher:
 
     def prepare(self, number, branch, head, conflict=False, deadline=None, pinned_base=None, exclude=None):
         with self._repo(number, branch, deadline) as (git, _, default, sha, remote, remote_url):
-            if remote != head or (conflict and not head):
-                raise ValueError("Unexpected branch head.")
-            if pinned_base:
-                self._require_commit(git, remote_url, pinned_base, "Pinned base commit is not reachable.")
+            if remote != head or (conflict and not head): raise ValueError("Unexpected branch head.")
+            if pinned_base: self._require_commit(git, remote_url, pinned_base, "Pinned base commit is not reachable.")
             meta = {"branch": branch, "head": head, "base": pinned_base or head or sha, "default": default,
                     "default_sha": sha, "conflict": conflict, "date": int(time.time()),
                     **({"pinned_base": pinned_base} if pinned_base else {})}
@@ -271,24 +253,21 @@ class Publisher:
             merged = {p: e for p, e in merged.items() if p not in excluded} if excluded else merged
             extra = None
             if head:
-                merge_base = git("merge-base", meta["default_sha"], head).decode().strip()
-                if not _SHA_RE.fullmatch(merge_base):
-                    raise ValueError("Missing merge base.")
-                prior_paths, prior_added, prior_deleted = [], 0, 0
+                merge_base = git("merge-base", sha, head).decode().strip()
+                if not _SHA_RE.fullmatch(merge_base): raise ValueError("Missing merge base.")
+                prior_paths, prior_added, prior_deleted = set(), 0, 0
                 for row in git("diff", "--numstat", "-z", "--no-renames", merge_base, head).split(b"\0"):
                     if not row: continue
                     added, deleted, raw_path = row.split(b"\t", 2)
-                    prior_paths.append(_path(raw_path.decode()))
+                    prior_paths.add(_path(raw_path.decode()))
                     prior_added += int(added) if added.isdigit() else 0
                     prior_deleted += int(deleted) if deleted.isdigit() else 0
-                baseline_ref = meta["default_sha"] if conflict else merge_base
-                prior_paths = sorted(set(prior_paths))
-                meta.update(merge_base=merge_base, baseline_ref=baseline_ref, prior_paths=prior_paths,
-                            prior_added=prior_added, prior_deleted=prior_deleted,
-                            prior_impact=_prior_impact(prior_paths, prior_added, prior_deleted))
-                baseline = {p: e for p, e in _contents(git, _tree(git, baseline_ref)).items() if p not in excluded}
-                extra = {k: meta[k] for k in ("merge_base", "baseline_ref", "prior_paths", "prior_added", "prior_deleted", "prior_impact")}
-                extra["baseline"] = baseline
+                baseline_ref, paths = sha if conflict else merge_base, sorted(prior_paths)
+                prior = dict(merge_base=merge_base, baseline_ref=baseline_ref, prior_paths=paths,
+                             prior_added=prior_added, prior_deleted=prior_deleted,
+                             prior_impact=_prior_impact(paths, prior_added, prior_deleted))
+                meta.update(prior)
+                extra = {**prior, "baseline": {p: e for p, e in _contents(git, _tree(git, baseline_ref)).items() if p not in excluded}}
             return _archive(git, merged, extra), meta
 
     def publish(self, number, branch, meta, files, title, body, auto_ci, deadline=None):
@@ -299,28 +278,25 @@ class Publisher:
             tree, changed, destination_changed = _apply(git, directory, meta, files)
             if meta.get("repair_ci") and any(_ci(p) or _TEST_PATH.search(p) for p in destination_changed):
                 raise ValueError("Automatic repair cannot edit tests or CI configuration.")
-            parents = ["-p", base]
-            if meta["conflict"] and git("merge-base", base, sha).decode().strip() != sha:
-                parents.extend(["-p", sha])
+            parents = ["-p", base] + (["-p", sha] if meta["conflict"] and git("merge-base", base, sha).decode().strip() != sha else [])
             if not changed and len(parents) == 2:
-                if not head:
-                    raise ValueError("No changes to publish.")
+                if not head: raise ValueError("No changes to publish.")
                 commit = head
             else:
                 message = title.strip() or "Update"
                 # Keep CI held on subsequent revisions of a PR that still edits CI config.
-                pr_files = git("diff", "--name-only", "--no-renames", git("merge-base", base, sha).decode().strip() if not meta["conflict"] else sha, tree).decode().splitlines()
-                if not auto_ci or any(_ci(p) for p in pr_files) or any(map(_ci, destination_changed)):
-                    message += "\n\n[skip ci]"
+                ref = sha if meta["conflict"] else git("merge-base", base, sha).decode().strip()
+                pr_files = git("diff", "--name-only", "--no-renames", ref, tree).decode().splitlines()
+                if not auto_ci or any(map(_ci, (*pr_files, *destination_changed))): message += "\n\n[skip ci]"
                 # A resumed run rebuilds exactly the same object after a lost push response.
                 commit = git("commit-tree", tree, *parents, data=(message + "\n").encode(), date=meta["date"]).decode().strip()
-            if remote not in (head, commit):
-                raise ValueError("Branch moved before publication.")
+            if remote not in (head, commit): raise ValueError("Branch moved before publication.")
             pull = host.find_pull(branch)
-            if pull and (not host.owned_pull(pull) or pull["state"] != "open" or pull["base"]["ref"] != default or pull["head"]["sha"] != remote):
-                raise ValueError("Unexpected pull request.")
-            if head and not pull:
-                raise ValueError("Missing bot pull request.")
+            def valid_pull(p, shas, num=None):
+                return (host.owned_pull(p) and (num is None or p["number"] == num) and p["state"] == "open"
+                        and (num is None or p["head"]["ref"] == branch) and p["base"]["ref"] == default and p["head"]["sha"] in shas)
+            if pull and not valid_pull(pull, (remote,)): raise ValueError("Unexpected pull request.")
+            if head and not pull: raise ValueError("Missing bot pull request.")
             if remote != commit:
                 ref = "refs/heads/" + branch
                 git("push", f"--force-with-lease={ref}:{head}", remote_url, f"{commit}:{ref}")
@@ -328,22 +304,16 @@ class Publisher:
                 pr = None
                 for attempt in range(5):
                     remaining = deadline - time.time()
-                    if remaining <= 0:
-                        break
+                    if remaining <= 0: break
                     current = host.pull(pull["number"], timeout=min(10, remaining))
-                    if (not host.owned_pull(current) or current["number"] != pull["number"] or current["state"] != "open" or current["head"]["ref"] != branch or current["base"]["ref"] != default or current["head"]["sha"] not in (commit, remote)):
-                        raise ValueError("Unexpected published pull request.")
+                    if not valid_pull(current, (commit, remote), pull["number"]): raise ValueError("Unexpected published pull request.")
                     if current["head"]["sha"] == commit:
                         pr = current
                         break
-                    if attempt < 4:
-                        time.sleep(min(0.2, max(0, deadline - time.time())))
-                if pr is None:
-                    raise PublicationUnconfirmed(commit, pull["number"])
-            else:
-                pr = host.create_pull(branch, default, title, body)
+                    if attempt < 4: time.sleep(min(0.2, max(0, deadline - time.time())))
+                if pr is None: raise PublicationUnconfirmed(commit, pull["number"])
+            else: pr = host.create_pull(branch, default, title, body)
             if not host.owned_pull(pr) or pr["head"]["ref"] != branch or pr["head"]["sha"] != commit:
                 raise ValueError("Unexpected published pull request.")
-            if pull and callable(getattr(host, "update_pull", None)):
-                host.update_pull(pull["number"], body)
+            if pull and callable(getattr(host, "update_pull", None)): host.update_pull(pull["number"], body)
             return pr
