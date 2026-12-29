@@ -2,6 +2,39 @@
 
 Use a dedicated namespace, an empty PostgreSQL 16 database owned by the app role, a registry the nodes can pull from and a Kubernetes network plugin that enforces NetworkPolicy. Use Linux amd64 or arm64 workers. Keep TLS on the browser and webhook routes. Provide a private, authenticated database connection and a model endpoint compatible with the configured model. The manifest supplies neither ingress nor PostgreSQL.
 
+## Laptop trial with Docker Compose
+
+Try Tiny Factory on macOS (Docker Desktop or OrbStack) or Linux in about 90 seconds without Kubernetes or local TLS certificates. The Compose file runs PostgreSQL 16 and one engine container bound to `127.0.0.1:8080`, mounts the Docker socket so the engine can launch worker containers, and puts workers on an `internal: true` network named `factory-gate` where they can reach only `factory:8081` and no external internet.
+
+1. Export the required environment variables. `IMAGE` runs the Tiny Factory engine (web, gate, hooks, scheduler), and `AGENT_IMAGE` runs the isolated worker sandbox containers.
+
+```sh
+export TF_REPO=your-org/your-repo
+export TF_ALLOWED_LOGINS=your-github-login
+export TF_WORKER_SECRET=$(openssl rand -hex 32)
+export TF_ADMIN_USER=admin
+export TF_ADMIN_PASSWORD=$(openssl rand -hex 16)
+export IMAGE=ghcr.io/curie-eng/tiny-factory-engine:<tag>
+export AGENT_IMAGE=ghcr.io/curie-eng/tiny-factory-worker:<tag>
+# On Linux, grant the UID 1000 container access to the Docker socket:
+export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+```
+
+On macOS with Docker Desktop or OrbStack, you can omit `DOCKER_GID` because the default socket group (`0`) is already accessible. No `/secrets` mount is required in Compose mode because `TF_DATABASE_URL`, `TF_WORKER_SECRET`, `TF_ADMIN_USER`, and `TF_ADMIN_PASSWORD` are read directly from the environment.
+
+2. Start PostgreSQL and the engine, then open `http://localhost:8080`.
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d
+curl -fsS http://localhost:8080/ready
+```
+
+`TF_LOCAL_HTTP=1` relaxes the `Secure` flag on session cookies only when the request host is `localhost` or `127.0.0.1`, so Safari and Chrome can sign in over plain HTTP during the trial. All other hosts and deployments keep `Secure` enabled.
+
+3. Sign in with `TF_ADMIN_USER` and `TF_ADMIN_PASSWORD`, open Admin, and connect Code (GitHub App) and Model. To run on your own repository, build a custom `AGENT_IMAGE` from `ghcr.io/curie-eng/tiny-factory-worker:<tag>` using the recipes in [WORKERS.md](WORKERS.md), verify it with `--network=none`, and restart Compose with `AGENT_IMAGE` pointing to that image tag.
+
+4. Graduate to Kubernetes when ready. Use the [Local K3s laptop quickstart](#local-k3s-laptop-quickstart) below or deploy `deploy/ship.sh` on a single-node K3s EC2 instance with a durable database, Secret mounts, HTTPS ingress, and NetworkPolicy enforcement.
+
 ## Local K3s laptop quickstart
 
 Use this path for a single-node K3s cluster on a laptop with one repository. `deploy/agent/Dockerfile` supports `linux/amd64` and `linux/arm64` builds, and multi-arch release images ship starting with the next release after v0.7.0. Until those release images ship, use an amd64 laptop or an amd64 K3s node with published release images. Keep the cluster private and assume K3s is already installed with NetworkPolicy enforcement, its bundled Traefik ingress and local-path storage.

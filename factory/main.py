@@ -10,7 +10,7 @@ from psycopg_pool import ConnectionPool
 from waitress import serve
 
 from .bitbucket import Bitbucket
-from .cluster import Cluster
+from .cluster import Cluster, DockerCluster
 from .engine import Engine
 from .gate import create_gate
 from .github import GitHub
@@ -146,7 +146,8 @@ def main():
                           min_size=2, max_size=16, timeout=5, check=ConnectionPool.check_connection)
     store = Store(pool)
     providers = provider_store(pool, config, secret)
-    engine = Engine(store, None, None, None, Cluster(config), config)
+    runtime = DockerCluster(config) if config.get("TF_RUNTIME", "").strip().lower() == "docker" else Cluster(config)
+    engine = Engine(store, None, None, None, runtime, config)
     refresh_providers(engine, providers, config.get("TF_PUBLIC_URL", ""))
     app = create_app(engine, pool, config, providers)
     webhook = secret("webhook-secret").encode()

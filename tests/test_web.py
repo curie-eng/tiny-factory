@@ -1045,3 +1045,38 @@ def test_lessons_rest_and_mcp_roles(web, tmp_path):
     assert listed["lessons"][0]["id"] == 1
     promoted = json.loads(call("tf_member", {"action": "promote", "id": 2}).json["result"]["content"][0]["text"])
     assert promoted["lesson"]["status"] == "promoted"
+
+
+def test_local_http_relaxes_cookie_secure_only_for_localhost(tmp_path, server):
+    (tmp_path / "admin-login").write_text("root:pass\n")
+    engine = Mock()
+    engine.state.return_value = {"tickets": []}
+    with ConnectionPool(server, kwargs={"row_factory": dict_row}) as pool:
+        def login_cookie(host, local_http=None):
+            config = dict(
+                TF_SECRETS_DIR=str(tmp_path),
+                TF_ORIGINS=f"http://{host}",
+                TF_REPO="org/project",
+            )
+            if local_http is not None:
+                config["TF_LOCAL_HTTP"] = local_http
+            client = create_app(engine, pool, config).test_client()
+            with pool.connection() as conn:
+                conn.execute("TRUNCATE web_sessions,web_attempts")
+            resp = client.post(
+                "/login",
+                data=dict(username="root", password="pass"),
+                base_url=f"http://{host}",
+                headers={"Origin": f"http://{host}"},
+            )
+            assert resp.status_code == 303
+            return resp.headers["Set-Cookie"]
+
+        for host in ("localhost:8080", "127.0.0.1:8080"):
+            cookie = login_cookie(host, local_http="1")
+            assert "HttpOnly" in cookie and "SameSite=Lax" in cookie
+            assert "Secure" not in cookie
+            assert "Secure" in login_cookie(host, local_http=None)
+
+        for host in ("factory.example.com", "localhost.evil.com:8080"):
+            assert "Secure" in login_cookie(host, local_http="1")
