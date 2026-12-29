@@ -744,3 +744,133 @@ def test_docker_compose_local_trial_contract():
     assert "WORKERS.md" in section
     assert "OrbStack" in section and "Docker Desktop" in section
     assert "DOCKER_GID" in section
+    assert "deploy/try.sh" in section
+
+
+def _make_try_stubs(tmp_path: Path, origin_url: str) -> tuple[Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    log = tmp_path / "calls.log"
+    ctx_dir = tmp_path / "captured-ctx"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'printf "docker %s\\n" "$*" >> "$LOG"\n'
+        'if [ "${1:-}" = "build" ]; then\n'
+        '  shift; while [ $# -gt 1 ]; do shift; done\n'
+        '  rm -rf "$CTX_DIR" && cp -r "$1" "$CTX_DIR"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    git = bin_dir / "git"
+    git.write_text(
+        "#!/bin/sh\n"
+        'printf "git %s\\n" "$*" >> "$LOG"\n'
+        f'printf "%s\\n" "{origin_url}"\n',
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    return bin_dir, ctx_dir
+
+
+def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
+    script = ROOT / "deploy/try.sh"
+    assert script.is_file() and os.access(script, os.X_OK)
+    assert len(script.read_bytes().splitlines()) <= 75
+
+    cases = [
+        ("go", {"go.mod": "module example\n", "go.sum": ""}, "main.go", "go mod download", "git@github.com:acme/Go-App.git", "acme/Go-App", "go-app"),
+        ("rust", {"Cargo.toml": "[package]\nname='x'\n", "Cargo.lock": ""}, "src/main.rs", "cargo fetch --locked", "https://github.com/acme/rust_svc.git", "acme/rust_svc", "rust-svc"),
+        ("node", {"package.json": "{}\n", "package-lock.json": "{}\n"}, "index.js", "npm ci --ignore-scripts", "https://github.com/acme/web-ui", "acme/web-ui", "web-ui"),
+        ("python-req", {"requirements.txt": "pytest==8.0.0\n"}, "app.py", "pip install --no-cache-dir -r /tmp/d/requirements.txt", "ssh://git@github.com/acme/py-api.git", "acme/py-api", "py-api"),
+        ("python-toml", {"pyproject.toml": "[project]\nname='p'\n"}, "pkg/mod.py", "pip install --no-cache-dir /tmp/d", "https://github.com/acme/py-lib.git", "acme/py-lib", "py-lib"),
+    ]
+    for name, manifests, source_file, expected_cmd, origin_url, expected_repo, expected_slug in cases:
+        case_dir = tmp_path / name
+        repo = case_dir / "repo"
+        repo.mkdir(parents=True)
+        for rel, content in manifests.items():
+            (repo / rel).write_text(content, encoding="utf-8")
+        src = repo / source_file
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("SECRET_SOURCE = 1\n", encoding="utf-8")
+        (repo / "secret.txt").write_text("do-not-copy\n", encoding="utf-8")
+        bin_dir, ctx_dir = _make_try_stubs(case_dir, origin_url)
+        env_file = case_dir / ".env.try"
+        log = case_dir / "calls.log"
+        supplied_pw = "super-secret-pw-123"
+        supplied_secret = "a" * 64
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            LOG=str(log),
+            CTX_DIR=str(ctx_dir),
+            ENV_FILE=str(env_file),
+            RELEASE_TAG="v0.8.1",
+            TF_ADMIN_PASSWORD=supplied_pw,
+            TF_WORKER_SECRET=supplied_secret,
+        )
+        res = subprocess.run([str(script), "--no-up", str(repo)], env=env, check=True,
+                             capture_output=True, text=True, timeout=10)
+        assert supplied_pw not in res.stdout + res.stderr
+        assert supplied_secret not in res.stdout + res.stderr
+        calls = log.read_text(encoding="utf-8").splitlines()
+        expected_image = f"tiny-factory-worker-{expected_slug}:local"
+        assert any(c.startswith(f"docker build -t {expected_image} ") for c in calls)
+        assert not any(c.startswith("docker push") for c in calls)
+        assert not any(c.startswith("docker compose") for c in calls)
+        ctx_files = sorted(p.name for p in ctx_dir.iterdir())
+        assert ctx_files == sorted(["Dockerfile", *manifests.keys()])
+        dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
+        assert dockerfile.startswith("FROM ghcr.io/curie-eng/tiny-factory-worker:v0.8.1\n")
+        assert expected_cmd in dockerfile
+        assert "USER agent" in dockerfile
+        assert 'ENTRYPOINT ["python3", "/app/factory/worker.py"]' in dockerfile
+        assert (env_file.stat().st_mode & 0o777) == 0o600
+        parsed = dict(line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines())
+        assert parsed["TF_REPO"] == expected_repo
+        assert parsed["AGENT_IMAGE"] == expected_image
+        assert parsed["IMAGE"] == "ghcr.io/curie-eng/tiny-factory-engine:v0.8.1"
+        assert len(parsed["TF_WORKER_SECRET"]) >= 32
+        assert parsed["TF_ADMIN_USER"] == "admin"
+        assert parsed["TF_ALLOWED_LOGINS"] == "admin"
+
+
+def test_try_script_fallback_and_compose_up(tmp_path):
+    script = ROOT / "deploy/try.sh"
+    repo = tmp_path / "plain"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Hello\n", encoding="utf-8")
+    bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/plain.git")
+    env_file = tmp_path / ".env.try"
+    log = tmp_path / "calls.log"
+    env = dict(
+        os.environ,
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        LOG=str(log),
+        CTX_DIR=str(ctx_dir),
+        ENV_FILE=str(env_file),
+        RELEASE_TAG="v0.9.0",
+    )
+    subprocess.run([str(script), str(repo)], env=env, check=True,
+                   capture_output=True, text=True, timeout=10)
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert not any(c.startswith("docker build") for c in calls)
+    assert not any(c.startswith("docker push") for c in calls)
+    assert any(
+        c == f"docker compose --env-file {env_file} -f {ROOT / 'deploy/docker-compose.yml'} up -d"
+        for c in calls
+    )
+    assert (env_file.stat().st_mode & 0o777) == 0o600
+    parsed = dict(line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines())
+    assert parsed["TF_REPO"] == "acme/plain"
+    assert parsed["AGENT_IMAGE"] == "ghcr.io/curie-eng/tiny-factory-worker:v0.9.0"
+    assert len(parsed["TF_WORKER_SECRET"]) >= 32
+    assert len(parsed["TF_ADMIN_PASSWORD"]) >= 16
+
+    help_res = subprocess.run([str(script), "--help"], capture_output=True, text=True, timeout=10)
+    assert help_res.returncode == 0 and "Usage:" in help_res.stdout
+    bad_dir = subprocess.run([str(script), str(tmp_path / "missing")], capture_output=True, text=True, timeout=10)
+    assert bad_dir.returncode != 0 and "Not a directory" in bad_dir.stderr
