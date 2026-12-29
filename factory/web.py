@@ -228,16 +228,21 @@ def create_app(engine, db, config, providers=None):
             g.user = session(g.sid)
             if not g.user: return redirect("/login", 303) if request.endpoint in ("page", "logout") else error(401, "Sign in required.")
 
-        if not g.token_auth and request.method in ("POST", "PATCH") and request.headers.get("Origin", "").lower().rstrip("/") not in origins:
+        mutating = request.method in ("POST", "PATCH", "DELETE")
+        if not g.token_auth and mutating and request.headers.get("Origin", "").lower().rstrip("/") not in origins:
             return error(403, "Cross-site request refused.")
-        if request.method in ("POST", "PATCH") and not g.token_auth and not secrets.compare_digest((request.form.get("csrf") or (request.get_json(silent=True) or {}).get("csrf", "")).encode(), g.user["csrf"].encode()):
-            return error(403, "Invalid form token.")
+        if mutating and not g.token_auth:
+            payload = request.get_json(silent=True)
+            token = request.form.get("csrf") or (payload.get("csrf", "") if isinstance(payload, dict) else "")
+            if not secrets.compare_digest(str(token).encode(), g.user["csrf"].encode()):
+                return error(403, "Invalid form token.")
         if g.user["role"] == "intake" and not (request.method == "POST" and request.path in ("/api/intake", "/mcp")):
             return error(403, "Intake tokens can only create intake tickets.")
-        if request.method in ("POST", "PATCH") and request.endpoint != "logout" and g.user["role"] == "viewer" and (not g.token_auth or request.path.startswith("/api/")):
+        if mutating and request.endpoint != "logout" and g.user["role"] == "viewer" and (not g.token_auth or request.path.startswith("/api/")):
             return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
-        if cmd in ("provider_settings", "labels", "settings", "pause", "resume", "tokens", "token_revoke") and g.user["role"] != "admin":
+        if cmd in ("provider_settings", "labels", "settings", "pause", "resume", "tokens", "token_revoke",
+                   "repos", "repo_delete") and g.user["role"] != "admin":
             return error(403, "Administrator access is required.")
 
     @app.get("/healthz")
@@ -418,6 +423,39 @@ def create_app(engine, db, config, providers=None):
             if request.method in ("POST", "PATCH"): providers.update(request.form)
             return jsonify(providers.status())
         except providers.invalid as exc: return error(400, str(exc))
+
+    @app.route("/api/repos", methods=["GET", "POST"])
+    def repos():
+        if request.method == "GET":
+            return jsonify(ok=True, primary=engine.repo, repos=engine.repos())
+        data = req_data()
+        if not isinstance(data, dict): return error(400, "Invalid JSON payload.")
+        labels = data.get("labels")
+        if isinstance(labels, str):
+            try: labels = json.loads(labels)
+            except (ValueError, RecursionError): return error(400, "Invalid labels.")
+        if labels is not None and (not isinstance(labels, list)
+                                   or not all(isinstance(v, str) and v.strip() for v in labels)):
+            return error(400, "Invalid labels.")
+        try:
+            row, created = engine.upsert_repo(data.get("repo"), data.get("agent_image", ""), labels)
+        except (ValueError, RuntimeError) as exc: return error(400, str(exc))
+        except BlockingIOError: return error(409, "Someone is already acting on this. Refresh before trying again.")
+        return jsonify(ok=True, repo=row, created=created), (201 if created else 200)
+
+    @app.post("/api/repos/delete")
+    @app.delete("/api/repos/<path:repo>")
+    def repo_delete(repo=None):
+        if repo is None:
+            data = req_data()
+            if not isinstance(data, dict): return error(400, "Invalid JSON payload.")
+            repo = data.get("repo")
+        try:
+            deleted = engine.delete_repo(repo)
+        except ValueError as exc: return error(400, str(exc))
+        except BlockingIOError: return error(409, "Someone is already acting on this. Refresh before trying again.")
+        if not deleted: return error(404, "Repository not found.")
+        return jsonify(ok=True)
 
     @app.get("/api/labels")
     def labels():

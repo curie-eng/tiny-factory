@@ -28,7 +28,8 @@ def hooks(store, repo, github=b"", linear=b"", jira=b"", bitbucket=b""):
             return "", 400
         if provider in ("github", "bitbucket"):
             source = body.get("repository") or {}
-            if not isinstance(source, dict) or str(source.get("full_name")).lower() != repo.lower():
+            registered = {r["repo"].lower() for r in store.repos()} if hasattr(store, "repos") else set()
+            if not isinstance(source, dict) or str(source.get("full_name")).lower() not in (registered or {repo.lower()}):
                 return "", 403
         elif provider == "linear" and not (
                 type(ts := body.get("webhookTimestamp")) is int and abs(time.time() * 1000 - ts) <= 60000):
