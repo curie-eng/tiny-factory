@@ -311,6 +311,11 @@ class FakeSlackAPI:
         if method == "chat.update":
             self.updates.append(dict(body))
             return FakeSlackResponse(dict(ok=True, ts=body["ts"], channel=body["channel"]))
+        if method == "conversations.replies":
+            self.replies_calls = getattr(self, "replies_calls", []) + [dict(body)]
+            if hasattr(self, "replies_data"):
+                return FakeSlackResponse(self.replies_data)
+            return FakeSlackResponse(dict(ok=True, messages=[]))
         raise AssertionError(f"Unexpected Slack API method: {method}")
 
 def _blocks_text(blocks):
@@ -757,3 +762,53 @@ def test_socket_mode_exits_cleanly_and_reconnects_after(ending):
         assert acks == [(0x1, {"envelope_id": "env-reconnect"})]
     finally:
         server.close()
+
+
+def test_slack_mention_in_unbound_thread_includes_parent_context(slack_env):
+    pool, gh, publisher, jobs, cfg = slack_env
+    api = FakeSlackAPI()
+    api.replies_data = dict(
+        ok=True,
+        messages=[
+            dict(ts=f"1700.{i:03d}", user="U_ALEX" if i % 2 == 0 else "U_OTHER", text=f"msg {i}")
+            for i in range(1, 20)
+        ] + [dict(ts="1700.099", user="U_ALEX", text="<@U_BOT> Please fix this")],
+    )
+    bot = SlackBot("xoxb-test", "xapp-test", "C0123456789", {"U_ALEX": "alex"},
+                   "https://factory.test", web_client=api.web_client, socket_client=api.socket_client)
+    engine = Engine(Store(pool), gh, gh, publisher, jobs, cfg, slack=True)
+    engine.slack_bot = bot
+
+    event = bot.parse_event({
+        "type": "events_api",
+        "payload": {"event": {"type": "app_mention", "channel": "C0123456789", "user": "U_ALEX",
+                              "ts": "1700.099", "thread_ts": "1700.001", "text": "<@U_BOT> Please fix this"}},
+    })
+    n = engine.handle_slack(event)
+    assert n == 40
+    assert len(api.replies_calls) == 1
+    body = gh.created_issues[0]["body"]
+    assert "Thread context:" in body
+    assert "msg 19" in body and "msg 5" in body
+    assert "msg 4\n" not in body and "msg 1\n" not in body
+    assert "Please fix this" in body and "alex: <@U_BOT>" not in body
+
+    # API error on conversations.replies falls back safely and still creates ticket.
+    api.fail_next.append(FakeSlackResponse(dict(ok=False, error="channel_not_found"), status_code=400))
+    ev2 = bot.parse_event({
+        "type": "events_api",
+        "payload": {"event": {"type": "app_mention", "channel": "C0123456789", "user": "U_ALEX",
+                              "ts": "1700.200", "thread_ts": "1700.150", "text": "<@U_BOT> Fallback test"}},
+    })
+    assert engine.handle_slack(ev2) == 41
+    assert "Thread context:" not in gh.created_issues[1]["body"]
+
+    # Mention inside an already-bound thread must not re-fetch conversations.replies.
+    before = len(api.replies_calls)
+    ev3 = bot.parse_event({
+        "type": "events_api",
+        "payload": {"event": {"type": "app_mention", "channel": "C0123456789", "user": "U_ALEX",
+                              "ts": "1700.250", "thread_ts": "1700.001", "text": "<@U_BOT> Update please"}},
+    })
+    assert engine.handle_slack(ev3) == 40
+    assert len(api.replies_calls) == before

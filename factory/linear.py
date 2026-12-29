@@ -84,15 +84,30 @@ class Linear:
         finally:
             self.client.close()
 
-    def labels(self):
-        cursor, names = None, set()
+    def _label_nodes(self, fields="name"):
+        cursor = None
         while True:
-            page = self.query("""query($after:String){issueLabels(first:100,after:$after){
-                nodes{name team{key}} pageInfo{hasNextPage endCursor}}}""", after=cursor)["issueLabels"]
-            names.update(row["name"] for row in page["nodes"] if not row["team"] or row["team"]["key"] == self.team)
+            page = self.query("query($after:String){issueLabels(first:100,after:$after){nodes{"
+                              + fields + " team{key}} pageInfo{hasNextPage endCursor}}}", after=cursor)["issueLabels"]
+            for row in page["nodes"]:
+                if not row.get("team") or row["team"]["key"] == self.team:
+                    yield row
             if not page["pageInfo"]["hasNextPage"]:
-                return sorted(names)
+                break
             cursor = page["pageInfo"]["endCursor"]
+
+    def labels(self):
+        return sorted({row["name"] for row in self._label_nodes()})
+
+    def _issue_row(self, row, **extra):
+        uid = row["id"]
+        issue_labels = normalize_labels([x.get("name") for x in (row.get("labels") or {}).get("nodes") or []])
+        # Reserve the high half of JavaScript's safe integer range for Linear.
+        number = (1 << 52) | int(hashlib.sha256(uid.encode()).hexdigest()[:13], 16)
+        return dict(number=number, external_id=uid, external_source=self.source, identifier=row["identifier"],
+                    title=row["title"], html_url=row["url"], body=row.get("description"),
+                    user=self.user(row.get("creator")), created_at=row["createdAt"], updated_at=row["updatedAt"],
+                    comments=True, labels=issue_labels, **extra)
 
     def issues(self, label):
         self._viewer()
@@ -107,13 +122,37 @@ class Linear:
                                                                      (e["removedLabelIds"] or []))),
                          key=lambda e: e["createdAt"], default=None)
             actor = self.users.get(latest["actorId"], "") if latest and label_ids.intersection(latest["addedLabelIds"] or []) else ""
-            issue_labels = normalize_labels([x.get("name") for x in (row.get("labels") or {}).get("nodes") or []])
-            # Reserve the high half of JavaScript's safe integer range for Linear.
-            number = (1 << 52) | int(hashlib.sha256(uid.encode()).hexdigest()[:13], 16)
-            yield dict(number=number, external_id=uid, external_source=self.source, identifier=row["identifier"],
-                       title=row["title"], html_url=row["url"], body=row["description"], user=self.user(row["creator"]),
-                       created_at=row["createdAt"], updated_at=row["updatedAt"], comments=True, labels=issue_labels,
-                       label_actor=actor, label_id=latest["createdAt"] if actor else None)
+            yield self._issue_row(row, label_actor=actor, label_id=latest["createdAt"] if actor else None)
+
+    def create_issue(self, title, body, labels, marker):
+        clean_title = (title or "").strip()[:255]
+        if not clean_title or not (marker or "").strip():
+            raise ValueError("Missing issue title or marker.")
+        self._viewer()
+        fields = "id identifier title description url createdAt updatedAt creator{id displayName} labels{nodes{name}}"
+        filt = dict(team={"key": {"eq": self.team}}, description={"contains": marker})
+        for row in self.pages("issues", fields, filter=filt):
+            if marker in (row.get("description") or "") and (row.get("creator") or {}).get("id") == self.viewer:
+                return self._issue_row(row)
+        teams = self.query("query($key:String!){teams(filter:{key:{eq:$key}}){nodes{id}}}", key=self.team)["teams"]["nodes"]
+        if not teams:
+            raise RuntimeError("Linear team not found.")
+        full = body if marker in (body or "") else (f"{body}\n\n{marker}" if body else marker)
+        clean_labels = normalize_labels(labels or [])
+        payload = dict(teamId=teams[0]["id"], title=clean_title, description=full)
+        if clean_labels:
+            wanted, by_name = {name.casefold() for name in clean_labels}, {}
+            for row in self._label_nodes("id name"):
+                k = row["name"].casefold()
+                if k in wanted and (row.get("team") or k not in by_name):
+                    by_name[k] = row["id"]
+            if label_ids := [by_name[n.casefold()] for n in clean_labels if n.casefold() in by_name]:
+                payload["labelIds"] = label_ids
+        doc = "mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{" + fields + "}}}"
+        result = self.query(doc, input=payload)["issueCreate"]
+        if not result["success"] or not result.get("issue"):
+            raise RuntimeError("Linear did not accept the issue.")
+        return self._issue_row(result["issue"])
 
     def normalize(self, row, issue_id=None):
         author = dict(login=self.login, type="Bot") if self._factory_comment(row, issue_id) else self.user(row.get("user"))

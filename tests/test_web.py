@@ -823,7 +823,8 @@ def test_mcp_tools_roles_and_audit(web, tmp_path):
     assert note.status_code == 202
     tools = rpc("tf_viewer", "tools/list").json["result"]["tools"]
     assert {t["name"] for t in tools} == {"get_state", "get_ticket", "get_output", "get_settings",
-                                          "ticket_action", "factory_control", "update_settings", "eval_action", "lesson_action"}
+                                          "ticket_action", "factory_control", "update_settings", "eval_action",
+                                          "lesson_action", "create_ticket"}
     assert all(t["inputSchema"]["type"] == "object" for t in tools)
     engine.state.return_value = {"tickets": [{"number": 8, "status": "pr_open"}, {"number": 9, "status": "failed"}], "now": 123}
     state = text(call("tf_viewer", "get_state", {"status": "failed"}))
@@ -1083,3 +1084,88 @@ def test_local_http_relaxes_cookie_secure_only_for_localhost(tmp_path, server):
 
         for host in ("factory.example.com", "localhost.evil.com:8080"):
             assert "Secure" in login_cookie(host, local_http="1")
+
+
+def test_intake_role_rest_and_mcp_least_privilege(web, tmp_path):
+    client, node, engine, pool, config = web
+    csrf = login(client)
+    created = client.post("/api/tokens", headers=ORIGIN, data=dict(csrf=csrf, name="alerts", role="intake"))
+    assert created.status_code == 200 and created.json["role"] == "intake"
+    intake_token = created.json["token"]
+    (tmp_path / "api-tokens").write_text("hook:intake:tf_mounted_intake\n")
+    (tmp_path / "team-logins").write_text("bad:intake:secret\n")
+    with pytest.raises(ValueError, match="team account"):
+        create_app(engine, pool, config)
+    (tmp_path / "team-logins").unlink()
+
+    c = node()
+    h_intake = {"Authorization": "Bearer " + intake_token}
+    h_mounted = {"Authorization": "Bearer tf_mounted_intake"}
+    (tmp_path / "api-tokens").write_text("hook:intake:tf_mounted_intake\nview:viewer:tf_view\nmem:member:tf_mem\n")
+    c = node()
+    h_view = {"Authorization": "Bearer tf_view"}
+    h_mem = {"Authorization": "Bearer tf_mem"}
+
+    # Strict least privilege on REST endpoints.
+    for method, path in (("GET", "/api/state"), ("GET", "/api/settings"), ("GET", "/api/config"),
+                         ("GET", "/api/tokens"), ("POST", "/api/tokens"), ("POST", "/api/retry?t=8"),
+                         ("POST", "/api/pause"), ("GET", "/api/labels")):
+        resp = c.open(path, method=method, headers=h_intake)
+        assert resp.status_code == 403, f"{method} {path} returned {resp.status_code}"
+    assert c.get("/api/intake", headers=h_intake).status_code in (403, 405)
+    assert c.post("/api/intake", json={"source": "ops", "external_id": "1", "title": "Hi"}, headers=h_view).status_code == 403
+
+    # Intake role forces mode="triage" even if caller sends mode="queue".
+    engine.intake.return_value = {"created": True, "duplicate": False,
+                                  "ticket": {"number": 42, "status": "question", "question": "Approve?"}}
+    resp = c.post("/api/intake", json={"source": "pagerduty", "external_id": "inc-1", "title": "500 spike",
+                                       "body": "Logs attached", "labels": ["bug"], "mode": "queue"}, headers=h_intake)
+    assert resp.status_code == 201 and resp.json["ok"] is True and resp.json["created"] is True
+    assert engine.intake.call_args.args[:5] == ("pagerduty", "inc-1", "500 spike", "Logs attached", "alerts")
+    assert engine.intake.call_args.kwargs == {"labels": ["bug"], "mode": "triage"}
+
+    # Duplicate replay returns 200 and records duplicate audit.
+    engine.intake.return_value = {"created": False, "duplicate": True, "ticket": {"number": 42, "status": "question"}}
+    dup = c.post("/api/intake", json={"source": "pagerduty", "external_id": "inc-1", "title": "500 spike"}, headers=h_mounted)
+    assert dup.status_code == 200 and dup.json["duplicate"] is True
+
+    # Member can request mode="queue".
+    engine.intake.return_value = {"created": True, "duplicate": False, "ticket": {"number": 43, "status": "queued"}}
+    mem_resp = c.post("/api/intake", json={"source": "cli", "external_id": "m-1", "title": "Fix bug", "mode": "queue"}, headers=h_mem)
+    assert mem_resp.status_code == 201
+    assert engine.intake.call_args.kwargs["mode"] == "queue"
+
+    # ValueError maps to 400.
+    engine.intake.side_effect = ValueError("Enter a ticket title.")
+    assert c.post("/api/intake", json={"source": "ops", "external_id": "2", "title": ""}, headers=h_intake).status_code == 400
+    engine.intake.side_effect = None
+
+    # MCP least privilege for intake tokens.
+    def rpc(headers, method, params=None):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method}
+        if params is not None:
+            payload["params"] = params
+        return c.post("/mcp", json=payload, headers=headers)
+
+    assert rpc(h_intake, "initialize", {"protocolVersion": "2025-03-26"}).status_code == 200
+    tools = rpc(h_intake, "tools/list").json["result"]["tools"]
+    assert [t["name"] for t in tools] == ["create_ticket"]
+    for forbidden in ("get_state", "get_ticket", "get_output", "get_settings",
+                      "ticket_action", "factory_control", "update_settings", "eval_action", "lesson_action"):
+        err = rpc(h_intake, "tools/call", {"name": forbidden, "arguments": {}}).json["error"]
+        assert err["code"] == -32601 and "create_ticket" in err["message"]
+
+    # Viewer cannot call create_ticket over MCP.
+    assert rpc(h_view, "tools/call", {"name": "create_ticket", "arguments": {"source": "ops", "external_id": "v1", "title": "No"}}).json["error"]["code"] == -32601
+
+    # Intake token calling create_ticket over MCP is forced to mode="triage".
+    engine.intake.return_value = {"created": True, "duplicate": False, "ticket": {"number": 44, "status": "question"}}
+    ok = rpc(h_intake, "tools/call", {"name": "create_ticket", "arguments": {
+        "source": "meeting", "external_id": "mtg-9", "title": "Follow up", "mode": "queue"}})
+    assert ok.status_code == 200 and json.loads(ok.json["result"]["content"][0]["text"])["ok"] is True
+    assert engine.intake.call_args.kwargs["mode"] == "triage"
+
+    with pool.connection() as conn:
+        rows = {(r["actor"], r["action"], r["outcome"]) for r in conn.execute("SELECT actor,action,outcome FROM web_audit").fetchall()}
+    assert ("alerts", "intake", "ok") in rows
+    assert ("hook", "intake", "duplicate") in rows

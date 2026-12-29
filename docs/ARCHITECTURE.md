@@ -47,7 +47,7 @@ GitHub         Replica A            PostgreSQL         Replica B           Job
 
 Run telemetry is persisted in PostgreSQL. Steps, tool counts, spend, logs and audit history live in the shared database alongside tickets, checkpoints, settings and sessions. The engine prunes finished logs after seven days and retains the last 10,000 audit actions. No separate OpenTelemetry, ClickHouse, Prometheus or Loki stack is required.
 
-The factory integrates with GitHub, Bitbucket, Linear, Jira and Slack. GitHub and Bitbucket provide code hosting; GitHub Issues, Linear and Jira provide tickets; Slack provides chat. An authenticated `/mcp` JSON-RPC endpoint exposes state, tickets, output, settings, actions and evaluations to scripts and agents under the role of the API token, as described in [deployment](DEPLOYMENT.md#api-tokens-and-mcp).
+The factory integrates with GitHub, Bitbucket, Linear, Jira and Slack. GitHub and Bitbucket provide code hosting; GitHub Issues, Linear and Jira provide tickets; Slack provides chat and includes recent parent thread context on unbound mentions. An authenticated `/mcp` JSON-RPC endpoint exposes state, tickets, output, settings, actions, evaluations and `create_ticket` to scripts and agents under the role of the API token, as described in [deployment](DEPLOYMENT.md#api-tokens-and-mcp). Automated intake also flows through `POST /api/intake` and `Engine.intake`, which deduplicates on `intake:<source>:<external_id>` and defaults to human triage in `Needs You` state. Least-privilege `intake` tokens can only call `POST /api/intake` and MCP `create_ticket`, and are forced into `triage` mode.
 
 ## Failure boundaries
 
