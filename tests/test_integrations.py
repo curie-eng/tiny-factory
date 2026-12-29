@@ -279,3 +279,56 @@ def test_disconnected_factory_loads_state_and_connects_provider(system, tmp_path
     assert saved.status_code == 200 and saved.json["github"]["configured"]
     refresh_providers(engine, providers)
     assert isinstance(engine.host, GitHub)
+
+
+def test_linear_create_issue_idempotent_and_labels():
+    created_inputs = []
+    issues = []
+    now = "2026-01-01T00:00:00Z"
+
+    def respond(request):
+        data = json.loads(request.content)
+        doc, variables = data["query"], data["variables"]
+        if "viewer" in doc:
+            result = {"viewer": {"id": "bot"}}
+        elif "issueLabels" in doc:
+            result = {"issueLabels": {
+                "nodes": [
+                    {"id": "lbl-ws", "name": "Bug", "team": None},
+                    {"id": "lbl-team", "name": "Bug", "team": {"key": "SHOP"}},
+                    {"id": "lbl-other", "name": "Other", "team": {"key": "OTHER"}},
+                ],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }}
+        elif "teams(" in doc:
+            result = {"teams": {"nodes": [{"id": "team-123"}]}}
+        elif "issueCreate" in doc:
+            inp = variables["input"]
+            created_inputs.append(inp)
+            row = dict(id="lin-new-1", identifier="SHOP-42", title=inp["title"], description=inp["description"],
+                       url="https://linear.app/example/issue/SHOP-42", creator={"id": "bot", "displayName": "Bot"},
+                       createdAt=now, updatedAt=now, labels={"nodes": [{"name": "Bug"}]})
+            issues.append(row)
+            result = {"issueCreate": {"success": True, "issue": row}}
+        elif "issues(" in doc:
+            marker = variables["filter"]["description"]["contains"]
+            nodes = [r for r in issues if marker in r["description"]]
+            result = {"issues": {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+        else:
+            raise AssertionError(f"Unexpected Linear query: {doc}")
+        return httpx.Response(200, json={"data": result})
+
+    linear = Linear("key", "SHOP", {"u1": "alex"}, httpx.Client(transport=httpx.MockTransport(respond)))
+    with pytest.raises(ValueError):
+        linear.create_issue("", "body", [], "<!-- tf:intake:ops:1 -->")
+    first = linear.create_issue("Fix 500", "Details", ["bug", "other"], "<!-- tf:intake:ops:1 -->")
+    assert len(created_inputs) == 1
+    assert created_inputs[0]["teamId"] == "team-123"
+    assert created_inputs[0]["labelIds"] == ["lbl-team"]
+    assert "<!-- tf:intake:ops:1 -->" in created_inputs[0]["description"]
+    assert first["external_id"] == "lin-new-1" and first["external_source"] == "linear"
+    assert first["identifier"] == "SHOP-42" and first["html_url"] == "https://linear.app/example/issue/SHOP-42"
+    assert first["labels"] == ["Bug"] and 2**52 <= first["number"] < 2**53
+
+    second = linear.create_issue("Fix 500", "Details", ["bug"], "<!-- tf:intake:ops:1 -->")
+    assert len(created_inputs) == 1 and second["number"] == first["number"]
