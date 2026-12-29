@@ -16,7 +16,11 @@ check: >-
   *web/static/*) K="$K or theme or sidebar or mobile or token" ;; esac;
   [ -z "$K" ] || python3 -m pytest -q tests/test_browser.py -k "${K# or }"
 workflow:
-  - {name: Plan, read_only: true, do: Read the ticket and repository without running pytest. Plan or ask one question.}
-  - name: Implement
-    do: Implement the approved request, run targeted pytest for changed files only (Check runs the broader suite), and report the change.
-  - {name: PR Review, read_only: true, review: true, do: Review the ticket and final diff read-only without running pytest and return strict JSON.}
+  - {name: Plan, read_only: true,
+     do: "Read the ticket and repository without running pytest. Return a 1-line verdict plus up to 4 short numbered steps,
+     or ask one concise question with numbered options and a bold recommended default."}
+  - {name: Implement,
+     do: "Implement the approved request, run targeted pytest for changed files only (Check runs the broader suite),
+     and report a 1-line verdict, compact changed-files list, and check result without prose walls."}
+  - {name: PR Review, read_only: true, review: true,
+     do: "Review the ticket and final diff read-only without running pytest. Return strict JSON with terse, file:line-anchored findings."}
