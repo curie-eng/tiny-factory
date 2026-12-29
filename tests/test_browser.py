@@ -2350,9 +2350,12 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path, browser):
             expect(section).to_be_visible()
             expect(page.locator(".providers")).not_to_contain_text("Loading connections")
             expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
+            expect(page.locator("[data-repo-list]")).not_to_contain_text("Loading repositories")
             expect(section.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
             fits(page)
             assert "[redacted]" not in section.locator(".form-sec-head p").inner_text()
+            expect(section.locator("[data-token-role] option")).to_have_text(["viewer", "member", "admin", "intake"])
+            expect(section.get_by_label("Role")).to_have_value("member")
             name_box, create_box = page.evaluate("""() => {
                 const sec = document.querySelector('.tokens-sec');
                 const n = sec.querySelector('#token-name').getBoundingClientRect();
@@ -2380,14 +2383,23 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path, browser):
             expect(page.locator(".toast")).to_contain_text("Copied")
             assert page.request.get(origin + "/api/state", headers={"Authorization": "Bearer " + token}).status == 200
             page.reload()
+            expect(page.locator(".providers")).not_to_contain_text("Loading connections")
+            expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
+            expect(page.locator("[data-repo-list]")).not_to_contain_text("Loading repositories")
+            expect(section.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
             expect(section.locator("[data-token-secret]")).to_be_hidden()
             assert token not in page.content()
             row = section.locator("[data-token-row]").filter(has_text=f"agent-{width}")
-            row_box = row.bounding_box()
-            name_cell = row.locator(".provider-name").bounding_box()
-            role_cell = row.locator(".token-role").bounding_box()
-            revoke_box = row.get_by_role("button", name="Revoke").bounding_box()
-            assert row_box and name_cell and role_cell and revoke_box
+            boxes = page.evaluate("""(name) => {
+                const row = [...document.querySelectorAll('.tokens-sec [data-token-row]')].find((el) => el.textContent.includes(name));
+                if (!row) return null;
+                const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect();
+                    return {x: r.x, y: r.y, width: r.width, height: r.height}; };
+                return { row: box(row), name: box(row.querySelector('.provider-name')),
+                    role: box(row.querySelector('.token-role')), revoke: box(row.querySelector('[data-token-revoke]')) };
+            }""", f"agent-{width}")
+            assert boxes and all(boxes[k] for k in ("row", "name", "role", "revoke"))
+            row_box, name_cell, role_cell, revoke_box = (boxes[k] for k in ("row", "name", "role", "revoke"))
             centers = [box["y"] + box["height"] / 2 for box in (name_cell, role_cell, revoke_box)]
             assert max(centers) - min(centers) <= 8
             assert revoke_box["x"] > role_cell["x"]
@@ -2398,6 +2410,74 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path, browser):
             expect(section.locator("[data-token-row]").filter(has_text=f"agent-{width}")).to_have_count(0)
             expect(page.locator(".toast")).to_contain_text("revoked")
             assert page.request.get(origin + "/api/state", headers={"Authorization": "Bearer " + token}).status == 401
+            fits(page)
+            page.close()
+        assert not errors
+
+
+def test_admin_repos_desktop_and_phone(system, tmp_path, browser):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    errors = []
+    with serve(node, pool, tmp_path) as origin:
+        for width in (1280, 360):
+            page = login(browser, origin, "alex", width, errors)
+            page.goto(origin + "/admin")
+            expect(page.locator(".providers")).not_to_contain_text("Loading connections")
+            expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
+            section = page.locator(".repos-sec")
+            expect(section).to_be_visible()
+            repo_list = section.locator("[data-repo-list]")
+            expect(repo_list).not_to_contain_text("Loading repositories")
+            expect(page.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
+            primary = node.repo
+            primary_row = repo_list.locator("[data-repo-row]").filter(has_text=primary)
+            expect(primary_row).to_contain_text("Primary")
+            expect(primary_row.locator("[data-repo-remove]")).to_have_count(0)
+            fits(page)
+            slug = f"acme/secondary-{width}"
+            section.get_by_label("Repository", exact=True).fill(slug)
+            section.get_by_label("Worker image (optional)").fill("registry.example/worker:v2")
+            section.get_by_label("Labels (optional)").fill("bug, ops")
+            section.get_by_role("button", name="Add repository", exact=True).click()
+            expect(page.locator(".toast")).to_contain_text("Repository saved")
+            row = repo_list.locator("[data-repo-row]").filter(has_text=slug)
+            expect(row).to_contain_text("registry.example/worker:v2")
+            expect(row).to_contain_text("bug")
+            expect(row).to_contain_text("ops")
+            repo_box = page.evaluate("""(slug) => {
+                const row = [...document.querySelectorAll('.repos-sec [data-repo-row]')]
+                    .find((el) => el.dataset.repoRow === slug);
+                if (!row) return null;
+                const rb = row.getBoundingClientRect();
+                const nb = row.querySelector('.provider-name')?.getBoundingClientRect();
+                return { row: {width: rb.width, height: rb.height}, name: nb && {width: nb.width} };
+            }""", slug)
+            assert repo_box and repo_box["name"] and repo_box["name"]["width"] >= 100
+            assert repo_box["row"]["height"] <= 96
+            fits(page)
+            page.reload()
+            expect(page.locator(".providers")).not_to_contain_text("Loading connections")
+            expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
+            expect(page.locator("[data-repo-list]")).not_to_contain_text("Loading repositories")
+            expect(page.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
+            row = page.locator(".repos-sec [data-repo-row]").filter(has_text=slug)
+            expect(row).to_be_visible()
+            expect(row).to_contain_text("registry.example/worker:v2")
+            repo_box = page.evaluate("""(slug) => {
+                const row = [...document.querySelectorAll('.repos-sec [data-repo-row]')]
+                    .find((el) => el.dataset.repoRow === slug);
+                if (!row) return null;
+                const rb = row.getBoundingClientRect();
+                const nb = row.querySelector('.provider-name')?.getBoundingClientRect();
+                return { row: {width: rb.width, height: rb.height}, name: nb && {width: nb.width} };
+            }""", slug)
+            assert repo_box and repo_box["name"] and repo_box["name"]["width"] >= 100
+            assert repo_box["row"]["height"] <= 96
+            fits(page)
+            row.get_by_role("button", name="Remove").click()
+            expect(page.locator(".toast")).to_contain_text("Repository removed")
+            expect(page.locator(".repos-sec [data-repo-row]").filter(has_text=slug)).to_have_count(0)
             fits(page)
             page.close()
         assert not errors

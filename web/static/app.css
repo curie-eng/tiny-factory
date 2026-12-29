@@ -503,7 +503,13 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
 }
 .tokens-list .provider-row.token-row{grid-template-columns:minmax(0,1fr) auto auto}
 .tokens-list .provider-row.token-row .btn{grid-column:auto; justify-self:end; width:auto}
-.tokens-sec > .provider-actions,.token-reveal{margin-top:12px}
+.tokens-list .provider-row.token-row.repo-row{grid-template-columns:minmax(0,1fr) minmax(0,auto) auto}
+.tokens-list .provider-row.token-row.repo-row > span{min-width:0}
+@container(max-width:480px){
+  .tokens-list .provider-row.token-row.repo-row{grid-template-columns:minmax(0,1fr) auto}
+  .tokens-list .provider-row.token-row.repo-row > span{grid-column:1/-1; grid-row:2}
+}
+.tokens-sec > .provider-actions,.repos-sec > .provider-actions,.token-reveal{margin-top:12px}
 .token-reveal-row{display:flex; align-items:center; gap:8px; flex-wrap:nowrap}
 .token-reveal-row .in{flex:1; min-width:0}
 .provider-row strong{margin-right:auto; color:var(--fg)}
