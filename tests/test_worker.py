@@ -525,7 +525,7 @@ def test_task_timeouts_override_env_and_are_enforced(tmp_path):
 
     seen = []
 
-    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None):
+    def fake_run(cmd, cwd, env, timeout_s, client, name, on_line=None, should_finish=None, idle_grace_s=None):
         seen.append(timeout_s)
         if on_line:
             on_line(json.dumps({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build"})}}))
@@ -565,6 +565,115 @@ def test_opencode_timeout_is_capped_to_task_deadline(tmp_path):
         srv.close()
     assert proc.returncode == 1
     assert "timed out" in srv.results[-1]["summary"].lower()
+
+
+def _wait_dead(pid: int, timeout: float = 1.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.exists() and stat_path.read_text().split()[2] == "Z":
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_opencode_post_stop_idle_guard_returns_json_and_kills_group(tmp_path, monkeypatch):
+    from factory import worker
+
+    pid_file = tmp_path / "child.pid"
+    fake = write_fake_opencode(tmp_path / "fake-opencode", f"""
+sleep 30 &
+echo $! > {shlex.quote(str(pid_file))}
+{event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "done"})}})}
+{event_line({"type": "step_finish", "part": {"reason": "stop"}})}
+sleep 30
+""")
+    monkeypatch.setenv("TF_OPENCODE_POST_STOP_GRACE_S", "0.1")
+    monkeypatch.setenv("OPENCODE_BIN", str(fake))
+    client = type("Client", (), {"grant": "", "base_url": "", "log": lambda self, *args: None})()
+    started = time.monotonic()
+    ans = worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", timeout_s=5)
+    assert ans["decision"] == "build"
+    assert time.monotonic() - started < 3
+    assert _wait_dead(int(pid_file.read_text().strip()))
+
+
+def test_opencode_post_stop_guard_times_out_without_stop(tmp_path, monkeypatch):
+    from factory import worker
+
+    fake = write_fake_opencode(tmp_path / "fake-opencode", "\n".join([
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build"})}}),
+        "sleep 30",
+    ]) + "\n")
+    monkeypatch.setenv("TF_OPENCODE_POST_STOP_GRACE_S", "0.05")
+    monkeypatch.setenv("OPENCODE_BIN", str(fake))
+    client = type("Client", (), {"grant": "", "base_url": "", "log": lambda self, *args: None})()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="timed out"):
+        worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", timeout_s=0.5)
+    assert time.monotonic() - started >= 0.45
+
+
+def test_opencode_post_stop_guard_times_out_without_valid_allowed_json(tmp_path, monkeypatch):
+    from factory import worker
+
+    fake = write_fake_opencode(tmp_path / "fake-opencode", "\n".join([
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "invalid"})}}),
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+        "sleep 30",
+    ]) + "\n")
+    monkeypatch.setenv("TF_OPENCODE_POST_STOP_GRACE_S", "0.05")
+    monkeypatch.setenv("OPENCODE_BIN", str(fake))
+    client = type("Client", (), {"grant": "", "base_url": "", "log": lambda self, *args: None})()
+    with pytest.raises(TimeoutError, match="timed out"):
+        worker.call_opencode(client, tmp_path, tmp_path, "m", "p", "planner", timeout_s=0.5)
+
+
+def test_run_process_post_stop_terminates_group_without_waiting_timeout(tmp_path):
+    from factory import worker
+
+    pid_file = tmp_path / "child.pid"
+    fake = write_fake_opencode(tmp_path / "fake-opencode", f"""
+sleep 30 &
+echo $! > {shlex.quote(str(pid_file))}
+echo ready
+sleep 30
+""")
+    client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
+    started = time.monotonic()
+    code, out, _ = worker.run_process(
+        [str(fake)], tmp_path, worker.clean_env(), 5, client, "opencode",
+        on_line=lambda _line: None, should_finish=lambda: True, idle_grace_s=0.05,
+    )
+    assert code == 0 and "ready" in out
+    assert time.monotonic() - started < 2
+    assert _wait_dead(int(pid_file.read_text().strip()))
+
+
+def test_run_process_post_stop_kills_child_when_parent_exits_on_term(tmp_path):
+    from factory import worker
+
+    pid_file = tmp_path / "child.pid"
+    fake = write_fake_opencode(tmp_path / "fake-opencode", f"""
+trap 'exit 0' TERM
+( trap '' TERM; sleep 30 ) &
+echo $! > {shlex.quote(str(pid_file))}
+echo ready
+sleep 30
+""")
+    client = type("Client", (), {"grant": "", "log": lambda self, *args: None})()
+    started = time.monotonic()
+    code, out, _ = worker.run_process(
+        [str(fake)], tmp_path, worker.clean_env(), 5, client, "opencode",
+        on_line=lambda _line: None, should_finish=lambda: True, idle_grace_s=0.05,
+    )
+    assert code == 0 and "ready" in out
+    assert time.monotonic() - started < 2
+    assert _wait_dead(int(pid_file.read_text().strip()))
 
 
 def test_timeout_and_periodic_heartbeat_and_error_redaction(tmp_path):

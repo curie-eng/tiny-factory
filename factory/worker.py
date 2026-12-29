@@ -289,17 +289,19 @@ def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return {**env, **(extra or {})}
 
-def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float, client: Client, name: str, on_line=None) -> tuple[int, str, str]:
+def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float, client: Client, name: str, on_line=None, should_finish=None, idle_grace_s: float | None = None) -> tuple[int, str, str]:
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, text=True, errors="replace")
-    out_buf, err_buf, last_log = [], [], [time.monotonic()]
+    out_buf, err_buf, last_log, last_out = [], [], [time.monotonic()], [time.monotonic()]
     interval = float(os.environ.get("TF_LOG_INTERVAL_S") or 60.0)
+    try: grace = float(idle_grace_s if idle_grace_s is not None else os.environ.get("TF_OPENCODE_POST_STOP_GRACE_S") or 15.0)
+    except ValueError: grace = 15.0
 
     def drain(stream, buf, cb=None):
         total = 0
         for line in stream:
             if cb:
                 cb(line)
-                last_log[0] = time.monotonic()
+                last_log[0] = last_out[0] = time.monotonic()
             if total < 262_144:
                 buf.append(line[: 262_144 - total])
                 total += len(buf[-1])
@@ -307,7 +309,7 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
     threads = [threading.Thread(target=drain, args=a, daemon=True) for a in ((proc.stdout, out_buf, on_line), (proc.stderr, err_buf))]
     for t in threads:
         t.start()
-    start, timed_out = time.monotonic(), False
+    start, timed_out, finished = time.monotonic(), False, False
     try:
         while proc.poll() is None:
             if _STOP:
@@ -316,19 +318,33 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
             if now - start >= timeout_s:
                 timed_out = True
                 break
+            if should_finish and should_finish() and now - last_out[0] >= grace:
+                finished = True
+                client.log("run", f"{name} idle after stop; terminating")
+                break
             if now - last_log[0] >= interval:
                 client.log("run", f"{name} is still running...")
                 last_log[0] = now
             time.sleep(0.05)
     finally:
-        if timed_out or proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
+        if finished or proc.poll() is None:
+            if finished:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=2)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
+            if finished or proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if proc.poll() is None:
+                    proc.wait()
         for t in threads:
             t.join(timeout=5)
+    if finished:
+        return 0, "".join(out_buf), "".join(err_buf)
     if timed_out:
         raise TimeoutError(f"{name} timed out after {int(timeout_s)}s")
     return proc.returncode, "".join(out_buf), "".join(err_buf)
@@ -367,6 +383,11 @@ def extract_json(text: str, key: str | None = None) -> dict | None:
         except json.JSONDecodeError:
             idx = pos + 1
     return preferred or last
+
+def _valid_payload(text: str, key: str, allowed: tuple[str, ...]) -> dict | None:
+    parsed = extract_json(text, key)
+    val = str(parsed.get(key) or "").strip().lower().replace("-", "_") if isinstance(parsed, dict) else ""
+    return {**parsed, key: val} if isinstance(parsed, dict) and key in parsed and val in allowed else None
 
 def _clean_repo_path(text: object) -> str:
     s = re.sub(r"^cd\s+(?:/tmp/tf-worker-[^/\s]+/repo|/work/repo)\s*&&\s*", "", str(text or ""))
@@ -445,20 +466,23 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
                 if isinstance(ev, dict) and (mapped := _map_event(ev, texts, state)):
                     client.log(*mapped)
 
+            def should_finish() -> bool:
+                return bool(state["saw_stop"] and _valid_payload("\n".join(texts), key, allowed))
+
             attempt_timeout = timeout_s if deadline is None else min(timeout_s, max(0.001, float(deadline) - time.time()))
-            code, _out, err = run_process(cmd, repo, env, attempt_timeout, client, "opencode", on_line=on_line)
+            code, _out, err = run_process(cmd, repo, env, attempt_timeout, client, "opencode", on_line=on_line, should_finish=should_finish)
             if state.get("error"):
                 raise RuntimeError(f"opencode error: {cut(state['error'], 300, client.grant)}")
             if code != 0:
                 raise RuntimeError(f"opencode exited with {code}: {cut(err, 300, client.grant)}")
             if not state["saw_stop"]:
                 raise RuntimeError("opencode ended without a final stop step")
-            parsed = extract_json("\n".join(texts), key)
-            val = str(parsed.get(key) or "").strip().lower().replace("-", "_") if isinstance(parsed, dict) else ""
-            if isinstance(parsed, dict) and key in parsed and val in allowed:
-                parsed[key] = val
+            text = "\n".join(texts)
+            parsed = _valid_payload(text, key, allowed)
+            if parsed is not None:
                 return parsed
-            issue = "malformed JSON" if not isinstance(parsed, dict) or key not in parsed else f"invalid {key} {parsed.get(key)!r}"
+            raw = extract_json(text, key)
+            issue = "malformed JSON" if not isinstance(raw, dict) or key not in raw else f"invalid {key} {raw.get(key)!r}"
             if attempt == 0:
                 client.log("say", f"{role} returned {issue}, asking for repair.")
                 cur_prompt = ( f"Return ONLY the JSON object for this {role} response with {key} set to one of " f"{'|'.join(allowed)}:\n" + "\n".join(texts)[-12000:] )
