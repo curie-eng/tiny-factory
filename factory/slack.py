@@ -88,6 +88,24 @@ class SlackBot:
             if not cursor:
                 raise RuntimeError(f"Slack channel {self.channel} not found.")
 
+    def thread_context(self, channel, thread_ts, exclude_ts="", limit=15):
+        if not channel or not thread_ts:
+            return []
+        try:
+            data = self._call("conversations.replies", dict(channel=channel, ts=thread_ts, limit=100))
+        except RuntimeError:
+            return []
+        out = []
+        for item in data.get("messages") or []:
+            if not isinstance(item, dict) or str(item.get("ts") or "") == str(exclude_ts):
+                continue
+            if not (text := (item.get("text") or "").strip()):
+                continue
+            uid = str(item.get("user") or "")
+            author = self.users.get(uid) or item.get("username") or uid or "user"
+            out.append(f"{author}: {_trim(text, 500)}")
+        return out[-max(1, int(limit)):]
+
     def parse_event(self, envelope):
         event = (envelope.get("payload") or {}).get("event") or {} if (
             isinstance(envelope, dict) and envelope.get("type") == "events_api") else {}

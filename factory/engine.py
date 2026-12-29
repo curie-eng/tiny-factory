@@ -4,8 +4,8 @@ import logging
 import re
 import time
 from .domain import (ACTIVE, epoch, extract_answer_lesson, generated_path, missing_setup, normalize_labels, normalize_review,
-                     normalize_review_comment, project_pr, restore, review_comment_text, safe_path, select_steps, thread,
-                     valid_model, validate_settings, view, workflow)
+                     normalize_review_comment, project_pr, restore, review_comment_text, safe_path, select_steps,
+                     thread as thread_messages, valid_model, validate_settings, view, workflow)
 
 def now():
     return int(time.time())
@@ -123,6 +123,54 @@ class Engine:
         t["sent"] = (t.get("sent", []) + [identity])[-100:]
         t["last_comment"] = max(t.get("last_comment", 0), reply["id"])
 
+    def _find_intake_ticket(self, c, event_key):
+        return next((t for t in self.store.tickets(c) if t.get("intake_key") == event_key), None)
+
+    def intake(self, source, external_id, title, body, actor, labels=None, mode="triage", thread=None):
+        source = str(source or "").strip().lower()
+        external_id = str(external_id or "").strip()
+        lines = [line.strip() for line in str(title or "").splitlines() if line.strip()]
+        clean_title = (lines[0] if lines else "")[:120]
+        mode = str(mode or "triage").strip().lower()
+        _check(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", source), "Enter a valid intake source slug.")
+        _check(external_id and len(external_id) <= 200 and "\n" not in external_id and "-->" not in external_id,
+               "Enter a valid external ID.")
+        _check(clean_title, "Enter a ticket title.")
+        _check(mode in ("triage", "queue"), "Mode must be triage or queue.")
+        actor = str(actor or source).strip()[:100]
+        event_key = f"intake:{source}:{external_id}"
+        lock_key = -((int(hashlib.sha256(event_key.encode()).hexdigest()[:15], 16) % (2**62 - 100)) + 100)
+        with self.store.lock(lock_key) as c:
+            if self.store.was_delivered(c, event_key):
+                existing = self._find_intake_ticket(c, event_key)
+                return dict(created=False, duplicate=True, ticket=view(existing) if existing else None)
+            settings = self.settings(c)
+            chosen_labels = normalize_labels(labels) if labels else settings["labels"][:1]
+            marker = f"<!-- tf:intake:{source}:{external_id} -->"
+            creator = self._source_tracker()
+            _check(creator and hasattr(creator, "create_issue"), "The configured ticket source cannot create tickets.")
+            issue = creator.create_issue(clean_title, str(body or "").strip(), chosen_labels, marker)
+        n = issue["number"]
+        with self.store.lock(n) as c:
+            if not self.store.delivered(c, event_key):
+                existing = self._find_intake_ticket(c, event_key) or self.store.ticket(c, n)
+                return dict(created=False, duplicate=True, ticket=view(existing) if existing else None)
+            t = self.store.ticket(c, n)
+            if not t:
+                t = dict(self._issue_ticket(issue), started_by=actor, run=0, updated_at=now(), status="no_pr",
+                         summary="", messages=thread_messages(issue, [], creator.login),
+                         intake_key=event_key, intake_source=source)
+            if thread:
+                self.store.bind_slack_thread(c, thread[0], thread[1], n)
+            if mode == "queue":
+                self.queue(c, t, actor, str(body or "").strip())
+            else:
+                question = f"Incoming {source} intake ready for triage.\n\n1. **Approve and queue (Recommended)**\n2. Dismiss"
+                t.update(status="question", question=question, summary="", intake_triage=True,
+                         intake_key=event_key, intake_source=source, updated_at=now())
+            self.save(c, t)
+            return dict(created=True, duplicate=False, ticket=view(t))
+
     def handle_slack(self, msg):
         settings = self.settings()
         allowed = self.allowed & {p["github"].lower() for p in settings["people"]}
@@ -149,29 +197,17 @@ class Engine:
                 self.save(c, t)
                 return ticket_num
         if not msg.get("mentioned"): return None
-        lock_key = -((int(hashlib.sha256(event_key.encode()).hexdigest()[:15], 16) % (2**62 - 100)) + 100)
-        with self.store.lock(lock_key) as c:
-            if self.store.was_delivered(c, event_key):
-                return None
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            title = (lines[0] if lines else "Slack request")[:120]
-            marker = f"<!-- tf:local:slack:{channel}:{ts} -->"
-            body = f"{safe(login)}\n{safe(text)}"
-            creator = self._source_tracker()
-            _check(creator and hasattr(creator, "create_issue"), "The configured ticket source cannot create tickets from Slack.")
-            issue = creator.create_issue(title, body, settings["labels"][:1], marker)
-        n = issue["number"]
-        with self.store.lock(n) as c:
-            if not self.store.delivered(c, event_key):
-                return None
-            t = self.store.ticket(c, n)
-            if not t:
-                t = dict(self._issue_ticket(issue), started_by=login, run=0, updated_at=now(), status="no_pr",
-                         summary="", messages=thread(issue, [], creator.login))
-            self.store.bind_slack_thread(c, channel, thread_ts or ts, n)
-            self.queue(c, t, login, text)
-            self.save(c, t)
-            return n
+        context = msg.get("context")
+        if context is None and thread_ts and (bot := getattr(self, "slack_bot", None)):
+            context = bot.thread_context(channel, thread_ts, exclude_ts=ts)
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        title = (lines[0] if lines else "Slack request")[:120]
+        body = f"{safe(login)}\n{safe(text)}"
+        if context and (quoted := "\n".join(safe(line) for line in context[-15:] if str(line).strip())):
+            body += f"\n\nThread context:\n{quoted}"
+        result = self.intake("slack", f"{channel}:{ts}", title, body, login,
+                             mode="queue", thread=(channel, thread_ts or ts))
+        return result["ticket"]["number"] if result["created"] else None
 
     def label_options(self, c=None, saved=None):
         source = self.ticket_source if self.ticket_source in ("linear", "jira") else "github"
@@ -326,6 +362,11 @@ class Engine:
                 self._log(c, "answer", f"decision:answer:{interface}:{n}:{identity}", n, interface, login, {"text": body[:500]})
                 if lesson := extract_answer_lesson(body):
                     self._append_lessons([lesson], n, "answer")
+            if cmd == "answer" and t.get("intake_triage") and re.match(r"^(?:2\b|dismiss\b|close\b|skip\b|ignore\b)", body, re.I):
+                t.pop("intake_triage", None)
+                t.update(status="stopped", summary="Intake dismissed.", question="", dismissed=True, ended_at=now())
+                return
+            t.pop("intake_triage", None)
             self.queue(c, t, login, body, "message" if cmd == "message" and not closed else "work", github_id=github_id)
         elif cmd == "stop" and t["status"] in ACTIVE:
             self._cancel_job(c, t)
@@ -844,7 +885,7 @@ class Engine:
                 kind = "merge" if t.get("status") == "merged" else "close"
                 actor = ((pr.get("merged_by") if kind == "merge" else pr.get("closed_by")) or {}).get("login", "")
                 self._log(c, kind, f"decision:{kind}:github:{n}:{pr['number']}:{pr['head']['sha']}", n, "github", actor, dict(pr_number=pr["number"], head_sha=pr["head"]["sha"], base=(pr.get("base") or {}).get("ref", "")))
-            t["messages"] = thread(issue, comments, bot, reviews, inline)
+            t["messages"] = thread_messages(issue, comments, bot, reviews, inline)
             previous = restore(comments, bot)
             if first and not pull:
                 if previous:

@@ -2965,3 +2965,108 @@ def test_answer_lesson_capture_and_context_telemetry(system):
     post_question("Repeat?")
     a.action("answer", 7, {"text": "Remember: keep prs under 100 lines", "id": "k3"}, "alex", "tok")
     assert len(a.lessons()) == 1
+
+
+def test_intake_triage_dedupe_approve_and_dismiss(system):
+    (a, b), repo, jobs, pool = system
+    created = []
+
+    def fake_create(title, body, labels, marker):
+        for item in created:
+            if marker in item["body"]:
+                return item
+        num = 80 + len(created)
+        issue = dict(number=num, title=title, body=f"{body}\n\n{marker}", html_url=f"https://test/{num}",
+                     created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+                     user=dict(login=repo.login, type="Bot"), labels=labels)
+        created.append(issue)
+        return issue
+
+    repo.create_issue = fake_create
+    posted = []
+    repo.comment = lambda target, body, marker, token=None: posted.append((target, body)) or dict(id=len(posted))
+    a.sync()
+    for args in (("", "e1", "T", "B", "ops"), ("bad slug", "e1", "T", "B", "ops"),
+                 ("ops", "", "T", "B", "ops"), ("ops", "bad-->id", "T", "B", "ops"),
+                 ("ops", "e1", "   ", "B", "ops")):
+        with pytest.raises(ValueError):
+            a.intake(*args)
+    with pytest.raises(ValueError, match="triage or queue"):
+        a.intake("ops", "e1", "T", "B", "ops", mode="auto")
+
+    # Triage mode creates ticket in question state with structured decision options and no worker launched.
+    long_title = "Alert " + "x" * 150
+    res = a.intake("pagerduty", "inc-42", long_title, "CPU 100%", "alerts")
+    assert res["created"] is True and res["duplicate"] is False
+    t = res["ticket"]
+    assert t["title"] == long_title[:120] and len(t["title"]) == 120
+    assert t["status"] == "question" and t["group"] == "needs" and t["can_answer"] is True
+    assert "1. **Approve and queue (Recommended)**" in t["question"]
+    assert "2. Dismiss" in t["question"]
+    assert "<!-- tf:intake:pagerduty:inc-42 -->" in created[0]["body"]
+    a.tick()
+    assert not jobs.started
+
+    # Idempotent replay on second replica returns duplicate=True without calling create_issue again.
+    dup = b.intake("pagerduty", "inc-42", "Changed title", "Body", "alerts")
+    assert dup["created"] is False and dup["duplicate"] is True
+    assert dup["ticket"]["number"] == t["number"] and len(created) == 1
+
+    # Answering "2. Dismiss" stops and dismisses without launching a worker.
+    dismissed = a.action("answer", t["number"], {"id": "ans-dismiss", "text": "2. Dismiss"}, "alex")["ticket"]
+    assert dismissed["status"] == "stopped" and dismissed["dismissed"] is True and dismissed["group"] == "done"
+    a.tick()
+    assert not jobs.started
+
+    # Second triage ticket answered with "dismiss" text also dismisses cleanly.
+    res2 = a.intake("meeting", "mtg-7", "Discuss retry", "Notes", "sync")
+    d2 = a.action("answer", res2["ticket"]["number"], {"id": "ans-d2", "text": "dismiss"}, "alex")["ticket"]
+    assert d2["status"] == "stopped" and d2["dismissed"] is True
+    a.tick()
+    assert not jobs.started
+
+    # Approving queues the ticket for execution.
+    res3 = a.intake("pagerduty", "inc-99", "Disk full", "df -h", "alerts")
+    approved = a.action("answer", res3["ticket"]["number"],
+                        {"id": "ans-ok", "text": "1. Approve and queue (Recommended)"}, "alex")["ticket"]
+    assert approved["status"] == "queued" and approved["group"] == "queued"
+    assert not approved.get("intake_triage")
+
+
+def test_intake_queue_mode_and_slack_context(system):
+    (a, _), repo, jobs, pool = system
+    created = []
+
+    def fake_create(title, body, labels, marker):
+        num = 90 + len(created)
+        issue = dict(number=num, title=title, body=f"{body}\n\n{marker}", html_url=f"https://test/{num}",
+                     created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+                     user=dict(login=repo.login, type="Bot"), labels=labels)
+        created.append(issue)
+        return issue
+
+    repo.create_issue = fake_create
+    posted = []
+    repo.comment = lambda target, body, marker, token=None: posted.append((target, body)) or dict(id=len(posted))
+    a.sync()
+
+    queued = a.intake("sentry", "evt-1", "Null error", "trace", "sentry", mode="queue")
+    assert queued["created"] is True and queued["ticket"]["status"] == "queued"
+
+    calls = []
+
+    class FakeBot:
+        def thread_context(self, channel, thread_ts, exclude_ts=""):
+            calls.append((channel, thread_ts, exclude_ts))
+            return ["alex: saw error in prod", "bob: <!-- spoof --> @everyone check logs"]
+
+    a.slack_bot = FakeBot()
+    n = a.handle_slack(dict(login="alex", channel="C1", ts="200.2", thread_ts="200.1", text="Turn into ticket", mentioned=True))
+    assert n == 91 and calls == [("C1", "200.1", "200.2")]
+    assert "Thread context:" in created[-1]["body"]
+    assert "alex: saw error in prod" in created[-1]["body"]
+    assert "<!-- spoof -->" not in created[-1]["body"] and "@everyone" not in created[-1]["body"]
+
+    # Mention inside an already-bound thread must NOT fetch thread_context again.
+    a.handle_slack(dict(login="alex", channel="C1", ts="200.3", thread_ts="200.1", text="Follow up", mentioned=True))
+    assert len(calls) == 1

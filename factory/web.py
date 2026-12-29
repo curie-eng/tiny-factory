@@ -79,13 +79,13 @@ def render_ticket(ticket):
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
-def _parse_role_lines(path, label, seen, on_item):
+def _parse_role_lines(path, label, seen, on_item, allowed=("admin", "member", "viewer")):
     for line in path.read_text().splitlines() if path.exists() else ():
         if not line.strip(): continue
         name, _, rest = line.partition(":")
         role, _, value = rest.partition(":")
         name, value = name.strip(), value.strip()
-        if role not in {"admin", "member", "viewer"} or not name or not value or on_item(name, role, value, seen):
+        if role not in allowed or not name or not value or on_item(name, role, value, seen):
             raise ValueError(f"Invalid or duplicate {label}.")
 
 def accounts(config, directory):
@@ -108,7 +108,7 @@ def mounted_tokens(directory, raw=None):
         if h in tokens: return True
         tokens[h] = (name, role)
         if raw is not None: raw.append(token)
-    _parse_role_lines(directory / "api-tokens", "API token", None, add_token)
+    _parse_role_lines(directory / "api-tokens", "API token", None, add_token, ("admin", "member", "viewer", "intake"))
     return tokens
 def redact(value):
     if isinstance(value, dict): return {k: redact(v) for k, v in value.items() if k not in ("key", "pem") and not any(x in k.lower() for x in ("secret", "token", "password", "private"))}
@@ -120,6 +120,9 @@ MCP_TOOLS = {
     "factory_control": {"action": {"type": "string", "enum": ["pause", "resume"]}},
     "eval_action": {"action": {"type": "string", "enum": ["create_case", "update_case", "create_suite", "get_suite"]}},
     "lesson_action": {"action": {"type": "string", "enum": ["list", "create", "dismiss", "promote"]}},
+    "create_ticket": {"source": {"type": "string"}, "external_id": {"type": "string"}, "title": {"type": "string"},
+                      "body": {"type": "string"}, "labels": {"type": "array", "items": {"type": "string"}},
+                      "mode": {"type": "string", "enum": ["triage", "queue"]}},
 }
 def error(status, message, fields=None):
     return jsonify(ok=False, error=message, fields=fields or {}), status
@@ -229,6 +232,8 @@ def create_app(engine, db, config, providers=None):
             return error(403, "Cross-site request refused.")
         if request.method in ("POST", "PATCH") and not g.token_auth and not secrets.compare_digest((request.form.get("csrf") or (request.get_json(silent=True) or {}).get("csrf", "")).encode(), g.user["csrf"].encode()):
             return error(403, "Invalid form token.")
+        if g.user["role"] == "intake" and not (request.method == "POST" and request.path in ("/api/intake", "/mcp")):
+            return error(403, "Intake tokens can only create intake tickets.")
         if request.method in ("POST", "PATCH") and request.endpoint != "logout" and g.user["role"] == "viewer" and (not g.token_auth or request.path.startswith("/api/")):
             return error(403, "Your account has read-only access.")
         cmd = request.view_args.get("cmd", request.endpoint)
@@ -532,7 +537,7 @@ def create_app(engine, db, config, providers=None):
         if request.method in ("POST", "PATCH"):
             data = req_data()
             name, role = str(data.get("name", "")).strip(), str(data.get("role", "")).strip()
-            if not name or len(name) > 100 or role not in {"viewer", "member", "admin"}:
+            if not name or len(name) > 100 or role not in {"viewer", "member", "admin", "intake"}:
                 return error(400, "Enter a token name and choose a valid role.")
             token = "tf_" + secrets.token_urlsafe(24)
             with db.connection() as conn:
@@ -557,6 +562,30 @@ def create_app(engine, db, config, providers=None):
         if not deleted: return error(404, "Token not found.")
         audit("revoke_token", [0], "ok")
         return jsonify(ok=True)
+    def run_intake(data, role, actor):
+        if role == "viewer":
+            raise PermissionError("Your account has read-only access.")
+        mode = "triage" if role == "intake" else data.get("mode", "triage")
+        labels = data.get("labels")
+        if isinstance(labels, str):
+            try: labels = json.loads(labels)
+            except (ValueError, RecursionError): labels = [x.strip() for x in labels.split(",") if x.strip()]
+        return engine.intake(data.get("source"), data.get("external_id"), data.get("title"),
+                             data.get("body", ""), actor, labels=labels, mode=mode)
+
+    @app.post("/api/intake")
+    def intake_route():
+        data = req_data()
+        if not isinstance(data, dict): return error(400, "Invalid JSON payload.")
+        try: result = run_intake(data, g.user["role"], g.user["login"])
+        except PermissionError as exc: return error(403, str(exc))
+        except ValueError as exc: return error(400, str(exc))
+        except BlockingIOError: return error(409, "Someone is already acting on this. Refresh before trying again.")
+        ticket = render_ticket(result["ticket"]) if isinstance(result.get("ticket"), dict) else result.get("ticket")
+        num = ticket["number"] if isinstance(ticket, dict) and ticket.get("number") else 0
+        audit("intake", [num], "duplicate" if result.get("duplicate") else "ok")
+        return jsonify(ok=True, **dict(result, ticket=ticket)), (201 if result.get("created") else 200)
+
     fail = lambda status, message, key=None: (status, {"ok": False, "error": message, "fields": {key: message} if key else {}})
     def perform(cmd, fields, n=None, token=None, raw=None):
         ticket = None
@@ -617,11 +646,18 @@ def create_app(engine, db, config, providers=None):
         return jsonify(jsonrpc="2.0", id=rid, **({"error": error} if error else {"result": result}))
 
     def _require_role(role, minimum):
-        ranks = {"viewer": 0, "member": 1, "admin": 2}
+        ranks = {"intake": -1, "viewer": 0, "member": 1, "admin": 2}
         if ranks[role] < ranks[minimum]:
-            raise PermissionError("Your account has read-only access." if role == "viewer" else "Administrator access is required.")
+            msg = ("Intake tokens can only call create_ticket." if role == "intake"
+                   else "Your account has read-only access." if role == "viewer"
+                   else "Administrator access is required.")
+            raise PermissionError(msg)
 
     def tool(name, args, role):
+        if role == "intake" and name != "create_ticket":
+            raise PermissionError("Intake tokens can only call create_ticket.")
+        if name == "create_ticket":
+            return dict(ok=True, **run_intake(args, role, g.user["login"]))
         if name == "get_state":
             state = {k: v for k, v in engine.state().items() if k != "now"}
             return dict(state, tickets=[t for t in state.get("tickets", []) if not args.get("status") or t.get("status") == args["status"]])
@@ -682,7 +718,8 @@ def create_app(engine, db, config, providers=None):
         if method == "initialize":
             return rpc(rid, {"protocolVersion": params.get("protocolVersion", "2025-03-26") if isinstance(params, dict) else "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "tiny-factory", "version": version}})
         if method == "tools/list":
-            return rpc(rid, {"tools": [{"name": k, "description": k.replace("_", " ").capitalize(), "inputSchema": {"type": "object", "properties": p}} for k, p in MCP_TOOLS.items()]})
+            items = {k: v for k, v in MCP_TOOLS.items() if g.user["role"] != "intake" or k == "create_ticket"}
+            return rpc(rid, {"tools": [{"name": k, "description": k.replace("_", " ").capitalize(), "inputSchema": {"type": "object", "properties": p}} for k, p in items.items()]})
         if method != "tools/call": return rpc(rid, error={"code": -32601, "message": "Method not found."})
         if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not isinstance(params.get("arguments") or {}, dict):
             return rpc(rid, error={"code": -32602, "message": "Invalid parameters."})
