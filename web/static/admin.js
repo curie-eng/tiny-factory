@@ -4,36 +4,32 @@ import { $, $$, ADMIN_TABS, S, baseBranch, brandIcon, btn, errorView, extLink, f
 import { renderInbox } from './inbox.js';
 /* ---------- admin ---------- */
 
-export async function loadSettings() {
+const loadJson = async (url, key) => {
   try {
-    const { status, data } = await fetchJson('/api/settings');
-    if (status === 401 || status === 304) return false;
-    S.settings = data;
-    return true;
+    const { status, data } = await fetchJson(url);
+    return status === 401 || status === 304 ? false : !!(S[key] = data);
   } catch { return false; }
-}
+};
+export const loadSettings = () => loadJson('/api/settings', 'settings');
+export const loadConfig = () => loadJson('/api/config', 'config');
 
-export async function loadConfig() {
-  try {
-    const { status, data } = await fetchJson('/api/config');
-    return status === 401 || status === 304 ? false : !!(S.config = data);
-  } catch { return false; }
-}
-
-const AUTO_MERGE_LABELS = { off: 'Off', shadow: 'Shadow only', low: 'Low impact', low_medium: 'Low and medium' };
+const AUTO_MERGE_OPTS = [['off', 'Off'], ['shadow', 'Shadow only'], ['low', 'Low impact'], ['low_medium', 'Low and medium']];
+const AUTO_MERGE_LABELS = Object.fromEntries(AUTO_MERGE_OPTS);
 const roText = (v) => (v == null || v === '' ? 'Not set' : Array.isArray(v) ? (v.join(', ') || 'None') : String(v));
 const onOff = (v) => (v ? 'On' : 'Off');
+const adminHeader = (title, repo, note, actions = null, backFocus = null) =>
+  h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
+    h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': backFocus }, icon('arrowLeft'), h('span', { text: 'Back' })),
+    h('div.thread-head-main', h('div.thread-head-top', h('h1.thread-title', { text: title })),
+      h('div.det-meta', title.toLowerCase() + ' / ', repoLink(repo, S.data?.code, 'det-meta-item det-meta-link'),
+        h('span.sep', { text: '·' }), h('span', { text: note }))), actions));
 
 export function renderConfig() {
   const cfg = S.config, old = $('#view');
   if (!old?.parentNode) return;
   const grid = (pairs) => h('div.form-grid', pairs.map(([l, v, a]) => fixedField(l, v, a)));
   const view = cfg ? h('div.view.admin-view.config-view', { id: 'view', 'data-config-view': '' },
-    h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
-      h('a.back.admin-back', { href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back' })),
-      h('div.thread-head-main', h('div.thread-head-top', h('h1.thread-title', { text: 'Config' })),
-        h('div.det-meta', 'config / ', repoLink(S.data?.repo || cfg.repo, S.data?.code, 'det-meta-item det-meta-link'),
-          h('span.sep', { text: '·' }), h('span', { text: 'Read-only view' }))))),
+    adminHeader('Config', S.data?.repo || cfg.repo, 'Read-only view'),
     h('div.admin-wrap',
       h('p.config-ro-banner', { role: 'status', text: 'Read-only configuration. Ask an admin to change settings.' }),
       adminSection('Repository', 'Where work starts and where results land.', grid([
@@ -119,17 +115,14 @@ function buildLabelPicker() {
     empty.hidden = state !== 'empty' && state !== 'error';
     empty.textContent = { error: 'Labels unavailable. Reload to retry.', empty: 'No labels available.' }[state] || '';
     const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
-    value.textContent = { loading: 'Loading labels…', empty: 'No labels available', error: 'Labels unavailable' }[state]
-      || (selected.length ? selected.slice(0, 2).join(', ') : 'Select labels');
+    const label = { loading: 'Loading labels…', empty: 'No labels available', error: 'Labels unavailable' }[state];
+    value.textContent = label || (selected.length ? selected.slice(0, 2).join(', ') : 'Select labels');
     more.hidden = state !== 'ready' || selected.length <= 2;
     more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
   };
   const refresh = async () => {
-    delete box.dataset.source;
-    picker.open = false;
-    picker.dataset.state = 'loading';
-    box.replaceChildren();
-    sync();
+    delete box.dataset.source; picker.open = false; picker.dataset.state = 'loading';
+    box.replaceChildren(); sync();
     try {
       const { data } = await fetchJson('/api/labels');
       if (!data?.labels) throw Error();
@@ -173,13 +166,11 @@ export const personRow = (p, i) => h('div.person',
 function workflowEditUrl(set) {
   const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, '');
   if (!repo) return '';
-  const base = String(set.base_branch || baseBranch() || 'main').trim() || 'main';
-  const path = repo.split('/').map(encodeURIComponent).join('/'), branch = encodeURIComponent(base);
-  return S.data?.code === 'bitbucket'
-    ? `https://bitbucket.org/${path}/src/${branch}/tiny-factory.yaml?mode=edit`
+  const path = repo.split('/').map(encodeURIComponent).join('/');
+  const branch = encodeURIComponent(String(set.base_branch || baseBranch() || 'main').trim() || 'main');
+  return S.data?.code === 'bitbucket' ? `https://bitbucket.org/${path}/src/${branch}/tiny-factory.yaml?mode=edit`
     : `https://github.com/${path}/edit/${branch}/tiny-factory.yaml`;
 }
-
 function buildWorkflowSection(set) {
   const editUrl = workflowEditUrl(set), codeName = S.data?.code === 'bitbucket' ? 'Bitbucket' : 'GitHub';
   const section = adminSection('Workflow', '', [
@@ -188,28 +179,24 @@ function buildWorkflowSection(set) {
     editUrl && extLink(editUrl, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: `Edit on ${codeName}` })));
   const lessonList = h('div.lessons-list', { 'data-lesson-list': '' }, 'Loading lessons…');
   const loadLessons = () => loadRows('/api/lessons', 'lessons', lessonList, 'No pending lessons.',
-    'Lessons unavailable. Reload to retry.', (rows) => rows
-      .filter((x) => x.status === 'pending' || x.status === 'promoted')
-      .map((lesson) => {
-        if (lesson.status === 'promoted') return h('div.lesson-row', { 'data-lesson-row': lesson.id },
-          h('span.wf-step-name.lesson-text', { text: lesson.text }),
-          lesson.issue_url && extLink(lesson.issue_url, 'a.text-link', { 'data-lesson-issue': lesson.id },
-            h('span', { text: 'Issue' + (lesson.issue_number ? ' #' + lesson.issue_number : '') }), icon('external', 12)));
-        const text = fieldInput({ value: lesson.text || '', 'aria-label': 'Lesson text', 'data-lesson-text': lesson.id });
-        const step = fieldInput({ value: lesson.target_step || '', placeholder: 'Target step (optional)',
-          'aria-label': 'Target step', 'data-lesson-step': lesson.id });
-        return h('div.lesson-row', { 'data-lesson-row': lesson.id }, text, step, h('div.provider-actions',
-          btn('button.btn.sm', { 'data-lesson-save': lesson.id }, h('span', { text: 'Save' })),
-          btn('button.btn.sm.primary', { 'data-lesson-promote': lesson.id }, h('span', { text: 'Promote' })),
-          btn('button.btn.sm.quiet', { 'data-lesson-dismiss': lesson.id }, h('span', { text: 'Dismiss' }))));
-      }));
+    'Lessons unavailable. Reload to retry.', (rows) => rows.filter((x) => x.status === 'pending' || x.status === 'promoted').map((l) =>
+      l.status === 'promoted' ? h('div.lesson-row', { 'data-lesson-row': l.id },
+        h('span.wf-step-name.lesson-text', { text: l.text }),
+        l.issue_url && extLink(l.issue_url, 'a.text-link', { 'data-lesson-issue': l.id },
+          h('span', { text: 'Issue' + (l.issue_number ? ' #' + l.issue_number : '') }), icon('external', 12)))
+      : h('div.lesson-row', { 'data-lesson-row': l.id },
+        fieldInput({ value: l.text || '', 'aria-label': 'Lesson text', 'data-lesson-text': l.id }),
+        fieldInput({ value: l.target_step || '', placeholder: 'Target step (optional)', 'aria-label': 'Target step', 'data-lesson-step': l.id }),
+        h('div.provider-actions',
+          btn('button.btn.sm', { 'data-lesson-save': l.id }, h('span', { text: 'Save' })),
+          btn('button.btn.sm.primary', { 'data-lesson-promote': l.id }, h('span', { text: 'Promote' })),
+          btn('button.btn.sm.quiet', { 'data-lesson-dismiss': l.id }, h('span', { text: 'Dismiss' }))))));
   lessonList.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
   lessonList.addEventListener('click', (e) => {
     const el = e.target.closest('[data-lesson-save],[data-lesson-promote],[data-lesson-dismiss]');
     if (!el) return;
     const id = Number(el.dataset.lessonSave || el.dataset.lessonPromote || el.dataset.lessonDismiss);
-    const row = el.closest('[data-lesson-row]');
-    const promote = !!el.dataset.lessonPromote, dismiss = !!el.dataset.lessonDismiss;
+    const row = el.closest('[data-lesson-row]'), promote = !!el.dataset.lessonPromote, dismiss = !!el.dataset.lessonDismiss;
     const params = el.dataset.lessonSave ? { text: $('[data-lesson-text]', row).value, target_step: $('[data-lesson-step]', row).value }
       : dismiss ? { status: 'dismissed' } : {};
     runAndReload('/api/lessons/' + id + (promote ? '/promote' : ''), params, promote ? 'POST' : 'PATCH',
@@ -235,24 +222,19 @@ function providerSetup() {
     contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read'
   });
   const root = h('section.form-sec.providers', adminSecHead('Connections', 'Changes here save separately.'));
-  const rows = h('div', 'Loading connections…');
-  const notice = h('p.hint', { role: 'status' });
+  const rows = h('div', 'Loading connections…'), notice = h('p.hint', { role: 'status' });
   root.append(rows, notice);
-  const button = (title, run, primary = false, attrs = {}) =>
-    Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title), { onclick: run });
+  const button = (title, onclick, primary = false, attrs = {}) =>
+    Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title), { onclick });
   const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
   const copy = (title, value) => button(title, () => copyText(value));
   const actionBar = (...kids) => h('div.provider-actions', ...kids);
   const providerTag = (tag) => h('span.provider-tag' + (tag === 'Required' ? '.is-required' : ''), { text: tag });
-  const defaultModelInput = fieldInput({ id: 'f-default_model', name: 'default_model', form: 'settings-form',
+  const dmInput = fieldInput({ id: 'f-default_model', name: 'default_model', form: 'settings-form',
     value: S.settings.default_model ?? '', placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' });
-  defaultModelInput.addEventListener('input', () => {
-    if (!S.adminDirty) defaultModelDraft = true;
-    setAdminDirty(true);
-  });
+  dmInput.addEventListener('input', () => { if (!S.adminDirty) defaultModelDraft = true; setAdminDirty(true); });
   const defaultModel = h('div.field.provider-default', h('label', { for: 'f-default_model', text: 'Default model' }),
-    h('div.input-wrap', defaultModelInput),
-    h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
+    h('div.input-wrap', dmInput), h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const specs = {
     github: ['Code · GitHub', [
       h('p', 'Create a private GitHub App (webhooks off) installed on ' + repo + ' only. Enter its App ID and .pem key; leave the key blank to reuse a saved one.'),
@@ -286,22 +268,26 @@ function providerSetup() {
     ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider'],
     ['chat', 'Chat', ['slack'], 'Chat provider'], ['signin', 'GitHub sign-in', ['signin'], '']
   ];
-  const providerName = (name) => specs[name][0].split(' · ').pop();
+  const pName = (name) => specs[name][0].split(' · ').pop();
+  const labelOf = (kind, name) => (kind === 'tickets' && name === 'github' ? 'GitHub Issues' : pName(name));
   function render(data, picked = {}) {
     const stateOf = (name) => data[name] || { configured: false, mounted: false, fields: {} };
     async function submit(provider, action, fields, status) {
-      if (provider === 'signin' && action === 'disable' && !confirm('Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.')) return;
-      if (action === 'disconnect' && !confirm('Disconnect ' + specs[provider][0] + '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.')) return;
+      const msg = provider === 'signin' && action === 'disable'
+        ? 'Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.'
+        : action === 'disconnect' ? 'Disconnect ' + specs[provider][0] + '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.' : '';
+      if (msg && !confirm(msg)) return;
       const controls = $$('button', rows);
       const selection = $('select[aria-label="Ticket source"]', rows)?.value, codeSel = $('select[aria-label="Code provider"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
-      status.textContent = action === 'disconnect' ? 'Disconnecting…' : action === 'disable' ? 'Disabling…' : provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…';
+      status.textContent = { disconnect: 'Disconnecting…', disable: 'Disabling…' }[action]
+        || (provider === 'model' || provider === 'signin' ? 'Saving…' : 'Checking access…');
       try {
         const version = provider === 'signin' ? data.signin.version : data.version;
         const res = await fetch('/api/providers', { method: 'POST', body: new URLSearchParams({ ...fields, provider, action, version, csrf: S.data.csrf }) });
         const next = await res.json();
-        if (!res.ok) { status.textContent = next.error || 'Check your settings.'; return; }
-        if (action === 'test') { status.textContent = 'Access verified. Nothing saved.'; return; }
+        if (!res.ok) return void (status.textContent = next.error || 'Check your settings.');
+        if (action === 'test') return void (status.textContent = 'Access verified. Nothing saved.');
         render(next, { tickets: selection, code: codeSel });
         if (provider === 'signin') {
           notice.textContent = action === 'disable' ? 'GitHub sign-in disabled.' : 'GitHub sign-in saved.';
@@ -311,36 +297,31 @@ function providerSetup() {
           : (provider === 'linear' || provider === 'jira') && next.tickets !== provider ? 'Connected. Apply above to start importing tickets.'
           : provider === 'model' ? 'Saved. Model provider configured.' : 'Access verified and settings saved.';
         if (provider === 'model') setIf($('[data-provider-row="model"] [data-provider-status]', rows), 'textContent', 'Saved');
-        await loadSettings();
-        await loadState({ force: true });
+        await loadSettings(); await loadState({ force: true });
         if (provider === 'model') {
-          defaultModelInput.value = next.model?.fields?.model || S.settings.default_model || '';
+          dmInput.value = next.model?.fields?.model || S.settings.default_model || '';
           if (defaultModelDraft) setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
         }
-        refreshStartLabels();
-        showToast(notice.textContent);
+        refreshStartLabels(); showToast(notice.textContent);
       } catch { status.textContent = 'Could not confirm the result. Reload to check.'; }
       finally { controls.forEach((b) => { b.disabled = false; }); }
     }
     const cards = rowDefs.filter(([kind]) => kind !== 'signin' || data.signin).map(([kind, label, options, aria]) => {
-      const isSignin = kind === 'signin';
-      const active = kind === 'tickets' ? (options.includes(data.tickets) ? data.tickets : 'github') : kind === 'code' ? (options.includes(data.code) ? data.code : 'github') : options[0];
+      const isSignin = kind === 'signin', tag = kind === 'chat' || isSignin ? 'Optional' : 'Required';
+      const active = (kind === 'tickets' || kind === 'code') && options.includes(data[kind]) ? data[kind] : kind === 'tickets' || kind === 'code' ? 'github' : options[0];
       const initial = options.includes(picked[kind]) ? picked[kind] : active;
-      const picker = isSignin ? null : h('select.in', { 'aria-label': aria }, ...options.map((name) => h('option', {
-        value: name, selected: name === initial, text: kind === 'tickets' && name === 'github' ? 'GitHub Issues' : providerName(name) })));
+      const picker = isSignin ? null : h('select.in', { 'aria-label': aria }, ...options.map((name) =>
+        h('option', { value: name, selected: name === initial, text: labelOf(kind, name) })));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
-      const tag = kind === 'chat' || isSignin ? 'Optional' : 'Required';
       const headIcon = h('strong.provider-name', brandIcon(isSignin ? 'github' : initial), h('span', { text: label }), providerTag(tag));
-      const rowStatus = h('span', { 'data-provider-status': '' });
-      const forms = {};
+      const rowStatus = h('span', { 'data-provider-status': '' }), forms = {};
       let open = null, apply = null;
       const current = () => (picker ? picker.value : options[0]);
       const toggle = button('Configure', () => { open = open === current() ? null : current(); sync(); }, false, { 'aria-expanded': 'false' });
       const row = h('div.provider-row', headIcon, picker || h('span', { text: 'OAuth login' }), rowStatus, toggle);
       const card = h('div.provider-card', { 'data-provider-row': kind }, row);
       for (const name of options) {
-        const state = stateOf(name), status = h('p.hint', { role: 'status' });
-        const shared = name === 'github' && kind === 'tickets' && state.configured;
+        const state = stateOf(name), status = h('p.hint', { role: 'status' }), shared = name === 'github' && kind === 'tickets' && state.configured;
         const intro = shared ? [h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.')]
           : isSignin ? [...specs[name][1], actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', state.callback || ''))]
           : specs[name][1];
@@ -359,7 +340,8 @@ function providerSetup() {
             continue;
           }
           const input = key === 'users'
-            ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none' })
+            ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none',
+                value: '' })
             : fieldInput({ type: secret ? 'password' : 'text', readOnly: !!ro, autocomplete: isSignin && secret ? 'new-password' : 'off',
                 placeholder: secret && !isSignin && state.configured && !state.env ? 'Leave blank to keep saved value' : placeholder,
                 value: key === 'callback' ? (state.callback || '') : (state.fields?.[key] || ''), autocapitalize: 'none' });
@@ -371,13 +353,13 @@ function providerSetup() {
         const send = (action) => {
           const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
           if (name === 'github') fields.pem = pem;
-          if (name === 'model') fields.model = defaultModelInput.value.trim();
+          if (name === 'model') fields.model = dmInput.value.trim();
           if (inputs.users) {
             const pairs = inputs.users.value.split('\n').map((line) => line.trim()).filter(Boolean)
               .map((line) => line.split('=').map((part) => part.trim()));
             const valid = pairs.length && pairs.every((p) => p.length === 2 && p[0] && p[1])
               && new Set(pairs.map(([id]) => id)).size === pairs.length;
-            if (!valid) { status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.'; return; }
+            if (!valid) return void (status.textContent = 'Pair each unique member ID with a GitHub login. Add approved logins in People first.');
             fields.users = JSON.stringify(Object.fromEntries(pairs));
           }
           submit(name, action, fields, status);
@@ -388,10 +370,7 @@ function providerSetup() {
         form.append(actionBar(...actions), status);
         forms[name] = form;
       }
-      if (kind === 'tickets' || kind === 'code') {
-        apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice));
-        row.append(apply);
-      }
+      if (kind === 'tickets' || kind === 'code') row.append(apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice)));
       const sync = () => {
         const choice = options.includes(current()) ? current() : active, state = stateOf(choice);
         headIcon.replaceChildren(brandIcon(isSignin ? 'github' : choice), h('span', { text: label }), providerTag(tag));
@@ -404,23 +383,20 @@ function providerSetup() {
         for (const [name, form] of Object.entries(forms)) form.hidden = !(name === choice && open === name);
         if (apply) {
           apply.hidden = choice === (kind === 'code' ? (data.code || 'github') : data.tickets) || !state.configured;
-          apply.textContent = 'Use ' + (kind === 'tickets' && choice === 'github' ? 'GitHub Issues' : providerName(choice)) + ' for ' + kind;
+          apply.textContent = `Use ${labelOf(kind, choice)} for ${kind}`;
         }
       };
       picker?.addEventListener('change', () => { open = null; sync(); });
-      sync();
-      card.append(...Object.values(forms));
+      sync(); card.append(...Object.values(forms));
       return card;
     });
     rows.replaceChildren(...cards);
     const code = data.code || 'github';
-    if (!(data[code] && data[code].configured)) notice.textContent = 'Set up a code host before starting work.';
-    else if (data.tickets !== 'github' && data.tickets !== 'both' && !(data[data.tickets] && data[data.tickets].configured))
+    if (!data[code]?.configured) notice.textContent = 'Set up a code host before starting work.';
+    else if (data.tickets !== 'github' && data.tickets !== 'both' && !data[data.tickets]?.configured)
       notice.textContent = 'Set up the selected ticket source or switch tickets to GitHub Issues.';
   }
-  fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => {
-    rows.textContent = 'Connections unavailable. Reload to retry.';
-  });
+  fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => { rows.textContent = 'Connections unavailable. Reload to retry.'; });
   return root;
 }
 
@@ -463,47 +439,38 @@ export function updateAnalytics() {
   const m = analyticsMetrics();
   for (const el of $$('[data-metric]', panel)) el.textContent = m[el.dataset.metric];
 }
-
 const rules = [
   ['auto_ci', 'Request CI on publication', 'Leave off if CI can access secrets. Workflow changes skip CI.'],
   ['repair_ci', 'Repair failed checks', 'Try to reproduce and fix a failure locally.'],
   ['repair_conflicts', 'Resolve merge conflicts', 'Update the PR and run checks. Merging still needs approval.']
 ];
-
 function buildAdminView() {
-  const set = S.settings;
-  const byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
+  const set = S.settings, byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
     ...ADMIN_SECS.map(([title, desc, names, showRepo]) => adminSection(title, desc, h('div.form-grid',
       showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.'),
       showRepo && h('div.field', h('span.col-label', 'Labels that start work'),
-        buildLabelPicker(),
-        h('p.hint', 'Any selected label can start work, including on existing tickets.')),
+        buildLabelPicker(), h('p.hint', 'Any selected label can start work, including on existing tickets.')),
       ...names.map((n) => adminField(byName[n], set[n]))), title === 'Limits' ? 'limits-sec' : '')),
     adminSection('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
       h('div.form-grid',
         h('div.field.wide', h('label', { for: 'f-auto_merge_level', text: 'Auto-merge impact level' }),
           h('select.in', { id: 'f-auto_merge_level', name: 'auto_merge_level' },
-            ...[['off', 'Off'], ['shadow', 'Shadow only'], ['low', 'Low impact'], ['low_medium', 'Low and medium']].map(([value, label]) => h('option', { value, selected: set.auto_merge_level === value, text: label }))),
+            ...AUTO_MERGE_OPTS.map(([value, label]) => h('option', { value, selected: set.auto_merge_level === value, text: label }))),
           h('p.hint', { text: 'Shadow records decisions without merging. High impact always stays manual.' })),
-        ...rules.filter(([key]) => key in set).map(([key, text, hint]) =>
-        h('div.field.wide.switch-field',
-          h('label.switch-row', h('input.switch-input', {type:'checkbox', role:'switch', name:key, checked:set[key]}),
-            h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)),
-          h('p.hint', hint))))),
+        ...rules.filter(([key]) => key in set).map(([key, text, hint]) => h('div.field.wide.switch-field',
+          h('label.switch-row', h('input.switch-input', { type: 'checkbox', role: 'switch', name: key, checked: set[key] }),
+            h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)), h('p.hint', hint))))),
     adminSection('People', 'Only these people can start or answer work.', [
       h('div.people', h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
         ...(Array.isArray(set.people) ? set.people : []).map(personRow)),
-      h('div.people-foot',
-        btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
+      h('div.people-foot', btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]));
   form.addEventListener('submit', onSaveSettings);
   form.addEventListener('input', () => { defaultModelDraft = false; });
-  form.addEventListener('click', (e) => {
-    if (e.target.closest('[data-add-person],[data-remove-person]')) defaultModelDraft = false;
-  });
+  form.addEventListener('click', (e) => { if (e.target.closest('[data-add-person],[data-remove-person]')) defaultModelDraft = false; });
   return h('div', form, buildWorkflowSection(set), buildTokensSection(), h('div.form-foot',
     h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
     h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
@@ -518,20 +485,16 @@ function buildTokensSection() {
     (rows) => rows.map((t) => h('div.provider-row.token-row', { 'data-token-row': t.id },
       h('strong.provider-name', h('span', { text: t.name })), h('span.token-role', { text: t.role }),
       btn('button.btn.sm.danger', { 'data-token-revoke': t.id, 'aria-label': `Revoke token ${t.name}` }, h('span', { text: 'Revoke' })))));
-  const show = (token) => {
-    const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
-    copy.onclick = () => copyText(token);
-    secret.replaceChildren(h('label', { for: 'new-token', text: 'New token (shown once)' }), h('div.provider-actions.token-reveal-row',
-      fieldInput({ id: 'new-token', value: token, readOnly: true, 'aria-label': 'New API token' }), copy));
-    secret.hidden = false;
-  };
   create.onclick = async () => {
     const res = await runAndReload('/api/tokens', { name: name.value.trim(), role: role.value }, 'POST',
       'Token created.', 'Could not create token.', load);
-    if (res?.token) {
-      name.value = '';
-      show(res.token);
-    }
+    if (!res?.token) return;
+    name.value = '';
+    const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
+    copy.onclick = () => copyText(res.token);
+    secret.replaceChildren(h('label', { for: 'new-token', text: 'New token (shown once)' }), h('div.provider-actions.token-reveal-row',
+      fieldInput({ id: 'new-token', value: res.token, readOnly: true, 'aria-label': 'New API token' }), copy));
+    secret.hidden = false;
   };
   list.addEventListener('click', (e) => {
     const button = e.target.closest('[data-token-revoke]');
@@ -556,13 +519,10 @@ export function renderAdmin() {
   const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics']];
   const panel = (key, ...body) => tabPanel(key, S.adminTab, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
-    h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
-      h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': 'admin-back' }, icon('arrowLeft'), h('span', { text: 'Back' })), h('div.thread-head-main',
-        h('div.thread-head-top', h('h1.thread-title', { text: 'Admin' })),
-        h('div.det-meta', 'admin / ', repoLink(S.data?.repo || S.settings.repo, S.data?.code, 'det-meta-item det-meta-link'),
-          h('span.sep', { text: '·' }), h('span', { text: 'Changes apply to new runs.' }))),
+    adminHeader('Admin', S.data?.repo || S.settings.repo, 'Changes apply to new runs.',
       h('div.thread-actions.admin-actions',
-        h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true }, icon('check'), h('span.js-save-label', { text: 'Save changes' }))))),
+        h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
+          icon('check'), h('span.js-save-label', { text: 'Save changes' }))), 'admin-back'),
     h('div.admin-tabs-wrap', h('div.tab-bar.admin-tabbar', { role: 'tablist', 'aria-label': 'Admin sections' },
       ...tabDefs.map(([key, label]) => tabButton({ key, label }, S.adminTab, ADMIN_TABS)))),
     h('div.discard-bar', { role: 'alertdialog', 'aria-label': 'Discard changes', hidden: true },
@@ -643,12 +603,8 @@ async function onSaveSettings(e) {
   if (saveBtn) saveBtn.disabled = false;
   if (label) label.textContent = 'Save changes';
   if (res?.ok) {
-    await loadSettings();
-    renderAdmin();
-    setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
-    setSr('Settings saved.');
-    showToast('Settings saved.');
-    return;
+    await loadSettings(); renderAdmin(); setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
+    setSr('Settings saved.'); return showToast('Settings saved.');
   }
   const entries = Object.entries(res?.fields || {});
   for (const [name, msg] of entries) {

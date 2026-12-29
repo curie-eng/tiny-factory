@@ -15,11 +15,7 @@ const quickHintText = () => (/Mac|iPhone|iPad|iPod/i.test((navigator.platform ||
 const quickInputEl = () => $('#quick-input');
 export const quickDialog = () => $('#quick');
 function parseGithubRef(input) {
-  const raw = String(input || '').trim();
-  const looksGh = /github\.com\//i.test(raw)
-    || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull|pulls)\/\d+/i.test(raw);
-  if (!raw || !looksGh) return null;
-  const m = raw.replace(/^https?:\/\//i, '').replace(/^www\./i, '')
+  const m = String(input || '').trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '')
     .match(/^github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull|pulls)\/(\d+)(?:[/?#].*)?$/i);
   return m ? { repo: m[1], kind: m[2].toLowerCase() === 'issues' ? 'issue' : 'pull', number: Number(m[3]) } : null;
 }
@@ -50,18 +46,13 @@ function quickCommandsList() {
 
 export const ticketRef = t => t.identifier || '#' + t.number;
 export const trackerName = (t) => (!t.identifier ? 'GitHub' : /atlassian\.net|\/browse\//i.test(t.ticket_url || '') ? 'Jira' : 'Linear');
-
 function computeQuickItems() {
-  const q = S.quick.query.trim();
-  const all = S.data ? S.data.tickets : [];
-  const tItem = (ticket, exact, prMatch = false) => ({
-    kind: 'ticket', id: 't-' + ticket.number, label: ticket.title || '(untitled)', ticket, exact, prMatch
-  });
+  const q = S.quick.query.trim(), all = S.data ? S.data.tickets : [];
+  const tItem = (ticket, exact, prMatch = false) => ({ kind: 'ticket', id: 't-' + ticket.number, label: ticket.title || '(untitled)', ticket, exact, prMatch });
   if (!q) {
     const seen = new Set(), list = [];
-    for (const g of GROUPS) for (const t of (g === 'done' ? groupRows(all, g).slice(0, 10) : groupRows(all, g))) {
+    for (const g of GROUPS) for (const t of (g === 'done' ? groupRows(all, g).slice(0, 10) : groupRows(all, g)))
       if (!seen.has(t.number)) { seen.add(t.number); list.push(tItem(t)); }
-    }
     return [...list, ...quickCommandsList()];
   }
   const ref = parseGithubRef(q);
@@ -71,167 +62,123 @@ function computeQuickItems() {
     const find = (k) => all.find((t) => Number(t[k]) === ref.number);
     const ticket = ref.kind === 'pull' ? (find('pr_number') || find('number')) : (find('number') || find('pr_number'));
     if (ticket) return [tItem(ticket, true, Number(ticket.number) !== ref.number && Number(ticket.pr_number) === ref.number)];
-    const url = `https://github.com/${repo}/${ref.kind === 'pull' ? 'pull' : 'issues'}/${ref.number}`;
-    return [{ kind: 'missing', id: 'missing-' + ref.number, label: `#${ref.number} isn't in the factory. Open on GitHub`, url }];
+    return [{ kind: 'missing', id: 'missing-' + ref.number, label: `#${ref.number} isn't in the factory. Open on GitHub`,
+      url: `https://github.com/${repo}/${ref.kind === 'pull' ? 'pull' : 'issues'}/${ref.number}` }];
   }
   const numMatch = q.match(/^#?(\d+)$/);
   if (numMatch) {
     const num = Number(numMatch[1]);
-    const exact = [
-      ...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, true)),
-      ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, true, true))
-    ];
+    const exact = [...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, true)),
+      ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, true, true))];
     if (exact.length) return exact;
   }
   const needle = q.toLowerCase();
   const tickets = all.map((t) => {
     const pr = Number(t.pr_number) > 0 ? '#' + t.pr_number : '';
-    const titleHit = (t.title || '').toLowerCase().includes(needle);
-    const refHit = ticketRef(t).toLowerCase().includes(needle);
+    const titleHit = (t.title || '').toLowerCase().includes(needle), refHit = ticketRef(t).toLowerCase().includes(needle);
     const prHit = !!pr && pr.includes(needle);
     return (titleHit || refHit || prHit) && tItem(t, false, prHit && !titleHit && !refHit);
   }).filter(Boolean);
-  const commands = quickCommandsList().filter((c) => c.label.toLowerCase().includes(needle));
-  return [...tickets, ...commands];
+  return [...tickets, ...quickCommandsList().filter((c) => c.label.toLowerCase().includes(needle))];
 }
 
 function quickItemContent(it) {
   if (it.kind === 'ticket') {
-    const numBase = ticketRef(it.ticket);
-    const pr = Number(it.ticket.pr_number);
-    const numText = it.prMatch && pr > 0 ? `${numBase} · PR #${pr}` : numBase;
-    return [
-      statusIcon(it.ticket, false),
-      h('span.quick-item-title', { text: it.ticket.title || '(untitled)' }),
-      h('span.quick-item-num', { text: numText })
-    ];
+    const numBase = ticketRef(it.ticket), pr = Number(it.ticket.pr_number);
+    return [statusIcon(it.ticket, false), h('span.quick-item-title', { text: it.ticket.title || '(untitled)' }),
+      h('span.quick-item-num', { text: it.prMatch && pr > 0 ? `${numBase} · PR #${pr}` : numBase })];
   }
   const ico = it.kind === 'missing' ? 'external' : it.kind === 'notice' ? 'x' : (it.icon || 'arrowRight');
   return [h('span.quick-item-ico', icon(ico, 16)), h('span.quick-item-title', { text: it.label })];
 }
-
 function setQuickActive(idx) {
   const list = $('#quick-list');
   if (!list) return;
   S.quick.active = idx;
   $$('.quick-item', list).forEach((el, i) => {
-    el.classList.toggle('is-active', i === idx);
-    el.setAttribute('aria-selected', String(i === idx));
+    el.classList.toggle('is-active', i === idx); el.setAttribute('aria-selected', String(i === idx));
   });
   quickInputEl()?.setAttribute('aria-activedescendant', 'quick-opt-' + idx);
   $('.quick-item.is-active', list)?.scrollIntoView({ block: 'nearest' });
 }
-
 export function renderQuick() {
-  const input = quickInputEl();
-  const list = $('#quick-list');
+  const input = quickInputEl(), list = $('#quick-list');
   if (!input || !list) return;
-  const items = computeQuickItems();
-  S.quick.items = items;
+  const items = S.quick.items = computeQuickItems();
   S.quick.active = Math.max(0, Math.min(S.quick.active, Math.max(0, items.length - 1)));
   if (!items.length) {
     list.replaceChildren(h('div.quick-empty', { text: 'No matches' }));
     return input.removeAttribute('aria-activedescendant');
   }
-  const frag = document.createDocumentFragment();
-  items.forEach((it, idx) => {
-    const opt = h('div.quick-item', {
-      class: [it.exact && 'is-exact', it.kind === 'notice' && 'is-notice'],
-      id: 'quick-opt-' + idx, role: 'option', 'data-quick-index': String(idx)
-    }, ...quickItemContent(it));
+  list.replaceChildren(...items.map((it, idx) => {
+    const opt = h('div.quick-item', { class: [it.exact && 'is-exact', it.kind === 'notice' && 'is-notice'],
+      id: 'quick-opt-' + idx, role: 'option', 'data-quick-index': String(idx) }, ...quickItemContent(it));
     opt.addEventListener('mousedown', (e) => e.preventDefault());
     opt.addEventListener('click', () => chooseQuick(idx));
-    frag.appendChild(opt);
-  });
-  list.replaceChildren(frag);
+    return opt;
+  }));
   setQuickActive(S.quick.active);
 }
-
 async function chooseQuick(idx) {
   if (!S.data) {
-    if (!await loadState({ initial: true }) || !S.data) return;
-    if (!quickDialog().open) return;
-    renderQuick();
-    idx = S.quick.active;
+    if (!await loadState({ initial: true }) || !S.data || !quickDialog().open) return;
+    renderQuick(); idx = S.quick.active;
   }
   const it = S.quick.items[idx];
   if (!it || it.kind === 'notice') return;
   quickDialog().close();
-  if (it.kind === 'missing') {
-    try { open(it.url, '_blank', 'noopener,noreferrer'); } catch {}
-  } else if (it.kind === 'ticket') {
+  if (it.kind === 'missing') { try { open(it.url, '_blank', 'noopener,noreferrer'); } catch {} }
+  else if (it.kind === 'ticket') {
     if (S.route !== 'inbox') { S.route = 'inbox'; $('.main-pane')?.classList.remove('is-admin'); updateNav(); }
     openTicket(it.ticket.number, true);
-  } else { it.run?.();
-  }
+  } else it.run?.();
 }
-
 export function handleQuickKey(e) {
   const mod = e.ctrlKey || e.metaKey, n = S.quick.items.length;
   const down = e.key === 'ArrowDown' || (mod && !e.altKey && (e.key === 'n' || e.key === 'N'));
   const up = e.key === 'ArrowUp' || (mod && !e.altKey && (e.key === 'p' || e.key === 'P'));
-  if (down || up) {
-    e.preventDefault();
-    if (n) setQuickActive((S.quick.active + (down ? 1 : n - 1)) % n);
-  } else if (e.key === 'Enter') {
-    e.preventDefault();
-    chooseQuick(S.quick.active);
-  }
+  if (down || up) { e.preventDefault(); if (n) setQuickActive((S.quick.active + (down ? 1 : n - 1)) % n); }
+  else if (e.key === 'Enter') { e.preventDefault(); chooseQuick(S.quick.active); }
 }
-
 export function openQuick() {
   if (quickDialog().open) return;
   Object.assign(S.quick, { query: '', active: 0, items: [] });
-  const input = quickInputEl();
-  input.value = '';
-  input.placeholder = 'Jump to a ticket or command';
-  quickDialog().showModal();
-  renderQuick();
+  Object.assign(quickInputEl(), { value: '', placeholder: 'Jump to a ticket or command' });
+  quickDialog().showModal(); renderQuick();
 }
 
 export function initQuickUI() {
   $$('[data-quick-hint]').forEach((el) => { el.textContent = quickHintText(); });
-  $('[data-quick-open]')?.addEventListener('click', (e) => {
-    e.preventDefault();
-    S.route === 'admin' ? requestLeaveAdmin() : openQuick();
-  });
+  $('[data-quick-open]')?.addEventListener('click', (e) => { e.preventDefault(); S.route === 'admin' ? requestLeaveAdmin() : openQuick(); });
   quickDialog().onclick = (e) => { if (e.target === quickDialog) quickDialog().close(); };
   quickInputEl()?.addEventListener('input', (e) => { S.quick.query = e.target.value; S.quick.active = 0; renderQuick(); });
 }
-
 /* ---------- shell and persistence ---------- */
-
 export const loadShelfState = () => SHELF_KEYS.forEach(([p, k]) => { S.shelves[p] = storeGet(k) !== '0'; });
 export const saveShelfState = () => SHELF_KEYS.forEach(([p, k]) => storeSet(k, S.shelves[p] ? '1' : '0'));
-
 export function openConfig() {
   if (location.pathname !== '/config') history.pushState({}, '', '/config');
   S.detailOpen = false; syncConfigButton(); renderConfig();
   if (!S.config) loadConfig().then(() => { if (location.pathname === '/config') renderConfig(); });
 }
-
 function syncConfigButton() {
-  const b = $('[data-config-open]'); if (!b) return;
+  const b = $('[data-config-open]');
+  if (!b) return;
   b.hidden = !S.data || S.data.role === 'admin';
   const on = location.pathname === '/config';
   b.classList.toggle('is-on', on); on ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
 }
-
 export function initShellUI() {
-  for (const [sel, name] of [['[data-icon-admin]', 'sliders'], ['[data-icon-search]', 'search'], ['[data-icon-logout]', 'logout']]) {
+  for (const [sel, name] of [['[data-icon-admin]', 'sliders'], ['[data-icon-search]', 'search'], ['[data-icon-logout]', 'logout']])
     $(sel)?.replaceChildren(icon(name, 16));
-  }
   const adminBtn = $('[data-go="admin"]');
   if (adminBtn && !$('[data-config-open]')) {
-    const cfgBtn = btn('button.side-icon-btn', { 'data-config-open': '', title: 'Config', 'aria-label': 'Config', hidden: true },
-      icon('sliders', 16));
+    const cfgBtn = btn('button.side-icon-btn', { 'data-config-open': '', title: 'Config', 'aria-label': 'Config', hidden: true }, icon('sliders', 16));
     cfgBtn.addEventListener('click', (e) => { e.preventDefault(); openConfig(); });
     adminBtn.after(cfgBtn);
   }
   const sideMain = $('#side-main');
-  sideMain?.addEventListener('scroll', () => {
-    if (sideMain.offsetParent !== null) S.listScroll = sideMain.scrollTop;
-  }, { passive: true });
+  sideMain?.addEventListener('scroll', () => { if (sideMain.offsetParent !== null) S.listScroll = sideMain.scrollTop; }, { passive: true });
 }
 
 /* ---------- inbox rendering ---------- */
@@ -339,11 +286,10 @@ export function renderInbox(opts = {}) {
   const sideShelves = $('#side-shelves');
   if (sideShelves) {
     const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
-    const defs = [['review', 'Ready for Review', S.shelves.review], ['ci', 'Waiting on CI', S.shelves.ci],
-      ['queued', 'Queued', S.shelves.queued], ['working', 'Working', S.shelves.working], ['done', 'Done', S.shelves.done]];
-    replaceKeeping(sideShelves, ...defs.map(([key, label, open]) => {
+    const labels = { review: 'Ready for Review', ci: 'Waiting on CI', queued: 'Queued', working: 'Working', done: 'Done' };
+    replaceKeeping(sideShelves, ...Object.entries(labels).map(([key, label]) => {
       const rows = groupRows(all, key);
-      if (!rows.length) open = S.emptyOpen.has(key);
+      const open = rows.length ? S.shelves[key] : S.emptyOpen.has(key);
       const pinned = !open && !!cur && rows.some((t) => t.number === cur.number);
       return h('section.shelf', { class: [open && 'is-open', pinned && 'is-pinned'], 'data-shelf': key },
         btn('button.shelf-head', { 'data-shelf-toggle': key, 'aria-expanded': String(open), 'data-focus': 'shelf-' + key },
@@ -370,14 +316,17 @@ export function renderInbox(opts = {}) {
   const detPane = h('section.detail-pane', { 'data-key': 'detail', 'aria-label': 'Ticket detail', tabindex: '-1' });
   if (sel) {
     const tabs = buildDetailTabs(sel), keys = tabs.map((x) => x.key);
+    const fallback = keys.includes(S.tabSelected) ? S.tabSelected : 'chat';
     if (S.tabTicket !== sel.number) {
       S.tabTicket = sel.number;
-      S.currentTab = (sel.status === 'question' || sel.status === 'running') ? 'chat' : (keys.includes(S.tabSelected) ? S.tabSelected : 'chat');
-    } else if (!keys.includes(S.currentTab)) S.currentTab = keys.includes(S.tabSelected) ? S.tabSelected : 'chat';
+      S.currentTab = (sel.status === 'question' || sel.status === 'running') ? 'chat' : fallback;
+    } else if (!keys.includes(S.currentTab)) S.currentTab = fallback;
     const activeKey = S.currentTab || 'chat';
     view.append(buildThreadHeader(sel), buildTracker(sel), h('div.thread-tabbar-wrap', { 'data-key': 'tabbar' },
-      h('div.tab-bar', { role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' }, ...tabs.map((tab) => tabButton(tab, activeKey, TICKET_TABS)))));
-    detPane.append(...tabs.map((tab) => tabPanel(tab.key, activeKey, TICKET_TABS, tab.key === 'chat' ? 'chat-panel' : 'tab-panel-body', tab.body())));
+      h('div.tab-bar', { role: 'tablist', 'aria-label': 'Ticket details', 'data-key': 'tabbar-inner' },
+        ...tabs.map((tab) => tabButton(tab, activeKey, TICKET_TABS)))));
+    detPane.append(...tabs.map((tab) => tabPanel(tab.key, activeKey, TICKET_TABS,
+      tab.key === 'chat' ? 'chat-panel' : 'tab-panel-body', tab.body())));
   } else if (S.missingTicket !== null) {
     detPane.appendChild(h('div.detail',
       h('a.back', { href: '/', 'data-focus': 'back-btn' }, icon('arrowLeft'), h('span', { text: 'Inbox' })),

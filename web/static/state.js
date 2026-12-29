@@ -60,6 +60,8 @@ const CI_LABELS = {
 };
 const MOBILE_MQ = '(max-width: 859px)';
 
+const blankOutput = (ticket, finished) => ({ ticket, lines: [], seen: new Set(), lastSeq: 0, autoFollow: true,
+  scrollTop: 0, finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false });
 export const S = {
   data: null, settings: null, route: 'inbox', selected: null, missingTicket: null,
   detailOpen: false, pending: new Map(), pausePending: false, saving: false,
@@ -83,8 +85,7 @@ export const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel
 export const storeGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 export const storeSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
 const storeJson = (k) => {
-  try { const v = JSON.parse(storeGet(k) || 'null'); return v && typeof v === 'object' ? v : {}; }
-  catch { return {}; }
+  try { const v = JSON.parse(storeGet(k) || 'null'); return v && typeof v === 'object' ? v : {}; } catch { return {}; }
 };
 const storeSetJson = (k, v) => storeSet(k, JSON.stringify(v || {}));
 export const isMobile = () => matchMedia(MOBILE_MQ).matches;
@@ -95,12 +96,9 @@ export const sameText = (a, b) => { const x = normText(a), y = normText(b); retu
 export const stripAnsi = (s) => String(s ?? '').replace( /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]/g, '' );
 export const workKey = (n, run) => `${n}:${run}`;
 export const refreshInbox = () => { if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true }); };
-function showInbox(opts = {}) {
-  if (S.data) renderInbox({ preserve: true, ...opts });
-}
+const showInbox = (opts = {}) => S.data && renderInbox({ preserve: true, ...opts });
 export const setMineOnly = (on) => {
-  S.mineOnly = !!on;
-  storeSet(KEYS.mine, S.mineOnly ? '1' : '0');
+  storeSet(KEYS.mine, (S.mineOnly = !!on) ? '1' : '0');
   renderInbox({ preserve: true });
 };
 export const chatAtBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 40;
@@ -141,18 +139,16 @@ export function replaceKeeping(el, ...kids) {
 export function h(spec, ...args) {
   const [tag, ...cls] = spec.split('.');
   const el = document.createElement(tag);
-  const hasAttrs = args[0] && typeof args[0] === 'object' && args[0].constructor === Object;
-  const attrs = hasAttrs ? args.shift() : null;
+  const attrs = args[0]?.constructor === Object ? args.shift() : null;
   const names = [...cls];
-  if (attrs) {
-    for (const [k, v] of Object.entries(attrs)) {
-      if (v == null || v === false) continue;
-      if (k === 'class') names.push(...(Array.isArray(v) ? v : [v]).filter(Boolean).flatMap((x) => String(x).trim().split(/\s+/)).filter(Boolean));
-      else if (k === 'text') el.textContent = v;
-      else if (k === 'html') el.innerHTML = v;
-      else if (k === 'dataset') Object.assign(el.dataset, v);
-      else el.setAttribute(k, v === true ? '' : String(v));
-    }
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === 'class') names.push(...(Array.isArray(v) ? v : [v]).filter(Boolean)
+      .flatMap((x) => String(x).trim().split(/\s+/)).filter(Boolean));
+    else if (k === 'text') el.textContent = v;
+    else if (k === 'html') el.innerHTML = v;
+    else if (k === 'dataset') Object.assign(el.dataset, v);
+    else el.setAttribute(k, v === true ? '' : String(v));
   }
   if (names.length) el.className = names.join(' ');
   appendKids(el, args);
@@ -210,19 +206,17 @@ export const setSr = (text) => {
   if (el) { el.textContent = ''; setTimeout(() => { el.textContent = text; }, 40); }
 };
 export const setAlert = (text) => { const el = $('#sr-alert'); if (el) el.textContent = text || ''; };
-function flashShow(el, text, ms, key, kind = 'info') {
-  if (!el) return;
-  ($('.toast-text', el) || el).textContent = text;
-  if (el.id === 'toast') {
-    el.classList.toggle('error', kind === 'error');
-    if (kind === 'error') setAlert(text);
-  }
-  el.hidden = false;
-  clearTimeout(S[key]);
-  S[key] = setTimeout(() => { el.hidden = true; }, ms);
-}
 const hideToast = () => { const el = $('#toast'); if (el) el.hidden = true; clearTimeout(S.toastTimer); };
-export const showToast = (msg, kind = 'info') => flashShow($('#toast'), msg, kind === 'error' ? 8000 : 4000, 'toastTimer', kind);
+export function showToast(msg, kind = 'info') {
+  const el = $('#toast');
+  if (!el) return;
+  ($('.toast-text', el) || el).textContent = msg;
+  el.classList.toggle('error', kind === 'error');
+  if (kind === 'error') setAlert(msg);
+  el.hidden = false;
+  clearTimeout(S.toastTimer);
+  S.toastTimer = setTimeout(() => { el.hidden = true; }, kind === 'error' ? 8000 : 4000);
+}
 export const errorView = (eyebrow, heading, text, action) =>
   h('div.view.admin-view', { id: 'view' },
     h('div.admin-error', h('span.empty-k', { text: eyebrow }), h('h1', { text: heading }), h('p', { text }),
@@ -322,34 +316,24 @@ export function counts(tickets) {
   }
   return c;
 }
-
 export const currentSidebarTicket = () => (S.route === 'inbox' && S.missingTicket === null && S.selected != null ? findTicket(S.selected) : null);
 export const sidebarTicket = (t, cur) => matchesMine(t) || (cur && t.number === cur.number);
-
 export function visibleTickets() {
   if (!S.data) return [];
   const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
   return [...GROUPS.flatMap((g) => all.filter((t) => displayGroup(t) === g)), ...all.filter((t) => !GROUPS.includes(displayGroup(t)))];
 }
-function pickDefault() {
-  const all = S.data ? S.data.tickets : [];
-  return (all.find((t) => displayGroup(t) === 'needs') || all[0])?.number ?? null;
-}
+const pickDefault = () => (S.data?.tickets.find((t) => displayGroup(t) === 'needs') || S.data?.tickets[0])?.number ?? null;
 export function changeCounts(t) {
-  if (!t || t.additions == null || t.deletions == null) return null;
-  const add = Number(t.additions), del = Number(t.deletions);
-  return Number.isFinite(add) && Number.isFinite(del) ? { add, del } : null;
+  const add = Number(t?.additions), del = Number(t?.deletions);
+  return t && t.additions != null && t.deletions != null && Number.isFinite(add) && Number.isFinite(del) ? { add, del } : null;
 }
 export const buildCiMark = (state) => h('span.ci-mark', { class: 'is-' + state, 'aria-hidden': 'true' });
-const statusIconName = (status) => ({
-  pr_open: 'prOpen', waiting_ci: 'prOpen', merged: 'merged', merging: 'merged',
-  closed: 'closedPr', no_pr: 'noPr', stopped: 'stop'
-}[status] || (ICONS[status] ? status : 'question'));
-
-export function liveStatus(t) {
-  return { branch: baseBranch(), conflict: hasMergeConflict(t), merging: isMergingQueue(t),
-    fixing: isFixingCi(t) && !hasMergeConflict(t), ci: ciEffective(t) };
-}
+const STATUS_ICONS = { pr_open: 'prOpen', waiting_ci: 'prOpen', merged: 'merged', merging: 'merged',
+  closed: 'closedPr', no_pr: 'noPr', stopped: 'stop' };
+const statusIconName = (status) => STATUS_ICONS[status] || (ICONS[status] ? status : 'question');
+export const liveStatus = (t) => ({ branch: baseBranch(), conflict: hasMergeConflict(t), merging: isMergingQueue(t),
+  fixing: isFixingCi(t) && !hasMergeConflict(t), ci: ciEffective(t) });
 
 export function statusIcon(t, withHidden) {
   const st = liveStatus(t);
@@ -380,9 +364,7 @@ export function updateChrome() {
   const d = S.data;
   if (!d) return;
   const repoKey = `${d.repo || ''}\0${d.code || ''}`;
-  $$('[data-repo]').forEach((el) => {
-    if (el.dataset.repoKey !== repoKey) el.replaceWith(repoLink(d.repo, d.code, el.className));
-  });
+  $$('[data-repo]').forEach((el) => { if (el.dataset.repoKey !== repoKey) el.replaceWith(repoLink(d.repo, d.code, el.className)); });
   if (d.repo) setAttrIf($('.brand'), 'title', d.repo);
   const sideVersion = $('.side-version');
   if (sideVersion) {
@@ -409,14 +391,9 @@ export function updateChrome() {
   $$('[data-go="admin"], [data-action="pause"]').forEach((el) => { el.hidden = d.role !== 'admin'; });
   const pause = $('[data-action="pause"]');
   if (pause) {
-    setIf(pause, 'disabled', S.pausePending);
     const label = d.paused ? 'Resume' : 'Pause', state = d.paused ? 'resume' : 'pause';
-    setIf(pause, 'title', label);
-    setAttrIf(pause, 'aria-label', label);
-    if (pause.dataset.state !== state) {
-      pause.dataset.state = state;
-      pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16));
-    }
+    setIf(pause, 'disabled', S.pausePending); setIf(pause, 'title', label); setAttrIf(pause, 'aria-label', label);
+    if (pause.dataset.state !== state) { pause.dataset.state = state; pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16)); }
   }
   const lf = $('.logout-form');
   if (lf && !lf.hidden) lf.hidden = true;
@@ -454,10 +431,11 @@ function announceChange(prev, next) {
   }
 }
 
+const checkAuth = (res) => res.status === 401 && ((location.href = '/login'), true);
 export async function fetchJson(url, opts = {}) {
   const signal = opts.signal || (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined);
   const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', ...opts, ...(signal ? { signal } : {}) });
-  if (res.status === 401) { location.href = '/login'; return { status: 401, data: null, res }; }
+  if (checkAuth(res)) return { status: 401, data: null, res };
   if (res.status === 304) return { status: 304, data: null, res };
   if (!res.ok) throw new Error('Server answered ' + res.status);
   return { status: res.status, data: await res.json(), res };
@@ -477,8 +455,7 @@ export async function loadState(opts = {}) {
     if (!opts.force && S.actionGen !== gen) return true;
     const etag = res.headers.get('ETag');
     if (etag) S.etag = etag;
-    const prev = S.data;
-    const prevSel = prev && S.selected != null ? prev.tickets.find((x) => x.number === S.selected) : null;
+    const prev = S.data, prevSel = prev && S.selected != null ? prev.tickets.find((x) => x.number === S.selected) : null;
     S.data = json;
     if (quickDialog().open) renderQuick();
     const nowSel = S.selected != null ? findTicket(S.selected) : null;
@@ -502,30 +479,25 @@ export async function postAction(url, params, method = 'POST') {
     const body = params || new URLSearchParams();
     if (!body.has('csrf')) body.set('csrf', S.data?.csrf || '');
     const res = await fetch(url, { method, body, credentials: 'same-origin', headers: { Accept: 'application/json' } });
-  if (res.status === 401) { location.href = '/login'; return { ok: false, error: 'Your session ended. Sign in again.' }; }
+    if (checkAuth(res)) return { ok: false, error: 'Your session ended. Sign in again.' };
     const json = await res.json().catch(() => null);
     return (json && typeof json.ok === 'boolean') ? json : { ok: false, error: 'The server sent an unreadable answer.' };
   } catch { return { ok: false, error: 'The server did not answer.' }; }
 }
 
-function blankOutput(ticket, finished) {
-  return { ticket, lines: [], seen: new Set(), lastSeq: 0, autoFollow: true, scrollTop: 0,
-    finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false };
-}
 export function ensureOutputState(t) {
   const n = (t && S.route === 'inbox' && (!isMobile() || S.detailOpen)) ? t.number : null;
   if (S.output.ticket !== n || (n && S.output.run !== t.run)) {
-    S.output = blankOutput(n, n ? !isActiveTicket(t) : true);
-    S.output.run = t?.run;
+    S.output = blankOutput(n, n ? !isActiveTicket(t) : true); S.output.run = t?.run;
   } else if (t && S.output.finished !== !isActiveTicket(t)) {
     const done = !isActiveTicket(t);
     Object.assign(S.output, { finished: done, finishedFetched: false, streamState: done ? 'finished' : 'idle' });
   }
 }
-function schedulePoll(delay) {
+const schedulePoll = (delay) => {
   if (S.poll.timer) clearTimeout(S.poll.timer);
   S.poll.timer = document.hidden ? null : setTimeout(pollTick, delay ?? (S.poll.ticket ? 1000 : 1500));
-}
+};
 async function pollTick() {
   S.poll.timer = null;
   if (S.poll.running || document.hidden) return;
@@ -533,44 +505,33 @@ async function pollTick() {
   try {
     await loadState();
     if (S.poll.ticket && S.output.ticket === S.poll.ticket) await fetchOutput(S.poll.ticket);
-  } finally {
-    S.poll.running = false;
-    schedulePoll();
-  }
+  } finally { S.poll.running = false; schedulePoll(); }
 }
 export function syncLive() {
   const t = S.route === 'inbox' && S.output.ticket ? findTicket(S.output.ticket) : null;
-  const ticket = isActiveTicket(t) ? t.number : null;
-  const changed = S.poll.ticket !== ticket;
+  const ticket = isActiveTicket(t) ? t.number : null, changed = S.poll.ticket !== ticket;
   S.poll.ticket = ticket;
   if (ticket) {
     S.output.streamState = 'live';
     if (changed || !S.output.lastSeq) fetchOutput(ticket);
   } else if (t && !S.output.finishedFetched) {
-    S.output.finishedFetched = true;
-    S.output.streamState = 'finished';
+    Object.assign(S.output, { finishedFetched: true, streamState: 'finished' });
     fetchOutput(t.number);
   }
   if (!S.poll.running) schedulePoll();
 }
-
 function mergeOutputLines(raw) {
-  const incoming = (raw || []).map((ln) => ({
-    seq: Number(ln?.seq) || 0, at: Number(ln?.at) || 0, kind: String(ln?.kind || 'raw'),
-    run: Number(ln?.run) || 0, text: String(ln?.text ?? '')
-  })).sort((a, b) => a.seq - b.seq);
   let changed = false;
   S.output.seen ||= new Set();
-  for (const ln of incoming) {
-    if (!ln.seq) ln.seq = S.output.lastSeq + 1;
-    if (S.output.seen.has(ln.seq)) continue;
-    S.output.seen.add(ln.seq);
-    S.output.lines.push(ln);
-    if (ln.seq > S.output.lastSeq) S.output.lastSeq = ln.seq;
+  for (const r of (raw || []).map((ln) => ({ seq: Number(ln?.seq) || 0, at: Number(ln?.at) || 0,
+    kind: String(ln?.kind || 'raw'), run: Number(ln?.run) || 0, text: String(ln?.text ?? '') })).sort((a, b) => a.seq - b.seq)) {
+    const seq = r.seq || S.output.lastSeq + 1;
+    if (S.output.seen.has(seq)) continue;
+    S.output.seen.add(seq); S.output.lines.push({ ...r, seq });
+    if (seq > S.output.lastSeq) S.output.lastSeq = seq;
     changed = true;
   }
-  if (changed) S.output.lines.sort((a, b) => a.seq - b.seq);
-  if (changed && !S.output.autoFollow) S.output.newSincePause = true;
+  if (changed) { S.output.lines.sort((a, b) => a.seq - b.seq); if (!S.output.autoFollow) S.output.newSincePause = true; }
   return changed;
 }
 
@@ -602,19 +563,15 @@ async function fetchOutput(n) {
 export const TICKET_TABS = { tab: 'data-tab', panel: 'data-tab-panel', tabId: 'tab-', panelId: 'panel-', keyed: true };
 export const ADMIN_TABS = { tab: 'data-admin-tab', panel: 'data-admin-panel', tabId: 'admin-tab-', panelId: 'admin-panel-', keyed: false };
 const TAB_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
-
 export function tabButton(tab, active, cfg) {
   const id = cfg.tabId + tab.key, on = tab.key === active;
   return btn('button.tab-btn', { role: 'tab', id, 'aria-controls': cfg.panelId + tab.key, 'aria-selected': String(on),
     tabindex: on ? '0' : '-1', [cfg.tab]: tab.key, 'data-key': cfg.keyed ? id : null, 'data-focus': id },
   h('span', { text: tab.label }), tab.mark);
 }
-
-export function tabPanel(key, active, cfg, cls, body) {
-  return h('div', { class: cls, role: 'tabpanel', id: cfg.panelId + key, 'aria-labelledby': cfg.tabId + key,
+export const tabPanel = (key, active, cfg, cls, body) =>
+  h('div', { class: cls, role: 'tabpanel', id: cfg.panelId + key, 'aria-labelledby': cfg.tabId + key,
     [cfg.panel]: key, 'data-key': cfg.keyed ? cfg.panelId + key : null, hidden: key !== active }, ...body);
-}
-
 export function syncTabSet(tabs, panels, key, cfg, focus) {
   for (const tab of tabs) {
     const on = tab.getAttribute(cfg.tab) === key;
@@ -651,9 +608,10 @@ function selectRouteTicket(ticket) {
   else if (!findTicket(S.selected)) S.selected = pickDefault();
 }
 
+const applyRoute = (route, opts = {}) => Object.assign(S, { route, detailOpen: false, ...opts });
 function resetInboxRoute(push) {
   if (push && (S.route !== 'inbox' || location.pathname !== '/')) history.pushState({}, '', '/');
-  Object.assign(S, { route: 'inbox', detailOpen: false, canGoBack: false, selected: null, missingTicket: null });
+  applyRoute('inbox', { canGoBack: false, selected: null, missingTicket: null });
 }
 
 export function openTicket(n, push) {
@@ -670,15 +628,12 @@ export function openTicket(n, push) {
 
 function goBackToList() {
   if (S.canGoBack) return history.back();
-  resetInboxRoute(true);
-  showInbox();
-  setSr('Back to the inbox list.');
+  resetInboxRoute(true); showInbox(); setSr('Back to the inbox list.');
 }
 
 export function setFilter(f) {
   if (S.route !== 'inbox' || S.detailOpen || location.pathname !== '/') {
-    $('.main-pane')?.classList.remove('is-admin');
-    resetInboxRoute(true);
+    $('.main-pane')?.classList.remove('is-admin'); resetInboxRoute(true);
   }
   S.missingTicket = null;
   if (f in S.shelves) { S.shelves[f] = true; saveShelfState(); }
@@ -694,11 +649,9 @@ export function navigateInbox() {
 export async function navigateAdmin() {
   if (S.route === 'admin' && location.pathname === '/admin') return;
   S.returnTicket = (S.route === 'inbox' && S.selected !== null && (S.detailOpen || !isMobile())) ? S.selected : null;
-  S.adminDirty = false;
   history.pushState({}, '', '/admin');
-  Object.assign(S, { route: 'admin', detailOpen: false });
-  scrollTo(0, 0);
-  updateNav();
+  applyRoute('admin', { adminDirty: false });
+  scrollTo(0, 0); updateNav();
   if (!S.settings) await loadSettings();
   renderAdmin();
 }
@@ -707,7 +660,7 @@ export const hideDiscardBar = () => { const bar = $('.discard-bar'); if (bar) ba
 
 function performLeaveAdmin(dest) {
   const ticket = dest?.ticket != null && findTicket(dest.ticket) ? Number(dest.ticket) : null;
-  Object.assign(S, { adminDirty: false, route: 'inbox' });
+  applyRoute('inbox', { adminDirty: false });
   hideDiscardBar();
   $('#app')?.classList.remove('view-admin');
   if (ticket !== null) {
@@ -730,13 +683,11 @@ export function requestLeaveAdmin(target) {
 function onPopState() {
   const r = parsePath();
   if (r.route === 'admin') {
-    Object.assign(S, { route: 'admin', detailOpen: false });
-    updateNav();
+    applyRoute('admin'); updateNav();
     return S.settings ? renderAdmin() : loadSettings().then(renderAdmin);
   }
-  Object.assign(S, { route: 'inbox', canGoBack: false, detailOpen: r.ticket !== null });
-  selectRouteTicket(r.ticket);
-  showInbox();
+  applyRoute('inbox', { canGoBack: false, detailOpen: r.ticket !== null });
+  selectRouteTicket(r.ticket); showInbox();
 }
 
 /* ---------- actions ---------- */
@@ -814,15 +765,13 @@ const doReopen = ticketActionFor('reopen');
 export async function doPauseToggle() {
   if (S.pausePending || !S.data) return;
   const was = !!S.data.paused;
-  S.pausePending = true;
-  updateChrome();
+  S.pausePending = true; updateChrome();
   const res = await postAction(was ? '/api/resume' : '/api/pause');
   S.pausePending = false;
   if (res?.ok) { S.data.paused = !was; setSr(S.data.paused ? 'New work paused.' : 'New work resumed.'); }
   else showToast(`Could not ${was ? 'resume' : 'pause'} new work. ${res?.error || 'The server did not answer.'}`, 'error');
   updateChrome(); renderInbox({ preserve: true });
 }
-
 async function dismissRows(nums, verb = 'Cleared') {
   if (isViewer() || !S.data) return;
   const ids = [...new Set(nums.map(Number))].filter((n) => {
@@ -834,8 +783,7 @@ async function dismissRows(nums, verb = 'Cleared') {
   renderInbox({ preserve: true });
   let failed = 0, error = '';
   for (let i = 0; i < ids.length; i += 500) {
-    const chunk = ids.slice(i, i + 500);
-    const res = await postAction('/api/dismiss', new URLSearchParams({ t: chunk.join(',') }));
+    const chunk = ids.slice(i, i + 500), res = await postAction('/api/dismiss', new URLSearchParams({ t: chunk.join(',') }));
     for (const n of chunk) {
       if (!res?.ok) { failed++; error = res?.error || 'The server did not answer.'; S.rowErrors.set(n, error); }
       S.pending.delete(n);
@@ -860,17 +808,15 @@ const ACTIONS = {
   'ack-revision': (n, t) => {
     if (!t) return;
     if (isMergeStatus(t) && mergeShaReady(t)) S.reviewed.set(t.number, t.head_sha);
-    S.mergeErrors.delete(n);
-    renderInbox({ preserve: true });
+    S.mergeErrors.delete(n); renderInbox({ preserve: true });
   },
-  close: (_, t) => t && doClose(t),
-  'close-ticket': (n) => dismissRows([n], 'Closed'),
-  dismiss: (n) => dismissRows([n]),
+  close: (_, t) => t && doClose(t), 'close-ticket': (n) => dismissRows([n], 'Closed'), dismiss: (n) => dismissRows([n]),
   'chat-latest': () => {
     const det = $('.detail-pane');
     if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; syncChatLatest(det); }
   },
-  'live-newest': () => { Object.assign(S.output, { autoFollow: true, newSincePause: false });
+  'live-newest': () => {
+    Object.assign(S.output, { autoFollow: true, newSincePause: false });
     const vp = $('.live-viewport');
     if (vp) { vp.scrollTop = vp.scrollHeight; S.output.scrollTop = vp.scrollTop; }
     updateLivePanelDom();
@@ -880,20 +826,14 @@ const ACTIONS = {
   },
   'reload-settings': async () => { await loadSettings(); renderAdmin(); }
 };
-const handleAction = (el) => {
-  const n = Number(el.dataset.ticket);
-  return ACTIONS[el.dataset.action]?.(n, findTicket(n), el);
-};
+const handleAction = (el) => ACTIONS[el.dataset.action]?.(Number(el.dataset.ticket), findTicket(Number(el.dataset.ticket)), el);
 /* ---------- events and boot ---------- */
 const isModifiedClick = (e) => e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0);
 const CLICK_ROUTES = [
-  ['.pill', (e) => { if (!S.data?.paused) return false; e.preventDefault(); doPauseToggle(); }],
-  ['[data-go]', (e, el) => {
-    if (isModifiedClick(e)) return false;
-    e.preventDefault();
-    if (el.dataset.go === 'admin') return S.route === 'admin' ? requestLeaveAdmin() : navigateAdmin();
-    return S.route === 'admin' ? requestLeaveAdmin({ ticket: S.returnTicket }) : navigateInbox();
-  }],
+  ['.pill', (e) => S.data?.paused ? (e.preventDefault(), doPauseToggle()) : false],
+  ['[data-go]', (e, el) => isModifiedClick(e) ? false : (e.preventDefault(),
+    el.dataset.go === 'admin' ? (S.route === 'admin' ? requestLeaveAdmin() : navigateAdmin())
+    : S.route === 'admin' ? requestLeaveAdmin({ ticket: S.returnTicket }) : navigateInbox())],
   ['[data-discard-cancel]', (e) => { e.preventDefault(); hideDiscardBar(); }],
   ['[data-discard-confirm]', (e) => { e.preventDefault(); performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket }); }],
   ['[data-logout]', (e) => { e.preventDefault(); $('.logout-form')?.submit(); }],
@@ -901,20 +841,13 @@ const CLICK_ROUTES = [
     e.preventDefault();
     const key = el.dataset.shelfToggle;
     if (!(key in S.shelves)) return;
-    if (el.querySelector('.shelf-count').textContent === '0') {
-      if (S.emptyOpen.has(key)) S.emptyOpen.delete(key);
-      else S.emptyOpen.add(key);
-    } else S.shelves[key] = !S.shelves[key];
-    saveShelfState();
-    renderInbox({ preserve: true });
+    if (el.querySelector('.shelf-count').textContent === '0') S.emptyOpen.has(key) ? S.emptyOpen.delete(key) : S.emptyOpen.add(key);
+    else S.shelves[key] = !S.shelves[key];
+    saveShelfState(); renderInbox({ preserve: true });
   }],
-  ['.row', (e, el) => {
-    if (isModifiedClick(e)) return false;
-    e.preventDefault();
-    return S.route === 'admin' ? requestLeaveAdmin({ ticket: Number(el.dataset.ticket) })
-      : openTicket(Number(el.dataset.ticket), true);
-  }],
-  ['.back', (e) => { if (isModifiedClick(e)) return false; e.preventDefault(); goBackToList(); }],
+  ['.row', (e, el) => isModifiedClick(e) ? false : (e.preventDefault(),
+    S.route === 'admin' ? requestLeaveAdmin({ ticket: Number(el.dataset.ticket) }) : openTicket(Number(el.dataset.ticket), true))],
+  ['.back', (e) => isModifiedClick(e) ? false : (e.preventDefault(), goBackToList())],
   ['[data-toast-close]', () => hideToast()],
   ['[data-add-person]', () => {
     const p = $('.people');
@@ -925,16 +858,16 @@ const CLICK_ROUTES = [
   ['[data-remove-person]', (_, el) => {
     const r = el.closest('.person'), p = r?.parentElement;
     r?.remove(); $('.person input', p)?.focus(); setAdminDirty(true);
-  }], ['.work-toggle', (e, el) => { e.preventDefault();
-    const line = el.closest('.work-line');
-    const n = Number(line?.dataset.ticket || 0), run = Number(line?.dataset.workRun || 0);
-    const open = el.getAttribute('aria-expanded') !== 'true';
-    S.workOpen[workKey(n, run)] = open;
-    storeSetJson(KEYS.workOpen, S.workOpen);
-    applyWorkOpen(n, run, open);
   }],
-  ['.tab-bar [role="tab"]', (e, el) => { e.preventDefault();
-    el.dataset.tab ? selectThreadTab(el.dataset.tab, false) : selectAdminTab(el.dataset.adminTab, false); }],
+  ['.work-toggle', (e, el) => {
+    e.preventDefault();
+    const line = el.closest('.work-line'), n = Number(line?.dataset.ticket || 0), run = Number(line?.dataset.workRun || 0);
+    const open = el.getAttribute('aria-expanded') !== 'true';
+    S.workOpen[workKey(n, run)] = open; storeSetJson(KEYS.workOpen, S.workOpen); applyWorkOpen(n, run, open);
+  }],
+  ['.tab-bar [role="tab"]', (e, el) => {
+    e.preventDefault(); el.dataset.tab ? selectThreadTab(el.dataset.tab, false) : selectAdminTab(el.dataset.adminTab, false);
+  }],
   ['[data-mine]', (e, el) => { e.preventDefault(); setMineOnly(el.dataset.mine === 'mine'); }],
   ['[data-action]', (_, el) => handleAction(el)]
 ];
@@ -1006,22 +939,14 @@ export async function init() {
   bindEvents();
   const r = parsePath();
   S.route = r.route;
-  if (r.route === 'admin') {
-    updateNav();
-    if (!await loadState({ initial: true })) return renderLoadError();
-    if (S.data.role !== 'admin') return navigateInbox();
-    await loadSettings();
-    return renderAdmin();
-  }
-  const ok = await loadState({ initial: true });
-  if (ok && S.data?.role === 'admin') await loadSettings();
-  if (!ok || !S.data) return !S.data && renderLoadError();
+  const initOk = await loadState({ initial: true });
+  if (!initOk || !S.data) return !S.data && renderLoadError();
+  if (S.data.role === 'admin') await loadSettings();
   const cur = parsePath();
-  if (cur.route === 'admin') return renderAdmin();
+  if (cur.route === 'admin') return S.data.role === 'admin' ? renderAdmin() : navigateInbox();
   S.detailOpen = !!cur.detail;
   selectRouteTicket(cur.ticket);
   const initTicket = S.selected != null ? findTicket(S.selected) : null;
   if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
-  renderInbox();
-  updateNav();
+  renderInbox(); updateNav();
 }
