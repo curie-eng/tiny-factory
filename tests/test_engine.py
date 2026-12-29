@@ -3070,3 +3070,423 @@ def test_intake_queue_mode_and_slack_context(system):
     # Mention inside an already-bound thread must NOT fetch thread_context again.
     a.handle_slack(dict(login="alex", channel="C1", ts="200.3", thread_ts="200.1", text="Follow up", mentioned=True))
     assert len(calls) == 1
+
+
+def test_multirepo_sync_isolation_atomic_id_and_backlog(system, tmp_path, monkeypatch, caplog):
+    (a, _), gh, jobs, pool = system
+    secs = {}
+
+    def make_sec(name, title="Secondary change", issue_no=7):
+        sec = Repo(tmp_path / name.replace("/", "_"))
+        sec.repo = name
+        sec.issues = lambda label: [dict(number=issue_no, title=title, body="B",
+                                         html_url=f"https://test/{name}/{issue_no}", label_id=1,
+                                         label_actor="alex", comments=0, user=dict(login="alex"),
+                                         created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")]
+        sec.pulls = lambda: []
+        sec.workflow = lambda: "check: test -f README.md"
+        sec.comments = lambda number: []
+        secs[name.lower()] = sec
+        return sec
+
+    a.host_for = lambda repo: (secs[repo.lower()], secs[repo.lower()], a.publisher)
+    make_sec("org/secondary", "Secondary change")
+    a.upsert_repo("org/secondary", labels=["teeny-tiny"])
+    a.sync()
+    with pool.connection() as c:
+        rows = {r["data"]["number"]: r["data"] for r in c.execute("SELECT data FROM inbox")}
+    assert 7 in rows
+    sec_n = next(n for n in rows if n != 7)
+    assert sec_n >= 100000000000
+    assert rows[7]["repo"] == gh.repo and rows[7]["issue_number"] == 7
+    assert rows[sec_n]["repo"] == "org/secondary" and rows[sec_n]["issue_number"] == 7
+    assert rows[7]["title"] == "Change" and rows[sec_n]["title"] == "Secondary change"
+
+    make_sec("org/backlog", "Backlog item", issue_no=8)
+    a.upsert_repo("org/backlog", labels=["teeny-tiny"])
+    a.import_existing = True
+    a.sync()
+    backlog_n = a.store.resolve_ticket(a.repo, "org/backlog", 8)
+    with pool.connection() as c:
+        backlog = a.store.ticket(c, backlog_n)
+    assert backlog["repo"] == "org/backlog" and backlog["issue_number"] == 8
+    assert backlog["status"] == "stopped" and "Imported existing ticket" in backlog["summary"]
+
+    make_sec("org/atomic", "Atomic item", issue_no=9)
+    a.upsert_repo("org/atomic", labels=["teeny-tiny"])
+    a.import_existing = False
+    original_reverts = a._sync_reverts
+
+    def late_boom(c):
+        raise RuntimeError("late sync failure")
+
+    monkeypatch.setattr(a, "_sync_reverts", late_boom)
+    with pytest.raises(RuntimeError, match="late sync failure"):
+        a.sync()
+    atomic_n = a.store.resolve_ticket(a.repo, "org/atomic", 9)
+    assert atomic_n >= 100000000000
+    monkeypatch.setattr(a, "_sync_reverts", original_reverts)
+    a.sync()
+    with pool.connection() as c:
+        mappings = c.execute("SELECT number FROM repo_tickets WHERE repo='org/atomic' AND issue_number=9").fetchall()
+        atomic_ticket = a.store.ticket(c, atomic_n)
+    assert [r["number"] for r in mappings] == [atomic_n]
+    assert atomic_ticket["repo"] == "org/atomic" and atomic_ticket["number"] == atomic_n
+
+    broken = make_sec("org/broken", "Broken item", issue_no=10)
+
+    def broken_workflow():
+        raise RuntimeError("secondary workflow boom")
+
+    broken.workflow = broken_workflow
+    a.upsert_repo("org/broken", labels=["teeny-tiny"])
+    with caplog.at_level("WARNING"):
+        a.sync()
+    assert any("org/broken" in r.getMessage() for r in caplog.records)
+    with pool.connection() as c:
+        assert a.store.ticket(c, 7)["repo"] == gh.repo
+    original_issues = gh.issues
+
+    def primary_boom(label):
+        raise ValueError("primary boom")
+
+    gh.issues = primary_boom
+    before = a.store.get("synced")
+    with pytest.raises(ValueError, match="primary boom"):
+        a.sync()
+    assert a.store.get("synced") == before
+    gh.issues = original_issues
+
+
+def test_multirepo_execution_routing_and_reverts(system, tmp_path):
+    (a, _), gh, jobs, pool = system
+    sec = Repo(tmp_path / "secondary")
+    sec.path.mkdir(parents=True)
+    sec.repo = "org/secondary"
+    sec.git("init", "-b", "main")
+    sec.main(**{"README.md": "original\n"})
+    sec.issues = lambda label: [dict(number=7, title="Secondary change", body="B",
+                                     html_url="https://test/sec/7", label_id=1, label_actor="alex", comments=0,
+                                     user=dict(login="alex"), created_at="2026-01-01T00:00:00Z",
+                                     updated_at="2026-01-01T00:00:00Z")]
+    sec.pulls = lambda: []
+    sec.workflow = lambda: "workflow:\n  - name: Solo\n    do: Do secondary work\ncheck: test -f README.md"
+    sec.comments = lambda number: []
+    sec.reviews = lambda number: []
+    sec.review_comments = lambda number: []
+    sec_pub = Publisher(sec)
+    a.host_for = lambda repo: (sec, sec, sec_pub)
+    a.upsert_repo("org/secondary", agent_image="worker:secondary", labels=["teeny-tiny"])
+    a.sync()
+    with pool.connection() as c:
+        rows = {r["number"]: r["data"] for r in c.execute("SELECT number, data FROM inbox")}
+    sec_n = next(n for n in rows if n != 7)
+    start_worker(a, jobs, count=4)
+    with pool.connection() as c:
+        tasks = {r["ticket"]: r["task"] for r in c.execute("SELECT ticket, task FROM jobs")}
+    assert tasks[7]["issue_number"] == 7 and "repo" not in tasks[7]
+    assert tasks[7]["worker_image"] == "worker:v1"
+    assert tasks[sec_n]["issue_number"] == 7 and tasks[sec_n]["repo"] == "org/secondary"
+    assert tasks[sec_n]["worker_image"] == "worker:secondary"
+    assert any(s.get("name") == "Solo" for s in tasks[sec_n]["steps"])
+
+    with pool.connection() as c:
+        sec_job = c.execute("SELECT id FROM jobs WHERE ticket=%s", (sec_n,)).fetchone()["id"]
+    key = (sec_job, 1)
+    assert key in jobs.started
+    gate = create_gate(pool, {}).test_client()
+    resp = gate.post("/result", json=dict(status="pr", summary="Done", files={"README.md": encode("secondary\n")}),
+                     headers={"Authorization": "Bearer " + jobs.token(*key)})
+    assert resp.status_code == 200
+    a.tick()
+    with pool.connection() as c:
+        ticket = a.store.ticket(c, sec_n)
+    assert ticket["status"] in ("pr_open", "waiting_ci")
+    assert sec.created and "Closes #7" in sec.pr_body and f"Closes #{sec_n}" not in sec.pr_body
+
+    sec.issues = lambda label: []
+    sec.pr = lambda number: dict(sec._make_pull(), state="closed", merged=True, merged_at="2026-01-01T00:00:00Z",
+                                 ci="passed", mergeable=True)
+    a.sync()
+    with pool.connection() as c:
+        assert a.store.ticket(c, sec_n)["status"] in ("closed", "merged")
+
+    cancel_n = a.store.resolve_ticket(a.repo, "org/secondary", 8)
+    with a.store.lock(cancel_n) as c:
+        a.store.save(c, dict(number=cancel_n, repo="org/secondary", issue_number=8, title="Queued secondary",
+                             body="", created_at=1, updated_at=1, status="queued", run=1, kind="work",
+                             messages=[]))
+    a.sync()
+    with pool.connection() as c:
+        cancelled = a.store.ticket(c, cancel_n)
+    assert cancelled["status"] == "stopped" and cancelled["summary"] == "Start label removed."
+
+    a.action("settings", None, {"auto_merge_level": "low"}, "alex")
+    with a.store.lock(sec_n) as c:
+        ticket = a.store.ticket(c, sec_n)
+        ticket.update(status="merged", merged_by="factory-auto", pr_number=9, head_sha="a" * 40)
+        a.save(c, ticket)
+    gh.git("commit", "--allow-empty", "-m", "Revert auto merge (#9)")
+    sec.commits = lambda stop_sha=None: []
+    with a.store.lock(-1) as c:
+        a._sync_reverts(c)
+    assert a.store.get("circuit_breaker") is None and a.settings()["auto_merge_level"] == "low"
+    sec.commits = lambda stop_sha=None: [dict(sha="deadbeef", message="Revert auto merge (#9)")]
+    with a.store.lock(-1) as c:
+        a._sync_reverts(c)
+    assert a.store.get("circuit_breaker") is not None
+    assert a.store.get("commit_high_water:org/secondary") == "deadbeef"
+    assert a.settings()["auto_merge_level"] == "shadow"
+
+
+def test_multirepo_revocation_blocks_all_paths(system):
+    from psycopg.types.json import Jsonb
+
+    (a, _), gh, jobs, pool = system
+    calls = {"host_for": 0, "comments": 0, "publish": 0, "create": 0}
+
+    class Sec:
+        repo = "org/secondary"
+        login = "sec[bot]"
+
+        def issues(self, label):
+            return []
+
+        def comments(self, number):
+            calls["comments"] += 1
+            return []
+
+        def pulls(self):
+            return []
+
+        def workflow(self):
+            return "check: true"
+
+        def create_issue(self, title, body, labels, marker):
+            calls["create"] += 1
+            return dict(number=50, title=title, body=f"{body}\n\n{marker}", html_url="https://sec/50",
+                        created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+                        user=dict(login=self.login, type="Bot"), labels=labels)
+
+        def comment(self, *args, **kwargs):
+            calls["comments"] += 1
+            return dict(id=1)
+
+    class Pub:
+        def prepare(self, *args, **kwargs):
+            calls["publish"] += 1
+            return b"", {}
+
+        def publish(self, *args, **kwargs):
+            calls["publish"] += 1
+            return {}
+
+    sec, pub = Sec(), Pub()
+
+    def host_for(repo):
+        calls["host_for"] += 1
+        return sec, sec, pub
+
+    a.host_for = host_for
+    a.upsert_repo("org/secondary", labels=["teeny-tiny"])
+    a.upsert_repo("org/locked", labels=["teeny-tiny"])
+    sec_n = a.store.resolve_ticket(a.repo, "org/secondary", 7)
+    queued_n = a.store.resolve_ticket(a.repo, "org/secondary", 8)
+    with a.store.lock(sec_n) as c:
+        a.store.save(c, dict(number=sec_n, repo="org/secondary", issue_number=7, title="Secondary", body="",
+                             created_at=1, updated_at=1, status="pr_open", run=1, pr_number=9,
+                             head_sha="a" * 40, messages=[]))
+        a.store.bind_slack_thread(c, "C1", "200.1", sec_n)
+    with a.store.lock(queued_n) as c:
+        a.store.save(c, dict(number=queued_n, repo="org/secondary", issue_number=8, title="Queued", body="",
+                             created_at=1, updated_at=1, status="queued", run=1, kind="work", messages=[]))
+    lesson = a.create_lesson({"text": "Secondary lesson", "ticket": str(sec_n)}, "alex")
+    with a.store.lock(-1) as c:
+        for key in ("synced:org/secondary", "workflow:org/secondary", "base:org/secondary",
+                    "commit_high_water:org/secondary"):
+            a.store.put(c, key, "x")
+
+    locked_n = a.store.resolve_ticket(a.repo, "org/locked", 7)
+    with a.store.lock(locked_n) as c:
+        a.store.save(c, dict(number=locked_n, repo="org/locked", issue_number=7, title="Locked", body="",
+                             created_at=1, updated_at=1, status="pr_open", run=1, pr_number=10,
+                             head_sha="b" * 40, messages=[]))
+    with a.store.lock(locked_n):
+        with pytest.raises(BlockingIOError):
+            a.delete_repo("org/locked")
+    assert a.store.repo_config("org/locked") is not None
+    assert a.delete_repo("org/locked") is True
+    assert a.store.repo_config("org/locked") is None
+
+    assert a.delete_repo("org/secondary") is True
+    assert a.store.repo_config("org/secondary") is None
+    with pool.connection() as c:
+        keys = {r["key"] for r in c.execute("SELECT key FROM meta WHERE key LIKE %s", ("%org/secondary",))}
+        queued = a.store.ticket(c, queued_n)
+    assert not keys
+    assert queued["status"] == "stopped" and queued["summary"] == "Repository removed."
+    calls["host_for"] = 0
+    calls["comments"] = calls["publish"] = calls["create"] = 0
+
+    with pytest.raises(ValueError, match="no longer registered"):
+        a.action("merge", sec_n, {"sha": "a" * 40}, "alex")
+    assert calls["host_for"] == 0
+
+    late_n = 900000000002
+    with a.store.lock(late_n) as c:
+        a.store.save(c, dict(number=late_n, repo="org/secondary", issue_number=9, title="Late", body="",
+                             created_at=1, updated_at=1, status="queued", run=1, kind="work", messages=[]))
+    a.tick()
+    with pool.connection() as c:
+        late = a.store.ticket(c, late_n)
+    assert late["status"] == "stopped" and late["summary"] == "Repository removed."
+
+    finish_n = 900000000003
+    with a.store.lock(finish_n) as c:
+        a.store.save(c, dict(number=finish_n, repo="org/secondary", issue_number=10, title="Finish", body="",
+                             created_at=1, updated_at=1, status="running", run=1, messages=[]))
+        c.execute("INSERT INTO jobs(ticket,result,task,meta,source) VALUES(%s,%s,%s,%s,%s)",
+                  (finish_n, Jsonb({"status": "pr", "summary": "Done", "files": {}}),
+                   Jsonb({"title": "Finish", "auto_ci": False}), Jsonb({}), b"src"))
+        ticket = a.store.ticket(c, finish_n)
+        job = a.store.job(c, finish_n)
+        a.finish(c, ticket, job)
+        a.save(c, ticket)
+    with pool.connection() as c:
+        finished = a.store.ticket(c, finish_n)
+    assert finished["status"] == "stopped" and finished["summary"] == "Repository removed."
+    assert calls["publish"] == 0 and calls["comments"] == 0
+
+    refresh_n = 900000000004
+    with a.store.lock(refresh_n) as c:
+        a.store.save(c, dict(number=refresh_n, repo="org/secondary", issue_number=11, title="Refresh", body="",
+                             created_at=1, updated_at=1, status="pr_open", run=1, pr_number=12,
+                             head_sha="c" * 40, messages=[]))
+    issue = dict(number=11, title="Refresh", body="", html_url="https://sec/11", comments=1,
+                 created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")
+    a.refresh(issue, None, a.settings(), False, repo="org/secondary", internal_number=refresh_n,
+              host=sec, tracker=sec)
+    assert calls["comments"] == 0 and calls["host_for"] == 0
+
+    with pytest.raises(ValueError, match="no longer registered"):
+        a.promote_lesson(lesson["id"], "alex")
+    assert calls["create"] == 0 and calls["host_for"] == 0
+
+    assert a.handle_slack(dict(login="alex", channel="C1", ts="200.2", thread_ts="200.1", text="hello")) is None
+    assert calls["comments"] == 0 and calls["host_for"] == 0
+    with pool.connection() as c:
+        assert c.execute("SELECT 1 FROM deliveries WHERE id='slack:C1:200.2'").fetchone() is not None
+
+    stop_n = 900000000005
+    with a.store.lock(stop_n) as c:
+        a.store.save(c, dict(number=stop_n, repo="org/secondary", issue_number=13, title="Stop", body="",
+                             created_at=1, updated_at=1, status="queued", run=1, kind="work", messages=[]))
+    stopped = a.action("stop", stop_n, {}, "alex")["ticket"]
+    assert stopped["status"] == "stopped" and calls["host_for"] == 0
+    merge_n = 900000000006
+    with a.store.lock(merge_n) as c:
+        a.store.save(c, dict(number=merge_n, repo="org/secondary", issue_number=14, title="Cancel", body="",
+                             created_at=1, updated_at=1, status="merging", run=1, pr_number=15,
+                             head_sha="d" * 40, approval=dict(sha="d" * 40, actor="alex", pr=15,
+                                                               base="main", at=1), messages=[]))
+    cancelled = a.action("cancel_merge", merge_n, {"sha": "d" * 40}, "alex")["ticket"]
+    assert cancelled["status"] == "waiting_ci" and calls["host_for"] == 0
+
+
+def test_multirepo_intake(system):
+    (a, _), gh, jobs, pool = system
+    sec_calls = []
+
+    class Sec:
+        login = "sec[bot]"
+
+        def create_issue(self, title, body, labels, marker):
+            sec_calls.append(labels)
+            num = 7 + len(sec_calls) - 1
+            return dict(number=num, title=title, body=f"{body}\n\n{marker}", html_url=f"https://sec/{num}",
+                        created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+                        user=dict(login=self.login, type="Bot"), labels=labels)
+
+    sec = Sec()
+    a.host_for = lambda repo: (sec, sec, a.publisher)
+    a.upsert_repo("org/secondary", labels=["sec-label"])
+    with pytest.raises(ValueError, match="valid repository"):
+        a.intake("ops", "x", "T", "B", "actor", repo=123)
+    with pytest.raises(ValueError, match="not registered"):
+        a.intake("ops", "x", "T", "B", "actor", repo="org/unknown")
+    res = a.intake("ops", "dup", "Secondary", "Body", "actor", repo="org/secondary")
+    assert res["created"] is True
+    ticket = res["ticket"]
+    assert ticket["number"] >= 100000000000 and ticket["repo"] == "org/secondary" and ticket["issue_number"] == 7
+    assert sec_calls == [["sec-label"]]
+    dup = a.intake("ops", "dup", "Secondary again", "Body", "actor", repo="org/secondary")
+    assert dup["created"] is False and dup["duplicate"] is True and len(sec_calls) == 1
+    primary_calls = []
+
+    def primary_create(title, body, labels, marker):
+        primary_calls.append(labels)
+        num = 80 + len(primary_calls)
+        return dict(number=num, title=title, body=f"{body}\n\n{marker}", html_url=f"https://test/{num}",
+                    created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+                    user=dict(login=gh.login, type="Bot"), labels=labels)
+
+    gh.create_issue = primary_create
+    prim = a.intake("ops", "dup", "Primary same id", "Body", "actor")
+    assert prim["created"] is True and prim["ticket"]["number"] == 81
+    assert prim["ticket"]["repo"] == gh.repo and prim["ticket"]["issue_number"] == 81
+    assert len(primary_calls) == 1
+    a.ticket_source = "linear"
+    with pytest.raises(ValueError, match="Secondary repository intake requires GitHub Issues."):
+        a.intake("ops", "lin-sec", "T", "B", "actor", repo="org/secondary")
+    ext_calls = []
+
+    class Ext:
+        source = "linear"
+        login = "linear[bot]"
+
+        def create_issue(self, title, body, labels, marker):
+            ext_calls.append(labels)
+            return dict(number=77, title=title, body=f"{body}\n\n{marker}", html_url="https://linear/77",
+                        created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+                        user=dict(login=self.login, type="Bot"), labels=labels)
+
+    a.external = Ext()
+    lin = a.intake("ops", "lin-primary", "Linear", "Body", "actor")
+    assert lin["created"] is True and lin["ticket"]["number"] == 77
+    assert lin["ticket"]["repo"] == gh.repo and lin["ticket"]["issue_number"] == 77
+    assert ext_calls == [["teeny-tiny"]]
+
+
+def test_multirepo_eval_rejection_and_lesson_promotion(system):
+    (a, _), gh, jobs, pool = system
+    created = []
+
+    class Sec:
+        login = "sec[bot]"
+
+        def create_issue(self, title, body, labels, marker):
+            created.append((title, labels, marker))
+            return dict(number=55, html_url="https://sec/55", title=title, body=body, labels=labels)
+
+    sec = Sec()
+    a.host_for = lambda repo: (sec, sec, a.publisher)
+    a.upsert_repo("org/secondary", labels=["sec-label"])
+    n = a.store.resolve_ticket(a.repo, "org/secondary", 7)
+    with a.store.lock(n) as c:
+        a.store.save(c, dict(number=n, repo="org/secondary", issue_number=7, title="Secondary", body="",
+                             created_at=1, updated_at=1, status="pr_open", run=1,
+                             branch=f"teeny-tiny/{n}-1", messages=[]))
+    with pytest.raises(ValueError, match="Eval cases are only supported for the primary repository."):
+        a.eval_case({"ticket": str(n)})
+    sec_lesson = a.create_lesson({"text": "Keep secondary tidy", "ticket": str(n)}, "alex")
+    assert sec_lesson["repo"] == "org/secondary"
+    prim_lesson = a.create_lesson({"text": "Keep secondary tidy"}, "alex")
+    assert prim_lesson["repo"] == gh.repo
+    with pytest.raises(ValueError, match="already queued"):
+        a.create_lesson({"text": " keep SECONDARY tidy ", "ticket": str(n)}, "alex")
+    a._append_lessons(["From secondary review"], n, "review")
+    appended = next(x for x in a.lessons() if x["text"] == "From secondary review")
+    assert appended["repo"] == "org/secondary"
+    promoted = a.promote_lesson(sec_lesson["id"], "alex")
+    assert promoted["status"] == "promoted" and promoted["issue_number"] == 55
+    assert created and created[0][1] == ["sec-label"] and "tf:lesson:" in created[0][2]

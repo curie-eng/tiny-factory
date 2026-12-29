@@ -122,7 +122,7 @@ MCP_TOOLS = {
     "lesson_action": {"action": {"type": "string", "enum": ["list", "create", "dismiss", "promote"]}},
     "create_ticket": {"source": {"type": "string"}, "external_id": {"type": "string"}, "title": {"type": "string"},
                       "body": {"type": "string"}, "labels": {"type": "array", "items": {"type": "string"}},
-                      "mode": {"type": "string", "enum": ["triage", "queue"]}},
+                      "repo": {"type": "string"}, "mode": {"type": "string", "enum": ["triage", "queue"]}},
 }
 def error(status, message, fields=None):
     return jsonify(ok=False, error=message, fields=fields or {}), status
@@ -608,8 +608,12 @@ def create_app(engine, db, config, providers=None):
         if isinstance(labels, str):
             try: labels = json.loads(labels)
             except (ValueError, RecursionError): labels = [x.strip() for x in labels.split(",") if x.strip()]
+        repo = data.get("repo")
+        if repo is not None and not isinstance(repo, str):
+            raise ValueError("Enter a valid repository.")
+        extra = {"repo": repo} if repo is not None else {}
         return engine.intake(data.get("source"), data.get("external_id"), data.get("title"),
-                             data.get("body", ""), actor, labels=labels, mode=mode)
+                             data.get("body", ""), actor, labels=labels, mode=mode, **extra)
 
     @app.post("/api/intake")
     def intake_route():

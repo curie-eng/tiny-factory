@@ -1,5 +1,5 @@
 """PostgreSQL owns cross-node exclusion and the disposable GitHub cache."""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from psycopg.types.json import Jsonb
 
 SCHEMA = """
@@ -63,6 +63,14 @@ class Store:
                 raise BlockingIOError
             yield c
 
+    @contextmanager
+    def locks(self, keys):
+        with ExitStack() as stack:
+            yield [(key, stack.enter_context(self.lock(key))) for key in sorted(set(keys))]
+
+    def delete_meta(self, c, *keys):
+        c.execute("DELETE FROM meta WHERE key = ANY(%s)", (list(keys),))
+
     def get(self, key, default=None, c=None):
         with self._conn(c) as c:
             row = c.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
@@ -125,12 +133,14 @@ class Store:
     def delete_repo(self, c, repo):
         return bool(c.execute("DELETE FROM repos WHERE lower(repo)=lower(%s) RETURNING repo", (repo,)).fetchone())
 
-    def resolve_ticket(self, c, primary_repo, repo, issue_number):
-        if repo.lower() == primary_repo.lower(): return issue_number
-        c.execute("""INSERT INTO repo_tickets(repo,issue_number,number) VALUES(lower(%s),%s,nextval('ticket_seq'))
-                   ON CONFLICT (repo,issue_number) DO NOTHING""", (repo, issue_number))
-        return c.execute("SELECT number FROM repo_tickets WHERE repo=lower(%s) AND issue_number=%s",
-                         (repo, issue_number)).fetchone()["number"]
+    def resolve_ticket(self, primary_repo, repo, issue_number, c=None):
+        if repo.lower() == primary_repo.lower():
+            return issue_number
+        with self.pool.connection() as conn:
+            conn.execute("""INSERT INTO repo_tickets(repo,issue_number,number) VALUES(lower(%s),%s,nextval('ticket_seq'))
+                       ON CONFLICT (repo,issue_number) DO NOTHING""", (repo, issue_number))
+            return conn.execute("SELECT number FROM repo_tickets WHERE repo=lower(%s) AND issue_number=%s",
+                                (repo, issue_number)).fetchone()["number"]
 
     _RUN_ORDINALS = """
         WITH runs AS (
