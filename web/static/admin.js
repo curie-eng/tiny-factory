@@ -33,6 +33,20 @@ const adminSection = (title, desc, body, cls = '', attrs = {}, extra = null) =>
   h('section.form-sec' + (cls ? '.' + cls : ''), attrs, adminSecHead(title, desc, extra), body);
 const copyText = (value) => navigator.clipboard.writeText(value)
   .then(() => showToast('Copied.'), () => window.prompt('Copy this value', value));
+async function runAndReload(url, params, method, okMsg, errMsg, reload) {
+  const res = await postAction(url, new URLSearchParams(params), method);
+  if (!res?.ok) return showToast(res?.error || errMsg, 'error');
+  showToast(okMsg);
+  await reload();
+  return res;
+}
+async function loadRows(url, key, listEl, emptyMsg, errMsg, renderRow) {
+  try {
+    const rows = (await fetchJson(url)).data?.[key] || [];
+    const nodes = renderRow(rows);
+    listEl.replaceChildren(...(nodes.length ? nodes : emptyMsg ? [h('p.hint', { text: emptyMsg })] : []));
+  } catch { listEl.textContent = errMsg; }
+}
 export let labelPickerApi = null;
 let defaultModelDraft = false;
 
@@ -129,11 +143,10 @@ function buildWorkflowSection(set) {
   section.append(list, checkRow, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
     h('div.code-box', h('pre', { text: wfText }))));
   const lessonList = h('div.lessons-list', { 'data-lesson-list': '' }, 'Loading lessons…');
-  const loadLessons = async () => {
-    try {
-      const rows = (await fetchJson('/api/lessons')).data?.lessons || [];
-      const shown = rows.filter((x) => x.status === 'pending' || x.status === 'promoted');
-      lessonList.replaceChildren(...(shown.length ? shown.map((lesson) => {
+  const loadLessons = () => loadRows('/api/lessons', 'lessons', lessonList, 'No pending lessons.',
+    'Lessons unavailable. Reload to retry.', (rows) => rows
+      .filter((x) => x.status === 'pending' || x.status === 'promoted')
+      .map((lesson) => {
         if (lesson.status === 'promoted') return h('div.lesson-row', { 'data-lesson-row': lesson.id },
           h('span.wf-step-name.lesson-text', { text: lesson.text }),
           lesson.issue_url && extLink(lesson.issue_url, 'a.text-link', { 'data-lesson-issue': lesson.id },
@@ -145,21 +158,18 @@ function buildWorkflowSection(set) {
           btn('button.btn.sm', { 'data-lesson-save': lesson.id }, h('span', { text: 'Save' })),
           btn('button.btn.sm.primary', { 'data-lesson-promote': lesson.id }, h('span', { text: 'Promote' })),
           btn('button.btn.sm.quiet', { 'data-lesson-dismiss': lesson.id }, h('span', { text: 'Dismiss' }))));
-      }) : [h('p.hint', { text: 'No pending lessons.' })]));
-    } catch { lessonList.textContent = 'Lessons unavailable. Reload to retry.'; }
-  };
+      }));
   lessonList.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
-  lessonList.addEventListener('click', async (e) => {
-    const el = e.target.closest('[data-lesson-save],[data-lesson-promote],[data-lesson-dismiss]'); if (!el) return;
+  lessonList.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-lesson-save],[data-lesson-promote],[data-lesson-dismiss]');
+    if (!el) return;
     const id = Number(el.dataset.lessonSave || el.dataset.lessonPromote || el.dataset.lessonDismiss);
     const row = el.closest('[data-lesson-row]');
-    const url = '/api/lessons/' + id + (el.dataset.lessonPromote ? '/promote' : '');
+    const promote = !!el.dataset.lessonPromote, dismiss = !!el.dataset.lessonDismiss;
     const params = el.dataset.lessonSave ? { text: $('[data-lesson-text]', row).value, target_step: $('[data-lesson-step]', row).value }
-      : el.dataset.lessonDismiss ? { status: 'dismissed' } : {};
-    const res = await postAction(url, new URLSearchParams(params), el.dataset.lessonPromote ? 'POST' : 'PATCH');
-    if (!res?.ok) return showToast(res?.error || 'Could not update lesson.', 'error');
-    showToast(el.dataset.lessonPromote ? 'Lesson promoted.' : el.dataset.lessonDismiss ? 'Lesson dismissed.' : 'Lesson saved.');
-    await loadLessons();
+      : dismiss ? { status: 'dismissed' } : {};
+    runAndReload('/api/lessons/' + id + (promote ? '/promote' : ''), params, promote ? 'POST' : 'PATCH',
+      promote ? 'Lesson promoted.' : dismiss ? 'Lesson dismissed.' : 'Lesson saved.', 'Could not update lesson.', loadLessons);
   });
   loadLessons();
   section.append(h('div.lessons-sec', { 'data-lessons': '' }, h('h3.sec-label', { text: 'Workflow lessons' }),
@@ -460,13 +470,10 @@ function buildTokensSection() {
   const create = btn('button.btn.sm.primary', { 'data-token-create': '' }, h('span', { text: 'Create token' }));
   const secret = h('div.field.wide.token-reveal', { 'data-token-secret': '', hidden: true });
   const list = h('div.tokens-list', { 'data-token-list': '' }, 'Loading tokens…');
-  const load = async () => {
-    try {
-      const rows = (await fetchJson('/api/tokens')).data?.tokens || [];
-      list.replaceChildren(...rows.map((t) => h('div.provider-row.token-row', { 'data-token-row': t.id },
-        h('strong.provider-name', h('span', { text: t.name })), h('span.token-role', { text: t.role }), btn('button.btn.sm.danger', { 'data-token-revoke': t.id, 'aria-label': `Revoke token ${t.name}` }, h('span', { text: 'Revoke' })))));
-    } catch { list.textContent = 'Tokens unavailable. Reload to retry.'; }
-  };
+  const load = () => loadRows('/api/tokens', 'tokens', list, '', 'Tokens unavailable. Reload to retry.',
+    (rows) => rows.map((t) => h('div.provider-row.token-row', { 'data-token-row': t.id },
+      h('strong.provider-name', h('span', { text: t.name })), h('span.token-role', { text: t.role }),
+      btn('button.btn.sm.danger', { 'data-token-revoke': t.id, 'aria-label': `Revoke token ${t.name}` }, h('span', { text: 'Revoke' })))));
   const show = (token) => {
     const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
     copy.onclick = () => copyText(token);
@@ -475,20 +482,17 @@ function buildTokensSection() {
     secret.hidden = false;
   };
   create.onclick = async () => {
-    const res = await postAction('/api/tokens', new URLSearchParams({ name: name.value.trim(), role: role.value }));
-    if (!res?.ok) return showToast(res?.error || 'Could not create token.', 'error');
-    name.value = '';
-    show(res.token);
-    showToast('Token created.');
-    await load();
+    const res = await runAndReload('/api/tokens', { name: name.value.trim(), role: role.value }, 'POST',
+      'Token created.', 'Could not create token.', load);
+    if (res?.token) {
+      name.value = '';
+      show(res.token);
+    }
   };
-  list.addEventListener('click', async (e) => {
+  list.addEventListener('click', (e) => {
     const button = e.target.closest('[data-token-revoke]');
-    if (!button) return;
-    const res = await postAction('/api/tokens/revoke', new URLSearchParams({ id: button.dataset.tokenRevoke }));
-    if (!res?.ok) return showToast(res?.error || 'Could not revoke token.', 'error');
-    showToast('Token revoked.');
-    await load();
+    if (button) runAndReload('/api/tokens/revoke', { id: button.dataset.tokenRevoke }, 'POST',
+      'Token revoked.', 'Could not revoke token.', load);
   });
   const section = adminSection('API tokens', 'Create an API token for scripts and the MCP endpoint. Copy it when shown; it is never shown again.',
     [h('div.form-grid', h('div.field', h('label', { for: 'token-name', text: 'Token name' }), name), h('div.field', h('label', { for: 'token-role', text: 'Role' }), role)),

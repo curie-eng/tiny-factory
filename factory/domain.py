@@ -57,14 +57,11 @@ def _redact(match):
 def scrub_secrets(value, secrets, *, reject_null=False):
     if isinstance(value, str):
         if reject_null:
-            if "\x00" in value:
-                raise ValueError("Null byte in string.")
+            if "\x00" in value: raise ValueError("Null byte in string.")
             value.encode()
-        for secret in secrets:
-            value = value.replace(secret, "[redacted]")
+        for secret in secrets: value = value.replace(secret, "[redacted]")
         return SECRET_RE.sub(_redact, value)
-    if isinstance(value, list):
-        return [scrub_secrets(v, secrets, reject_null=reject_null) for v in value]
+    if isinstance(value, list): return [scrub_secrets(v, secrets, reject_null=reject_null) for v in value]
     if isinstance(value, dict):
         return {scrub_secrets(k, secrets, reject_null=reject_null): scrub_secrets(v, secrets, reject_null=reject_null)
                 for k, v in value.items()}
@@ -77,17 +74,13 @@ def validate_settings(fields, repo=None):
     if "max_concurrent" in fields and not parse_pos_int(fields["max_concurrent"]):
         return "max_concurrent", "Enter a whole number of at least one."
     for key in ("check_timeout_s", "step_timeout_s"):
-        if key in fields:
-            val = parse_pos_int(fields[key])
-            if not val or val > 86400:
-                return key, "Enter a whole number from 1 to 86400 seconds."
+        if key in fields and not (0 < (parse_pos_int(fields[key]) or 0) <= 86400):
+            return key, "Enter a whole number from 1 to 86400 seconds."
     if "spend_limit_usd" in fields:
         try:
             limit = float(fields["spend_limit_usd"])
-            if not (math.isfinite(limit) and limit > 0):
-                raise ValueError
-        except (TypeError, ValueError):
-            return "spend_limit_usd", "Enter an amount above zero."
+            if not (math.isfinite(limit) and limit > 0): raise ValueError
+        except (TypeError, ValueError): return "spend_limit_usd", "Enter an amount above zero."
     return None
 
 
@@ -233,15 +226,13 @@ def member_user(users, member_id, fallback, bot=False, bot_login="", extra=None)
 
 
 def dedupe_comment(comments, body, marker, author, bot_only=False):
-    if not marker or not marker.strip():
-        raise ValueError("Missing comment marker.")
+    if not marker or not marker.strip(): raise ValueError("Missing comment marker.")
     author = author() if callable(author) else author
     comments = comments() if callable(comments) else comments
     for comment in comments:
         user = comment.get("user") or {}
         if (user.get("login", "").casefold() == author.casefold()
-                and (not bot_only or user.get("type") == "Bot")
-                and marker in (comment.get("body") or "")):
+                and (not bot_only or user.get("type") == "Bot") and marker in (comment.get("body") or "")):
             return comment, body
     return None, body if marker in body else body + "\n\n" + marker
 

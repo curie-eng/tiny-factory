@@ -28,7 +28,6 @@ function quickCommandsList() {
   const admin = S.data?.role === 'admin';
   const t = S.selected != null ? findTicket(S.selected) : null;
   const prUrl = t && safeUrl(t.pr_url);
-  const openPr = () => { try { open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} };
   const canMerge = !!(t?.status === 'pr_open' && mergeShaReady(t) && reviewedSha(t) === t.head_sha
     && t.can_merge !== false && !S.pending.has(t.number));
   return [
@@ -40,7 +39,8 @@ function quickCommandsList() {
     ['cmd-clear-finished', 'Clear finished', 'checkAll', !isViewer(), clearFinished],
     ['cmd-pause', S.data?.paused ? 'Resume' : 'Pause', S.data?.paused ? 'play' : 'pause', admin, doPauseToggle],
     ['cmd-mine', S.mineOnly ? 'Show all' : 'Show mine', 'ticket', hasStartedBy(), () => setMineOnly(!S.mineOnly)],
-    ['cmd-review', t ? 'Review PR' + (t.pr_number ? ' #' + t.pr_number : '') : '', 'prOpen', !!(t?.status === 'pr_open' && prUrl), openPr],
+    ['cmd-review', t ? 'Review PR' + (t.pr_number ? ' #' + t.pr_number : '') : '', 'prOpen', !!(t?.status === 'pr_open' && prUrl),
+      () => { try { open(prUrl, '_blank', 'noopener,noreferrer'); } catch {} }],
     ['cmd-merge', 'Merge PR', 'prOpen', canMerge, () => doMerge(t)],
     ['cmd-retry', 'Retry', 'retry', !!t?.can_retry, () => doRetry(t.number)],
     ['cmd-stop', 'Stop', 'stop', !!t?.can_stop, () => doStop(t.number)]
@@ -166,14 +166,14 @@ async function chooseQuick(idx) {
 }
 
 export function handleQuickKey(e) {
-  const mod = e.ctrlKey || e.metaKey;
-  const n = S.quick.items.length;
-  if (e.key === 'ArrowDown' || (mod && !e.altKey && (e.key === 'n' || e.key === 'N'))) {
+  const mod = e.ctrlKey || e.metaKey, n = S.quick.items.length;
+  const down = e.key === 'ArrowDown' || (mod && !e.altKey && (e.key === 'n' || e.key === 'N'));
+  const up = e.key === 'ArrowUp' || (mod && !e.altKey && (e.key === 'p' || e.key === 'P'));
+  if (down || up) {
     e.preventDefault();
-    if (n) setQuickActive((S.quick.active + 1) % n);
-  } else if (e.key === 'ArrowUp' || (mod && !e.altKey && (e.key === 'p' || e.key === 'P'))) { e.preventDefault();
-    if (n) setQuickActive((S.quick.active - 1 + n) % n);
-  } else if (e.key === 'Enter') { e.preventDefault();
+    if (n) setQuickActive((S.quick.active + (down ? 1 : n - 1)) % n);
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
     chooseQuick(S.quick.active);
   }
 }

@@ -13,28 +13,22 @@ from .domain import dedupe_comment, normalize_labels
 
 
 def _id(value):
-    if type(value) is not int or value < 1:
-        raise ValueError("Expected a positive GitHub number.")
+    if type(value) is not int or value < 1: raise ValueError("Expected a positive GitHub number.")
     return value
 
 
 def _json(response):
-    try:
-        return response.json()
-    except ValueError:
-        raise RuntimeError("GitHub returned invalid JSON.") from None
+    try: return response.json()
+    except ValueError: raise RuntimeError("GitHub returned invalid JSON.") from None
 
 
 def _field(obj, key):
-    if not isinstance(obj, dict) or not obj.get(key):
-        raise RuntimeError("GitHub returned incomplete data.")
+    if not isinstance(obj, dict) or not obj.get(key): raise RuntimeError("GitHub returned incomplete data.")
     return obj[key]
 
 
 def _label_name(label):
-    if isinstance(label, dict):
-        label = label.get("name")
-    return (label or "").casefold()
+    return ((label.get("name") if isinstance(label, dict) else label) or "").casefold()
 
 
 def _issue_labels(issue):
@@ -46,112 +40,76 @@ class GitHub:
     can_reopen = True
 
     def __init__(self, repo, app_id, pem, api="https://api.github.com"):
-        if not re.fullmatch(r"[\w-]+/[\w.-]+", repo) or repo.split("/")[1] in (
-            ".",
-            "..",
-        ):
+        if not re.fullmatch(r"[\w-]+/[\w.-]+", repo) or repo.split("/")[1] in (".", ".."):
             raise ValueError("Expected an owner/repository name.")
-        self.repo = repo
-        self._root = f"/repos/{repo}"
-        self._app_id = str(app_id)
-        self._pem = pem
+        self.repo, self._root, self._app_id, self._pem = repo, f"/repos/{repo}", str(app_id), pem
         self._client = httpx.Client(base_url=api, timeout=20, follow_redirects=False)
-        self._auth_lock = Lock()
-        self._comment_lock = Lock()
-        self._login = None
-        self._token = None
-        self._expires = 0
-        self._labels = {}
+        self._auth_lock, self._comment_lock = Lock(), Lock()
+        self._login, self._token, self._expires, self._labels = None, None, 0, {}
 
     def _jwt(self):
         now = int(time.time())
-        claims = {"iat": now - 60, "exp": now + 540, "iss": self._app_id}
-        try:
-            return jwt.encode(claims, self._pem, algorithm="RS256")
-        except (jwt.PyJWTError, TypeError, ValueError):
-            raise ValueError("Invalid GitHub App signing key.") from None
+        try: return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": self._app_id}, self._pem, algorithm="RS256")
+        except (jwt.PyJWTError, TypeError, ValueError): raise ValueError("Invalid GitHub App signing key.") from None
 
     @property
     def login(self):
         with self._auth_lock:
-            if self._login is None:
-                app = _json(self._request("GET", "/app", token=self._jwt()))
-                self._login = _field(app, "slug") + "[bot]"
+            if self._login is None: self._login = _field(_json(self._request("GET", "/app", token=self._jwt())), "slug") + "[bot]"
             return self._login
 
     @property
-    def author_email(self):
-        return self.login + "@users.noreply.github.com"
+    def author_email(self): return self.login + "@users.noreply.github.com"
 
     def git_remote(self):
         default = _field(_json(self._request("GET", self._root)), "default_branch")
-        auth = "Basic " + base64.b64encode(f"x-access-token:{self._installation_token()}".encode()).decode()
-        return f"https://github.com/{self.repo}.git", auth, default
+        return f"https://github.com/{self.repo}.git", "Basic " + base64.b64encode(f"x-access-token:{self._installation_token()}".encode()).decode(), default
 
     def verify(self):
         try:
-            install = _json(self._request("GET", self._root + "/installation", token=self._jwt()))
-            permissions = install["permissions"]
+            permissions = _json(self._request("GET", self._root + "/installation", token=self._jwt()))["permissions"]
             if any(permissions.get(k) != "write" for k in ("contents", "issues", "pull_requests", "actions")):
                 raise ValueError("Grant write access to contents, issues, pull requests and Actions.")
-            if permissions.get("checks") not in ("read", "write"):
-                raise ValueError("Grant read access to checks.")
+            if permissions.get("checks") not in ("read", "write"): raise ValueError("Grant read access to checks.")
             if _json(self._request("GET", self._root))["full_name"].lower() != self.repo.lower():
                 raise ValueError("Install the app on the configured repository.")
-        finally:
-            self._client.close()
+        finally: self._client.close()
 
     def _installation_token(self):
         with self._auth_lock:
-            if time.time() < self._expires:
-                return self._token
+            if time.time() < self._expires: return self._token
             signed = self._jwt()
-            install = self._request("GET", self._root + "/installation", token=signed)
-            installation = _id(_field(_json(install), "id"))
-            path = f"/app/installations/{installation}/access_tokens"
-            data = _json(self._request("POST", path, token=signed))
+            installation = _id(_field(_json(self._request("GET", self._root + "/installation", token=signed)), "id"))
+            data = _json(self._request("POST", f"/app/installations/{installation}/access_tokens", token=signed))
             token = _field(data, "token")
-            try:
-                expires = datetime.fromisoformat(_field(data, "expires_at")).timestamp()
-            except (TypeError, ValueError):
-                raise RuntimeError("Invalid GitHub token expiry.") from None
-            self._token = token
-            self._expires = expires - 60
+            try: expires = datetime.fromisoformat(_field(data, "expires_at")).timestamp()
+            except (TypeError, ValueError): raise RuntimeError("Invalid GitHub token expiry.") from None
+            self._token, self._expires = token, expires - 60
             return token
 
     def _request(self, method, path, *, token=None, raw=False, **kwargs):
         installed = token is None
-        if installed:
-            token = self._installation_token()
-        if not token:
-            raise ValueError("Missing GitHub token.")
-        accept = (
-            "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
-        )
+        token = self._installation_token() if installed else token
+        if not token: raise ValueError("Missing GitHub token.")
+        accept = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
         for attempt in range(3):
-            headers = {"Authorization": f"Bearer {token}", "Accept": accept}
-            try:
-                response = self._client.request(method, path, headers=headers, **kwargs)
+            try: response = self._client.request(method, path, headers={"Authorization": f"Bearer {token}", "Accept": accept}, **kwargs)
             except (httpx.HTTPError, UnicodeError):
-                if method != "GET" or attempt == 2:
-                    raise RuntimeError("GitHub connection failed.") from None
+                if method != "GET" or attempt == 2: raise RuntimeError("GitHub connection failed.") from None
                 time.sleep(0.25 * 2**attempt)
                 continue
             code = response.status_code
-            if response.is_success or (raw and code == 404):
-                return response
+            if response.is_success or (raw and code == 404): return response
             if code == 401 and installed:
                 with self._auth_lock:
-                    if token == self._token:
-                        self._expires = 0
+                    if token == self._token: self._expires = 0
                 if method == "GET" and attempt == 0:
                     token = self._installation_token()
                     continue
                 raise RuntimeError("GitHub rejected the installation token.")
             limited = code == 429 or (code == 403 and (response.headers.get("x-ratelimit-remaining") == "0"
                 or "retry-after" in response.headers or "rate limit" in response.text.lower()))
-            if limited:
-                raise RuntimeError("GitHub rate limit reached.")
+            if limited: raise RuntimeError("GitHub rate limit reached.")
             if code >= 500 or code == 408:
                 if method == "GET" and attempt < 2 and "retry-after" not in response.headers:
                     time.sleep(0.25 * 2**attempt)
@@ -161,17 +119,12 @@ class GitHub:
 
     def _pages(self, path, field=None, max_pages=None, stop=None, **params):
         # Keep the repository and filters fixed. Never send credentials to a Link URL.
-        items = []
-        page = 1
+        items, page = [], 1
         while True:
-            query = dict(params, per_page=100, page=page)
-            response = self._request("GET", self._root + path, params=query)
+            response = self._request("GET", self._root + path, params=dict(params, per_page=100, page=page))
             data = _json(response)
-            if field and isinstance(data, dict):
-                data = data.get(field)
-            if not isinstance(data, list) or not all(
-                isinstance(row, dict) for row in data
-            ):
+            data = data.get(field) if field and isinstance(data, dict) else data
+            if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
                 raise RuntimeError("Invalid GitHub page.")
             items.extend(data)
             if "next" not in response.links or (max_pages and page >= max_pages) or (stop and any(stop(row) for row in data)):
@@ -182,40 +135,23 @@ class GitHub:
         return [row["name"] for row in self._pages("/labels")]
 
     def issues(self, label):
-        rows = self._pages("/issues", labels=label, state="open")
-        issues = []
-        current = {k:v for k,v in self._labels.items() if k[1] != label.casefold()}
+        rows, issues, folded = self._pages("/issues", labels=label, state="open"), [], label.casefold()
+        current = {k: v for k, v in self._labels.items() if k[1] != folded}
         for row in rows:
-            if "pull_request" in row or row.get("state") == "closed":
-                continue
-            if "labels" in row and not any(
-                _label_name(item) == label.casefold() for item in row["labels"]
-            ):
-                continue
+            if "pull_request" in row or row.get("state") == "closed": continue
+            if "labels" in row and not any(_label_name(item) == folded for item in row["labels"]): continue
             number = _id(row["number"])
-            key = (number, label.casefold(), row.get("updated_at"))
+            key = (number, folded, row.get("updated_at"))
             event = self._labels.get(key)
             if event is None:
-                events = self._pages(f"/issues/{number}/events")
-                matches = (
-                    e
-                    for e in events
-                    if e.get("event") == "labeled"
-                    and _label_name(e.get("label")) == label.casefold()
-                )
-                event = max(
-                    matches,
-                    key=lambda e: (e.get("created_at", ""), e["id"]),
-                    default={},
-                )
-            if key[2] and event.get("id"):
-                current[key] = event
+                matches = (e for e in self._pages(f"/issues/{number}/events")
+                           if e.get("event") == "labeled" and _label_name(e.get("label")) == folded)
+                event = max(matches, key=lambda e: (e.get("created_at", ""), e["id"]), default={})
+            if key[2] and event.get("id"): current[key] = event
             actor = event.get("actor") or {}
             _issue_labels(row)
-            row["label_actor"] = actor.get("login", "")
-            if type(actor.get("id")) is int and actor["id"] > 0:
-                row["label_actor_id"] = actor["id"]
-            row["label_id"] = event.get("id", 0)
+            row.update(label_actor=actor.get("login", ""), label_id=event.get("id", 0))
+            if type(actor.get("id")) is int and actor["id"] > 0: row["label_actor_id"] = actor["id"]
             issues.append(row)
         self._labels = current
         return issues
@@ -259,35 +195,28 @@ class GitHub:
             return _json(self._request("POST", path, token=token, json={"body": full}))
 
     def create_issue(self, title, body, labels, marker):
-        if not title.strip() or not marker.strip():
-            raise ValueError("Missing issue title or marker.")
+        if not title.strip() or not marker.strip(): raise ValueError("Missing issue title or marker.")
         clean_labels = [label for label in (labels or []) if label]
-        params = dict(state="all", labels=",".join(clean_labels)) if clean_labels else dict(state="all")
+        params = dict(state="all", **({"labels": ",".join(clean_labels)} if clean_labels else {}))
         with self._comment_lock:
             for issue in self._pages("/issues", **params):
-                if "pull_request" in issue:
-                    continue
                 user = issue.get("user") or {}
-                if user.get("type") != "Bot" or user.get("login", "").casefold() != self.login.casefold():
-                    continue
-                if marker in (issue.get("body") or ""):
+                if ("pull_request" not in issue and user.get("type") == "Bot"
+                        and user.get("login", "").casefold() == self.login.casefold() and marker in (issue.get("body") or "")):
                     return _issue_labels(issue)
             full_body = body if marker in body else (f"{body}\n\n{marker}" if body else marker)
-            payload = {"title": title.strip()[:256], "body": full_body, "labels": clean_labels}
-            return _issue_labels(_json(self._request("POST", f"{self._root}/issues", json=payload)))
+            return _issue_labels(_json(self._request("POST", f"{self._root}/issues",
+                                                     json={"title": title.strip()[:256], "body": full_body, "labels": clean_labels})))
 
     def pull(self, number, timeout=None):
-        extra = {} if timeout is None else {"timeout": timeout}
-        pull = _json(self._request("GET", f"{self._root}/pulls/{_id(number)}", **extra))
-        if not self.owned_pull(pull):
-            raise ValueError("This pull request does not belong to the factory.")
+        pull = _json(self._request("GET", f"{self._root}/pulls/{_id(number)}", **({} if timeout is None else {"timeout": timeout})))
+        if not self.owned_pull(pull): raise ValueError("This pull request does not belong to the factory.")
         _field(pull["head"], "sha")
         return pull
 
     def _current(self, number, sha, base=None):
         pull = self.pull(number)
-        if not sha or pull["head"]["sha"] != sha:
-            raise ValueError("The pull request changed. Refresh before continuing.")
+        if not sha or pull["head"]["sha"] != sha: raise ValueError("The pull request changed. Refresh before continuing.")
         if base is not None and (pull.get("base") or {}).get("ref") != base:
             raise ValueError("The pull request base branch changed. Refresh before continuing.")
         return pull
@@ -317,14 +246,12 @@ class GitHub:
     def merge(self, number, sha, base=None):
         self._current(number, sha, base=base)
         result = _json(self._request("PUT", f"{self._root}/pulls/{number}/merge", json={"sha": sha}))
-        if result.get("merged") is not True:
-            raise ValueError("GitHub did not merge the pull request.")
+        if result.get("merged") is not True: raise ValueError("GitHub did not merge the pull request.")
         return result
 
     def update_branch(self, number, sha):
         self._current(number, sha)
-        return _json(self._request("PUT", f"{self._root}/pulls/{number}/update-branch",
-                                   json={"expected_head_sha": sha}))
+        return _json(self._request("PUT", f"{self._root}/pulls/{number}/update-branch", json={"expected_head_sha": sha}))
 
     def close(self, number, sha):
         self._current(number, sha)
@@ -336,20 +263,16 @@ class GitHub:
 
     def rerun(self, number, sha):
         runs = self._runs(self._current(number, sha)["head"])
-        if not runs:
-            raise ValueError("No workflow run found for this revision.")
+        if not runs: raise ValueError("No workflow run found for this revision.")
         latest = max(runs, key=lambda run: run["id"])
-        if latest.get("status") != "completed":
-            raise ValueError("The workflow is still running.")
+        if latest.get("status") != "completed": raise ValueError("The workflow is still running.")
         self._request("POST", f"{self._root}/actions/runs/{_id(latest['id'])}/rerun")
 
     def workflow(self):
-        path = self._root + "/contents/tiny-factory.yaml"
-        response = self._request("GET", path, raw=True)
+        response = self._request("GET", self._root + "/contents/tiny-factory.yaml", raw=True)
         return "" if response.status_code == 404 else response.text
 
     def commits(self, branch=None, stop_sha=None):
         stop = (lambda row: row.get("sha") == stop_sha) if stop_sha else None
-        limit = 1 if branch else 10
-        return [dict(row, sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", ""))
-                for row in self._pages("/commits", max_pages=limit, stop=stop, **({"sha": branch} if branch else {}))]
+        rows = self._pages("/commits", max_pages=1 if branch else 10, stop=stop, **({"sha": branch} if branch else {}))
+        return [dict(row, sha=row.get("sha", ""), message=(row.get("commit") or {}).get("message", "")) for row in rows]
