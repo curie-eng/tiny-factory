@@ -286,6 +286,22 @@ def test_worker_image_selects_opencode_asset_by_target_arch(tmp_path):
     assert "USER agent" in steps
 
 
+def test_release_workflow_publishes_multi_arch_engine_and_worker_images():
+    text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    steps = data["jobs"]["images"]["steps"]
+    by_id = {step["id"]: step for step in steps if isinstance(step, dict) and "id" in step}
+    assert any(step.get("uses", "").startswith("docker/setup-qemu-action@") for step in steps)
+    assert any(step.get("uses", "").startswith("docker/setup-buildx-action@") for step in steps)
+    assert by_id["engine"]["with"]["platforms"] == "linux/amd64,linux/arm64"
+    assert by_id["worker"]["with"]["platforms"] == "linux/amd64,linux/arm64"
+    assert by_id["engine"]["with"]["push"] is True
+    assert by_id["worker"]["with"]["push"] is True
+    assert by_id["self-test"]["with"]["platforms"] == "linux/amd64"
+    assert "linux/arm64:aarch64" in text and "linux/amd64:x86_64" in text
+    assert "Release blocked: no successful Check workflow run found" in text
+
+
 def test_docs_layout_and_local_markdown_links_resolve():
     guides = ("ARCHITECTURE.md", "DEPLOYMENT.md", "NORTH_STAR.md", "TESTING.md", "WORKERS.md", "WORKFLOWS.md")
     assert sorted(path.name for path in ROOT.glob("*.md")) == ["README.md"]
