@@ -6,6 +6,16 @@ Use a dedicated namespace, an empty PostgreSQL 16 database owned by the app role
 
 Try Tiny Factory on macOS (Docker Desktop or OrbStack) or Linux in about 90 seconds without Kubernetes or local TLS certificates. The Compose file runs PostgreSQL 16 and one engine container bound to `127.0.0.1:8080`, mounts the Docker socket so the engine can launch worker containers, and puts workers on an `internal: true` network named `factory-gate` where they can reach only `factory:8081` and no external internet.
 
+Fastest path for an existing repository (no registry push required):
+
+```sh
+deploy/try.sh /path/to/your-repo
+```
+
+`deploy/try.sh` infers `TF_REPO` from the repository's `origin` remote, detects Go, Rust, Node, or Python manifests to build a local `tiny-factory-worker-<repo>:local` image from a manifests-only temp context (falling back to the base worker image when none match), sets `DOCKER_GID` on Linux when `/var/run/docker.sock` is present, writes `.env.try` with mode `0600`, and starts Docker Compose against the local daemon. Pass `--no-up` to build the image and generate the env file without starting Compose. Override `RELEASE_TAG`, `TF_REPO`, `TF_ADMIN_USER`, `TF_ADMIN_PASSWORD`, `TF_ALLOWED_LOGINS`, `TF_WORKER_SECRET`, or `ENV_FILE` via the environment as needed.
+
+Manual setup:
+
 1. Export the required environment variables. `IMAGE` runs the Tiny Factory engine (web, gate, hooks, scheduler), and `AGENT_IMAGE` runs the isolated worker sandbox containers.
 
 ```sh
