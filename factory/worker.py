@@ -89,6 +89,21 @@ def _on_signal(signum: int, _frame: object) -> None:
     global _STOP
     _STOP = signum
 
+def _context_threshold() -> int:
+    try:
+        value = int(os.environ.get("TF_CONTEXT_WARN_TOKENS") or 12000)
+        return value if value > 0 else 12000
+    except ValueError:
+        return 12000
+
+
+def _context_stats(text: str, threshold: int | None = None) -> dict:
+    limit = _context_threshold() if threshold is None else threshold
+    chars = len(text or "")
+    tokens = chars // 4
+    return {"context_chars": chars, "context_tokens": tokens, "context_bloat": tokens > limit}
+
+
 def redact(text: str, grant: str) -> str:
     return text.replace(grant, "[redacted]") if grant and text else text
 
@@ -272,10 +287,14 @@ class Client:
         })
 
     def result(self, status: str, summary: str = "", question: str = "", files: dict | None = None, tested: list[str] | None = None, **extra) -> int:
+        allowed = (
+            "impact", "impact_reasons", "review", "checks", "repo_check_passed", "held_out_passed",
+            "changed_files", "changed_lines", "context_chars", "context_tokens", "context_bloat",
+        )
         self.req("POST", "/result", {
             "status": status, "summary": redact(summary, self.grant), "question": redact(question, self.grant),
             "files": files or {}, "tested": [redact(item, self.grant) for item in (tested or [])],
-            **{key: extra[key] for key in ("impact", "impact_reasons", "review", "checks", "repo_check_passed", "held_out_passed", "changed_files", "changed_lines") if key in extra},
+            **{key: extra[key] for key in allowed if key in extra},
         })
         return 0 if status != "failed" else 1
 
@@ -420,6 +439,14 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
         "code change is unnecessary. If blocked, put the key fact, a recommendation and one "
         "alternative in the question field. Ask for one decision in under 80 words.\n\n" + prompt
     )
+    limit = _context_threshold()
+    stats = _context_stats(cur_prompt, limit)
+    if stats["context_bloat"]:
+        client.log(
+            "say",
+            f"Context bloat warning: ~{stats['context_tokens']} tokens exceeds threshold {limit}; "
+            "trim instructions or lessons.",
+        )
     key = "decision" if role == "planner" else "verdict" if role == "reviewer" else "outcome"
     allowed = {
         "decision": ("build", "question", "no_pr"),
@@ -446,7 +473,7 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
             if code != 0: raise RuntimeError(f"opencode exited with {code}: {cut(err, 300, client.grant)}")
             if not state["saw_stop"]: raise RuntimeError("opencode ended without a final stop step")
             text = "\n".join(texts)
-            if (parsed := _valid_payload(text, key, allowed)) is not None: return parsed
+            if (parsed := _valid_payload(text, key, allowed)) is not None: return {**parsed, **stats}
             raw = extract_json(text, key)
             issue = "malformed JSON" if not isinstance(raw, dict) or key not in raw else f"invalid {key} {raw.get(key)!r}"
             if attempt != 0: raise RuntimeError(f"model returned {issue} from {role}")
@@ -476,7 +503,22 @@ def execute_task(client: Client, work_dir: Path) -> int:
     is_check = lambda s: s.get("key") == "check" or (s.get("name", "").strip().lower() == "check" and not s.get("do", "").strip())
     is_review = lambda s: s.get("review") is True or s.get("name", "").strip().lower() == "pr review"
     repo, home, tested = work_dir / "repo", Path(os.environ.get("HOME") or str(work_dir / "home")), []
-    executed, eval_repo = [], [None]
+    executed, eval_repo, ctx_steps = [], [None], []
+
+    def invoke_model(model: str, prompt: str, role: str) -> dict:
+        ans = call_opencode(client, repo, home, model, prompt, role, deadline=deadline, timeout_s=step_timeout_s)
+        if "context_tokens" in ans:
+            ctx_steps.append({k: ans[k] for k in ("context_chars", "context_tokens", "context_bloat") if k in ans})
+        return ans
+
+    def ctx_extra() -> dict:
+        if not ctx_steps:
+            return {}
+        return {
+            "context_chars": max(s["context_chars"] for s in ctx_steps),
+            "context_tokens": max(s["context_tokens"] for s in ctx_steps),
+            "context_bloat": any(s["context_bloat"] for s in ctx_steps),
+        }
     source = client.req("GET", "/source")
     unpack_source(source, repo)
     source_meta = read_source_meta(source)
@@ -557,8 +599,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
     def finish_early(early: tuple[str, str, str]) -> int:
         if pending := current_diff():
             msg = f"Unpublished edits in {', '.join(sorted(pending))}; {early[0]} cannot accept them. The change was not published."
-            return client.result("failed", summary=msg, tested=tested)
-        return client.result(early[0], summary=early[1], question=early[2], tested=tested)
+            return client.result("failed", summary=msg, tested=tested, **ctx_extra())
+        return client.result(early[0], summary=early[1], question=early[2], tested=tested, **ctx_extra())
 
     def implementer_answer(ans, ok_val):
         nonlocal summary
@@ -602,7 +644,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
     def repair_with_implementer(prompt: str) -> dict:
         nonlocal review_dirty
         before = current_diff()
-        ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
+        ans = invoke_model(task["default_model"], prompt, "implementer")
         if current_diff() != before:
             review_dirty = True
         return ans
@@ -637,9 +679,14 @@ def execute_task(client: Client, work_dir: Path) -> int:
         if kind == "conflict" and task.get("conflict_files"):
             ticket += f"\n\nConflicting files: {', '.join(task['conflict_files'])}"
         for label, field in (("Prior question", "prior_question"), ("Prior summary", "prior_summary")):
-            if task.get(field): ticket += f"\n\n{label}:\n{task[field]}"
+            if task.get(field):
+                val = str(task[field])
+                ticket += f"\n\n{label}:\n" + (val[:8000] + "..." if len(val) > 8000 else val)
         if recent := task.get("recent_messages"):
-            ticket += "\n\nRecent conversation:\n" + "\n".join(f"{m.get('name') or m.get('who', '')}: {m.get('text', '')}" for m in recent)
+            joined = "\n".join(f"{m.get('name') or m.get('who', '')}: {m.get('text', '')}" for m in recent)
+            if len(joined) > 12000:
+                joined = "...\n" + joined[-12000:]
+            ticket += "\n\nRecent conversation:\n" + joined
         review_index = next((i for i, s in enumerate(steps) if is_review(s)), None)
         review_step = steps[review_index] if review_index is not None else None
         impl_index = next((i for i, s in enumerate(steps) if not is_check(s) and not is_review(s) and not s.get("read_only")), 0)
@@ -661,7 +708,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
         def call_readonly(step, prompt, role, model):
             before_modes, after_modes = {}, {}
             before = scan_repo(repo, before_modes)
-            ans = call_opencode(client, repo, home, model, prompt, role, deadline=deadline, timeout_s=step_timeout_s)
+            ans = invoke_model(model, prompt, role)
             if (scan_repo(repo, after_modes) != before or after_modes != before_modes or any(p.is_symlink() for p in repo.rglob("*"))):
                 restore_repo(repo, before, before_modes)
                 client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
@@ -750,8 +797,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 question = ("The PR reviewer still requested changes after one repair; decide whether to continue.\n"
                             + _format_findings(review))
                 return client.result("question", summary=summary, question=question, tested=tested,
-                                     impact=impact, impact_reasons=reasons, review=review)
-            extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
+                                     impact=impact, impact_reasons=reasons, review=review, **ctx_extra())
+            extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **ctx_extra(),
+                     **({"review": review} if review else {})}
             if kind == "eval":
                 cmd = check_cmd or planner_cmd
                 if eval_repo[0] is None:
@@ -774,7 +822,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     "Verify only with fast syntax/boundary checks or conflict-marker absence; do not run full test suites because Check and CI handle test verification.\n\n"
                     f"Ticket:\n{ticket}\n\nReply with JSON: outcome (pr|question|no_pr), summary, question, reason, tested."
                 )
-                ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
+                ans = invoke_model(task["default_model"], prompt, "implementer")
                 if early := implementer_answer(ans, "pr"):
                     return finish_early(early)
             if early := run_check(check_cmd, ticket, repair=True, label="Conflict check"):
@@ -811,7 +859,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     prior += " Partial edits from the previous failed run were restored; continue from them and finish cleanly."
                 prior += ' If prior-step edits on disk already satisfy the plan, return outcome: "pr" (or "continue" if later edit steps remain), never "no_pr".'
                 prompt = f"Implementer in {repo}.\n{scope}\n{prior}\nStep: {step.get('name', 'Implement')}\nDo: {step.get('do', '')}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}\n\nReply with JSON: outcome ({outcome}|question|no_pr), summary, question, reason, tested."
-                ans = call_opencode(client, repo, home, step.get("model") or task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
+                ans = invoke_model(step.get("model") or task["default_model"], prompt, "implementer")
                 if early := implementer_answer(ans, outcome):
                     return finish_early(early)
             completed = i + 1
