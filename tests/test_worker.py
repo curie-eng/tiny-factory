@@ -2199,3 +2199,23 @@ def test_execute_task_emits_context_telemetry_and_caps_history(tmp_path, monkeyp
     assert results[0][1]["context_chars"] == 900
     assert results[0][1]["context_tokens"] == 225
     assert results[0][1]["context_bloat"] is True
+
+
+def test_worker_prompt_uses_issue_number(tmp_path):
+    archive = make_tar_gz([("README.md", "# Demo\n", "file")])
+    prompt_dump = tmp_path / "prompt.txt"
+    fake = write_fake_opencode(tmp_path / "fake-opencode", "\n".join([
+        "set -e",
+        f'printf "%s\\n" "$8" > "{prompt_dump}"',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({
+            "decision": "no_pr", "reason": "already done"})}}),
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ]))
+    srv = FakeServer(base_task(issue_number=77), archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    prompt = prompt_dump.read_text()
+    assert "#77: Fix greeting" in prompt and "#42: Fix greeting" not in prompt

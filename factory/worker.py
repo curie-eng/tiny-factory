@@ -673,7 +673,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
         return client.result("pr", summary="Check passed." if check_cmd else "No check command configured.", tested=tested)
 
     try:
-        ticket = f"#{task.get('number', 0)}: {task.get('title', '')}\n\n{task.get('body') or ''}"
+        ticket = f"#{task.get('issue_number', task.get('number', 0))}: {task.get('title', '')}\n\n{task.get('body') or ''}"
         if task.get("request"):
             ticket += f"\n\nRequest:\n{task['request']}"
         if kind == "conflict" and task.get("conflict_files"):

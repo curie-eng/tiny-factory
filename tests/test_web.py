@@ -1169,3 +1169,38 @@ def test_intake_role_rest_and_mcp_least_privilege(web, tmp_path):
         rows = {(r["actor"], r["action"], r["outcome"]) for r in conn.execute("SELECT actor,action,outcome FROM web_audit").fetchall()}
     assert ("alerts", "intake", "ok") in rows
     assert ("hook", "intake", "duplicate") in rows
+
+
+def test_intake_repo_validation(web):
+    client, node, engine, pool, config = web
+    csrf = login(client)
+    created = client.post("/api/tokens", headers=ORIGIN, data=dict(csrf=csrf, name="alerts", role="intake"))
+    assert created.status_code == 200
+    h_intake = {"Authorization": "Bearer " + created.json["token"]}
+    engine.intake.return_value = {"created": True, "duplicate": False,
+                                  "ticket": {"number": 42, "status": "question"}}
+    resp = client.post("/api/intake", headers=h_intake, json={
+        "source": "ops", "external_id": "r-1", "title": "Hi", "repo": "org/other", "mode": "queue"})
+    assert resp.status_code == 201
+    assert engine.intake.call_args.kwargs == {"labels": None, "mode": "triage", "repo": "org/other"}
+    engine.intake.reset_mock()
+    bad = client.post("/api/intake", headers=h_intake, json={
+        "source": "ops", "external_id": "r-2", "title": "Hi", "repo": 123})
+    assert bad.status_code == 400 and not engine.intake.called
+
+    def rpc(headers, method, params=None):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method}
+        if params is not None:
+            payload["params"] = params
+        return client.post("/mcp", json=payload, headers=headers)
+
+    tools = rpc(h_intake, "tools/list").json["result"]["tools"]
+    assert tools[0]["name"] == "create_ticket"
+    assert tools[0]["inputSchema"]["properties"]["repo"] == {"type": "string"}
+    ok = rpc(h_intake, "tools/call", {"name": "create_ticket", "arguments": {
+        "source": "ops", "external_id": "r-3", "title": "Hi", "repo": "org/other", "mode": "queue"}})
+    assert ok.status_code == 200
+    assert engine.intake.call_args.kwargs == {"labels": None, "mode": "triage", "repo": "org/other"}
+    bad_mcp = rpc(h_intake, "tools/call", {"name": "create_ticket", "arguments": {
+        "source": "ops", "external_id": "r-4", "title": "Hi", "repo": 9}})
+    assert bad_mcp.json["error"]["code"] == -32602
