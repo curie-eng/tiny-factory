@@ -436,6 +436,74 @@ class Engine:
                  impact=result.get("impact"), review=result.get("review"), cost_usd=cost,
                  duration_s=max(0, ended - int(t.get("started_at") or ended)))
 
+    def _lesson_text(self, value):
+        return " ".join(str(value or "").split())[:240]
+    def _lesson_dup(self, lessons, text, skip=None):
+        key = self._lesson_text(text).casefold()
+        return any(x is not skip and x.get("status") in ("pending", "promoted")
+                   and self._lesson_text(x.get("text")).casefold() == key for x in lessons)
+    def _lesson_new(self, lessons, text, ticket, source, target_step=""):
+        at = now()
+        return dict(id=max([x.get("id", 0) for x in lessons] + [0]) + 1, ticket=ticket, source=source, text=text,
+                    target_step=" ".join(str(target_step or "").split())[:120], status="pending",
+                    issue_number=None, issue_url=None, created_at=at, updated_at=at)
+    def lessons(self):
+        with self.store.lock(-6) as c: return self.store.get("workflow_lessons", [], c=c)
+    def _append_review_lessons(self, t, review):
+        items = (review.get("lessons") if isinstance(review, dict) else None) or []
+        if not items: return
+        with self.store.lock(-6) as c:
+            lessons = self.store.get("workflow_lessons", [], c=c)
+            for raw in items:
+                text = self._lesson_text(raw)
+                if text and not self._lesson_dup(lessons, text):
+                    lessons.append(self._lesson_new(lessons, text, t.get("number"), "review"))
+            self.store.put(c, "workflow_lessons", lessons)
+    def create_lesson(self, fields, login=""):
+        with self.store.lock(-6) as c:
+            lessons = self.store.get("workflow_lessons", [], c=c)
+            _check(text := self._lesson_text(fields.get("text")), "A lesson is required.")
+            _check(not self._lesson_dup(lessons, text), "That lesson is already queued.")
+            try: ticket = int(fields.get("ticket")) if fields.get("ticket") not in (None, "") else None
+            except (TypeError, ValueError): raise ValueError("Invalid ticket number.") from None
+            _check(ticket is None or ticket > 0, "Invalid ticket number.")
+            source = fields.get("source") if fields.get("source") in ("review", "manual") else "manual"
+            lesson = self._lesson_new(lessons, text, ticket, source, fields.get("target_step"))
+            self.store.put(c, "workflow_lessons", lessons + [lesson])
+            return lesson
+    def update_lesson(self, lesson_id, fields, login=""):
+        with self.store.lock(-6) as c:
+            lessons = self.store.get("workflow_lessons", [], c=c)
+            lesson = next((x for x in lessons if x.get("id") == lesson_id), None); _check(lesson, "Lesson not found.")
+            if "text" in fields:
+                _check(text := self._lesson_text(fields.get("text")), "A lesson is required.")
+                _check(not self._lesson_dup(lessons, text, lesson), "That lesson is already queued.")
+                lesson["text"] = text
+            if "target_step" in fields:
+                lesson["target_step"] = " ".join(str(fields.get("target_step") or "").split())[:120]
+            if "status" in fields: _check(fields.get("status") == "dismissed", "Invalid status."); lesson["status"] = "dismissed"
+            lesson["updated_at"] = now()
+            self.store.put(c, "workflow_lessons", lessons)
+            return lesson
+    def promote_lesson(self, lesson_id, login=""):
+        with self.store.lock(-6) as c:
+            lessons = self.store.get("workflow_lessons", [], c=c)
+            lesson = next((x for x in lessons if x.get("id") == lesson_id), None); _check(lesson, "Lesson not found.")
+            if lesson.get("status") == "promoted" and lesson.get("issue_number"): return lesson
+            _check(lesson.get("status") != "dismissed", "Dismissed lessons cannot be promoted.")
+            creator = self.external if self.ticket_source in ("linear", "jira") else self.tracker
+            _check(creator and hasattr(creator, "create_issue"), "The configured ticket source cannot create tickets.")
+            text, target, labels = lesson["text"], lesson.get("target_step") or "any", self.settings(c)["labels"][:1]
+        body = (f"Add this workflow lesson to tiny-factory.yaml so future runs follow it.\n\nLesson: {safe(text)}\n"
+                f"Target step: {safe(target)}\n\nUpdate tiny-factory.yaml and open a PR.")
+        issue = creator.create_issue(f"Add workflow lesson: {text}"[:180], body, labels, f"<!-- tf:lesson:{lesson_id} -->")
+        with self.store.lock(-6) as c:
+            lessons = self.store.get("workflow_lessons", [], c=c)
+            lesson = next((x for x in lessons if x.get("id") == lesson_id), None); _check(lesson, "Lesson not found.")
+            lesson.update(status="promoted", issue_number=issue.get("number"),
+                          issue_url=issue.get("html_url") or issue.get("url") or "", updated_at=now())
+            self.store.put(c, "workflow_lessons", lessons)
+            return lesson
     def eval_case(self, fields, login=""):
         with self.store.lock(-6) as c:
             raw_number = fields.get("ticket") or fields.get("number") or fields.get("ticket_number")
@@ -1173,7 +1241,9 @@ class Engine:
             self.keep_resume(t, job)
         else:
             t.pop("resume", None)
-        review = t.get("review") if isinstance(t.get("review"), dict) else None
+        review = result.get("review") if isinstance(result.get("review"), dict) else None
+        if t.get("kind") != "eval" and review and review.get("lessons"):
+            self._append_review_lessons(t, review)
         if status == "pr" and t.get("kind") != "eval" and review and review.get("verdict") in ("approve", "revise"):
             kind = "review_revision" if review["verdict"] == "revise" else "review"
             self._log(c, kind, f"{kind}:internal:{n}:{job['id']}", n, data=dict(pr_number=t.get("pr_number"), review_id=job["id"]))

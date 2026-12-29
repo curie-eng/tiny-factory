@@ -404,8 +404,31 @@ function buildThreadMessage(m) {
     md('div', 'msg-text md', m.text_html, text));
 }
 
+function buildLessonCapture(t) {
+  if (isViewer()) return null;
+  const text = h('textarea.in', { rows: '1', placeholder: 'Lesson from review', 'aria-label': 'Lesson text',
+    'data-lesson-capture-text': '' });
+  const step = h('input.in', { type: 'text', placeholder: 'Target step', 'aria-label': 'Target step',
+    'data-lesson-capture-step': '' });
+  const save = btn('button.btn.sm.primary', { type: 'submit', 'data-lesson-capture-save': '' }, h('span', { text: 'Save lesson' }));
+  const form = h('form.form-grid.lesson-capture', { 'data-lesson-capture': '' },
+    h('div.field', h('label', { text: 'Lesson text' }), text),
+    h('div.field', h('label', { text: 'Target step' }), step),
+    h('div.field.wide.provider-actions', save));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const value = text.value.trim(); if (!value) return text.focus();
+    const res = await postAction('/api/lessons', new URLSearchParams({ ticket: String(t.number),
+      text: value, target_step: step.value.trim(), source: 'manual' }));
+    if (!res?.ok) return showToast(res?.error || 'Could not save lesson.', 'error');
+    text.value = ''; step.value = ''; showToast('Lesson saved to Workflow lessons.');
+  });
+  return form;
+}
+
 export function buildDetailTabs(t) {
-  const tabs = [{ key: 'chat', label: 'Chat', body: () => [buildThread(t), btn('button.chat-latest', { 'data-action': 'chat-latest', hidden: true }, h('span', { text: 'Latest' }))] }];
+  const tabs = [{ key: 'chat', label: 'Chat', body: () => [buildThread(t), buildLessonCapture(t),
+    btn('button.chat-latest', { 'data-action': 'chat-latest', hidden: true }, h('span', { text: 'Latest' }))].filter(Boolean) }];
   const checks = buildChecks(t);
   if (checks) {
     const ci = ciEffective(t), mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;

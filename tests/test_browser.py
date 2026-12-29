@@ -2633,3 +2633,43 @@ def test_repo_links_bitbucket_and_invalid_slugs(system, tmp_path, browser):
             assert admin.evaluate("el => el.tagName === 'SPAN' && !el.hasAttribute('href')")
             fits(page)
             assert not errors
+
+
+def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    node.sync()
+    first = node.create_lesson({"text": "Keep tests focused", "target_step": "PR Review"}, "alex")
+    second = node.create_lesson({"text": "Dismiss this rule"}, "alex")
+    calls = []
+    repo.create_issue = lambda title, body, labels, marker: calls.append((title, body, labels, marker)) or dict(
+        number=55, html_url="https://test/55", title=title, body=body, labels=labels)
+    errors = []
+    with serve(node, pool, tmp_path) as origin:
+        page = login(browser, origin, "alex", 1280, errors)
+        page.goto(origin + "/admin")
+        lessons = page.locator("[data-lessons]")
+        row = lessons.locator("[data-lesson-row]").filter(has=page.locator('input[value="Keep tests focused"]'))
+        expect(row.get_by_label("Lesson text")).to_have_value("Keep tests focused")
+        row.get_by_label("Lesson text").fill("Keep tests tight")
+        row.get_by_role("button", name="Save").click()
+        expect(lessons.locator("[data-lesson-row]").filter(has=page.locator('input[value="Keep tests tight"]'))).to_have_count(1)
+        assert node.lessons()[0]["text"] == "Keep tests tight"
+        lessons.locator("[data-lesson-row]").filter(has=page.locator('input[value="Keep tests tight"]')).get_by_role("button", name="Promote").click()
+        link = lessons.locator('[data-lesson-issue="%s"]' % first["id"])
+        expect(link).to_have_attribute("href", "https://test/55")
+        assert node.lessons()[0]["status"] == "promoted" and len(calls) == 1
+        dismiss_row = lessons.locator("[data-lesson-row]").filter(has=page.locator('input[value="Dismiss this rule"]'))
+        dismiss_row.get_by_role("button", name="Dismiss").click()
+        expect(lessons.locator("[data-lesson-row]")).to_have_count(1)
+        assert node.lessons()[1]["status"] == "dismissed"
+        page.goto(origin + "/t/7")
+        page.get_by_label("Lesson text").fill("Use explicit errors")
+        page.get_by_role("button", name="Save lesson").click()
+        expect(page.locator(".toast")).to_contain_text("Lesson saved")
+        manual = [x for x in node.lessons() if x["text"] == "Use explicit errors"]
+        assert manual and manual[0]["source"] == "manual" and manual[0]["ticket"] == 7
+        for width in (1280, 360):
+            page.set_viewport_size(dict(width=width, height=800))
+            fits(page)
+        assert not errors

@@ -542,11 +542,11 @@ export async function loadState(opts = {}) {
   }
 }
 
-export async function postAction(url, params) {
+export async function postAction(url, params, method = 'POST') {
   try {
     const body = params || new URLSearchParams();
     if (!body.has('csrf')) body.set('csrf', S.data?.csrf || '');
-    const res = await fetch(url, { method: 'POST', body, credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    const res = await fetch(url, { method, body, credentials: 'same-origin', headers: { Accept: 'application/json' } });
     if (res.status === 401) {
       location.href = '/login';
       return { ok: false, error: 'Your session ended. Sign in again.' };
@@ -1029,7 +1029,7 @@ function bindEvents() {
   }, true);
   document.addEventListener('input', (e) => {
     const form = e.target.closest?.('#settings-form');
-    if (!form) return;
+    if (!form || e.target.closest?.('[data-lessons]')) return;
     setAdminDirty(true);
     clearSettingsErrors(form, e.target);
   });

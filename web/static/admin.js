@@ -121,6 +121,42 @@ function buildWorkflowSection(set) {
       st.read_only && h('span.wf-tag', { text: 'read only' }))));
   section.append(list, checkRow, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
     h('div.code-box', h('pre', { text: wfText }))));
+  const lessonList = h('div.lessons-list', { 'data-lesson-list': '' }, 'Loading lessons…');
+  const loadLessons = async () => {
+    try {
+      const rows = (await fetchJson('/api/lessons')).data?.lessons || [];
+      const shown = rows.filter((x) => x.status === 'pending' || x.status === 'promoted');
+      lessonList.replaceChildren(...(shown.length ? shown.map((lesson) => {
+        if (lesson.status === 'promoted') return h('div.lesson-row', { 'data-lesson-row': lesson.id },
+          h('span.wf-step-name.lesson-text', { text: lesson.text }),
+          lesson.issue_url && extLink(lesson.issue_url, 'a.text-link', { 'data-lesson-issue': lesson.id },
+            h('span', { text: 'Issue' + (lesson.issue_number ? ' #' + lesson.issue_number : '') }), icon('external', 12)));
+        const text = fieldInput({ value: lesson.text || '', 'aria-label': 'Lesson text', 'data-lesson-text': lesson.id });
+        const step = fieldInput({ value: lesson.target_step || '', placeholder: 'Target step (optional)',
+          'aria-label': 'Target step', 'data-lesson-step': lesson.id });
+        return h('div.lesson-row', { 'data-lesson-row': lesson.id }, text, step, h('div.provider-actions',
+          btn('button.btn.sm', { 'data-lesson-save': lesson.id }, h('span', { text: 'Save' })),
+          btn('button.btn.sm.primary', { 'data-lesson-promote': lesson.id }, h('span', { text: 'Promote' })),
+          btn('button.btn.sm.quiet', { 'data-lesson-dismiss': lesson.id }, h('span', { text: 'Dismiss' }))));
+      }) : [h('p.hint', { text: 'No pending lessons.' })]));
+    } catch { lessonList.textContent = 'Lessons unavailable. Reload to retry.'; }
+  };
+  lessonList.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+  lessonList.addEventListener('click', async (e) => {
+    const el = e.target.closest('[data-lesson-save],[data-lesson-promote],[data-lesson-dismiss]'); if (!el) return;
+    const id = Number(el.dataset.lessonSave || el.dataset.lessonPromote || el.dataset.lessonDismiss);
+    const row = el.closest('[data-lesson-row]');
+    const url = '/api/lessons/' + id + (el.dataset.lessonPromote ? '/promote' : '');
+    const params = el.dataset.lessonSave ? { text: $('[data-lesson-text]', row).value, target_step: $('[data-lesson-step]', row).value }
+      : el.dataset.lessonDismiss ? { status: 'dismissed' } : {};
+    const res = await postAction(url, new URLSearchParams(params), el.dataset.lessonPromote ? 'POST' : 'PATCH');
+    if (!res?.ok) return showToast(res?.error || 'Could not update lesson.', 'error');
+    showToast(el.dataset.lessonPromote ? 'Lesson promoted.' : el.dataset.lessonDismiss ? 'Lesson dismissed.' : 'Lesson saved.');
+    await loadLessons();
+  });
+  loadLessons();
+  section.append(h('div.lessons-sec', { 'data-lessons': '' }, h('h3.sec-label', { text: 'Workflow lessons' }),
+    h('p.hint', { text: 'Promote a lesson to open a tiny-factory.yaml update issue.' }), lessonList));
   return section;
 }
 
@@ -403,16 +439,15 @@ function buildAdminView() {
       h('div.people-foot',
         btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
-      h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]),
-    buildWorkflowSection(set), buildTokensSection(), h('div.form-foot',
-      h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
-      h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
+      h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]));
   form.addEventListener('submit', onSaveSettings);
   form.addEventListener('input', () => { defaultModelDraft = false; });
   form.addEventListener('click', (e) => {
     if (e.target.closest('[data-add-person],[data-remove-person]')) defaultModelDraft = false;
   });
-  return form;
+  return h('div', form, buildWorkflowSection(set), buildTokensSection(), h('div.form-foot',
+    h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
+    h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
 }
 function buildTokensSection() {
   const name = fieldInput({ id: 'token-name', name: 'name', placeholder: 'ci-agent', autocomplete: 'off', 'data-token-name': '' });

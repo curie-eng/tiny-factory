@@ -59,7 +59,13 @@ def _validate_review(data):
     if (not isinstance(data, dict) or data.get("verdict") not in REVIEW_VERDICTS or data.get("impact") not in IMPACT_ORDER
             or not isinstance(data.get("findings"), list) or not all(isinstance(item, str) for item in data["findings"])):
         raise ValueError("Review needs valid verdict, impact and findings.")
-    return dict(verdict=data["verdict"], impact=data["impact"], findings=[" ".join(x.split())[:300] for x in data["findings"][:20]])
+    out = dict(verdict=data["verdict"], impact=data["impact"], findings=[" ".join(x.split())[:300] for x in data["findings"][:20]])
+    if "lessons" in data:
+        raw = data["lessons"]
+        if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+            raise ValueError("Review lessons must be a list of strings.")
+        out["lessons"] = [x for x in (" ".join(item.split())[:240] for item in raw) if x][:5]
+    return out
 
 def _on_signal(signum: int, _frame: object) -> None:
     global _STOP
@@ -755,7 +761,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 f"Diff:\n{preview}\n\nTicket:\n{ticket}\n\n"
                 "Flag unverified external API endpoints, silent exception swallowing, code minification or line-packing, "
                 "and tests that assert source substrings instead of behavior.\n\nReply with ONLY strict JSON: "
-                "{\"verdict\":\"approve|revise|escalate\",\"impact\":\"low|medium|high\",\"findings\":[\"short finding\"]}."
+                "{\"verdict\":\"approve|revise|escalate\",\"impact\":\"low|medium|high\",\"findings\":[\"short finding\"],"
+                "\"lessons\":[\"optional concise reusable rule\"]}. Include up to 5 optional lessons (max 240 chars each)."
             )
             ans = call_readonly(review_step, prompt, "reviewer", model)
             try:
