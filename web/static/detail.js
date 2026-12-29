@@ -170,16 +170,16 @@ function runOutputLines(t, run) {
   return S.output.lines.filter((l) => l && Number(l.run) === r);
 }
 
-function workLineLabel(t, run, isCur, steps, bounds) {
+const workLineLabel = (t, run, isCur, steps, bounds) => {
   const b = bounds || runStats(t).get(Number(run)) || { start: 0, end: Infinity };
   const running = isCur && t.status === 'running', queued = isCur && t.status === 'queued';
   const end = running ? nowSec() : b.end;
   const secs = (b.start && end && Number.isFinite(end)) ? Math.max(0, end - b.start) : 0;
   const dur = secs > 0 ? fmtDuration(secs) : '', tail = steps ? ` · ${steps} ${steps === 1 ? 'step' : 'steps'}` : '';
-  if (running) return 'Working' + (dur ? ' for ' + dur : '') + tail;
-  if (queued) return 'Queued' + (steps ? ` · ${steps} earlier ${steps === 1 ? 'step' : 'steps'}` : '');
-  return 'Worked' + (dur ? ' for ' + dur : '') + tail;
-}
+  return running ? 'Working' + (dur ? ' for ' + dur : '') + tail
+    : queued ? 'Queued' + (steps ? ` · ${steps} earlier ${steps === 1 ? 'step' : 'steps'}` : '')
+    : 'Worked' + (dur ? ' for ' + dur : '') + tail;
+};
 
 function buildWorkLine(t, run) {
   const r = Number(run), isCur = r === Number(t.run), st = runStats(t).get(r);
@@ -219,14 +219,12 @@ function computeTracker(t) {
     liveSince: queued ? (created || null) : null, sub: !queued && created && startedAt > created ? fmtDuration(startedAt - created) : '' })];
   const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
   const wfSteps = (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key));
-  if (wfSteps.length) {
-    wfSteps.forEach((wf, i) => {
-      const state = String(wf.state || 'pending'), rs = state === 'live' && !running ? 'done' : state;
-      const valid = ['live', 'done', 'failed'].includes(rs) ? rs : 'pending';
-      steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''), valid, { live: 'accent', done: 'ok', failed: 'bad' }[valid] || 'muted',
-        { sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : '' }));
-    });
-  }
+  wfSteps.forEach((wf, i) => {
+    const state = String(wf.state || 'pending'), rs = state === 'live' && !running ? 'done' : state;
+    const valid = ['live', 'done', 'failed'].includes(rs) ? rs : 'pending';
+    steps.push(step('wf_' + (wf.key || i), String(wf.name || wf.key || ''), valid, { live: 'accent', done: 'ok', failed: 'bad' }[valid] || 'muted',
+      { sub: Number.isFinite(wf.cost_usd) ? preciseCost(wf.cost_usd) : '' }));
+  });
   const noPrEnd = status === 'question' || status === 'no_pr' || ((status === 'failed' || status === 'stopped') && !hasPr);
   const prDone = hasPr || ['pr_open', 'waiting_ci', 'merged', 'closed'].includes(status) || fixingCi;
   if (!noPrEnd) steps.push(status === 'pr_open' && hasMergeConflict(t)
@@ -288,10 +286,8 @@ const getDraft = (n) => storeGet('ttf.draft.' + n) || '';
 const setDraft = (n, txt) => storeSet('ttf.draft.' + n, txt || null);
 const composerInput = (n) => $(`.answer-input[data-focus="answer-${n}"]`);
 function syncComposerDraft(n, text, { focus = false, clear = false } = {}) {
-  if (clear) {
-    if (getDraft(n) !== text) return;
-    setDraft(n, '');
-  } else setDraft(n, text);
+  if (clear && getDraft(n) !== text) return;
+  setDraft(n, clear ? '' : text);
   const box = composerInput(n);
   if (!box || (clear && box.value !== text)) return;
   box.value = clear ? '' : text;
@@ -323,21 +319,19 @@ export function countsNode(t, cls, key) {
 }
 
 function buildChecksLine(t) {
-  const items = [];
   const ci = ciEffective(t);
-  if (isMergeStatus(t) || ci.state !== 'none' || t.ci_url) {
-    const label = ci.label || 'CI ' + ci.raw;
-    const mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
-    const url = safeUrl(t.ci_url);
-    items.push(h('span.checks-item.check-ci', { 'data-ci': ci.raw }, mark,
+  if (!(isMergeStatus(t) || ci.state !== 'none' || t.ci_url)) return null;
+  const label = ci.label || 'CI ' + ci.raw;
+  const mark = ['running', 'passed', 'failed'].includes(ci.state) ? buildCiMark(ci.state) : null;
+  const url = safeUrl(t.ci_url);
+  return h('p.checks-line.ci-note', { 'aria-label': 'Checks' },
+    h('span.checks-item.check-ci', { 'data-ci': ci.raw }, mark,
       url ? extLink(url, 'a.text-link', h('span', { text: label }), icon('external', 12))
         : h('span.ci-text', h('span', { text: label })),
       !isViewer() && t.can_run_ci === true && btn('button.btn.sm.quiet.tests-run-ci', {
         'data-action': 'run-ci', 'data-ticket': String(t.number),
         'data-focus': 'run-ci-' + t.number, disabled: S.pending.has(t.number), title: 'Allow CI to run'
       }, h('span', { text: S.pending.has(t.number) ? 'Allowing…' : 'Run CI' }))));
-  }
-  return items.length ? h('p.checks-line.ci-note', { 'aria-label': 'Checks' }, ...items) : null;
 }
 
 function buildChecks(t) {
@@ -351,19 +345,14 @@ function buildChecks(t) {
 }
 
 function buildOutcome(t) {
-  let sp = null;
-  if (t.status === 'question' && t.question) {
-    sp = ['question', 'Question', 'warn', [md('div', 'q-text md', t.question_html, t.question)]];
-  } else if (t.status === 'failed') {
-    const body = t.failure || t.summary || 'The run stopped before it produced a usable result.';
-    sp = ['failure', 'What failed', 'bad', [md('div', 'md', t.failure ? t.failure_html : t.summary ? t.summary_html : null, body)], 'Failure'];
-  } else if (t.status === 'stopped' && t.failure) {
-    if (!sameText(t.failure, t.summary)) sp = ['stopped', 'Stopped', 'warn', [md('div', 'md', t.failure_html, t.failure)]];
-  } else if (t.status === 'no_pr') {
-    sp = ['nopr', 'Why no code changed', 'info', [md('div', 'md', t.summary ? t.summary_html : null, t.summary || 'No pull request was needed for this ticket.')]];
-  }
+  const body = t.failure || t.summary || 'The run stopped before it produced a usable result.';
+  const sp = t.status === 'question' && t.question ? ['question', 'Question', 'warn', md('div', 'q-text md', t.question_html, t.question)]
+    : t.status === 'failed' ? ['failure', 'What failed', 'bad', md('div', 'md', t.failure ? t.failure_html : t.summary ? t.summary_html : null, body), 'Failure']
+    : t.status === 'stopped' && t.failure && !sameText(t.failure, t.summary) ? ['stopped', 'Stopped', 'warn', md('div', 'md', t.failure_html, t.failure)]
+    : t.status === 'no_pr' ? ['nopr', 'Why no code changed', 'info', md('div', 'md', t.summary ? t.summary_html : null, t.summary || 'No pull request was needed for this ticket.')]
+    : null;
   return sp && h('section.outcome', { class: sp[0], 'aria-label': sp[4] || sp[1] },
-    h('div.outcome-label', { class: sp[2], text: sp[1] }), ...sp[3]);
+    h('div.outcome-label', { class: sp[2], text: sp[1] }), sp[3]);
 }
 
 function buildMetaLine(t) {
@@ -559,11 +548,10 @@ export function buildThreadHeader(t) {
 
 function answerPlaceholder(t) {
   const n = t?.number !== undefined ? ticketRef(t) : 'this ticket';
-  if (t.status === 'question') return 'Answer ' + n;
-  if (t.status === 'pr_open') return 'Ask for a change on ' + n;
-  if (['running', 'queued', 'waiting_ci'].includes(t.status)) return `Add something for ${n} when this finishes`;
-  if (t.status === 'closed') return 'Ask for a new PR on ' + n;
-  return ['failed', 'stopped', 'no_pr'].includes(t.status) ? `Add a note on ${n} and try again` : 'Add something for ' + n;
+  return { question: 'Answer ' + n, pr_open: 'Ask for a change on ' + n, closed: 'Ask for a new PR on ' + n,
+    running: `Add something for ${n} when this finishes`, queued: `Add something for ${n} when this finishes`,
+    waiting_ci: `Add something for ${n} when this finishes`, failed: `Add a note on ${n} and try again`,
+    stopped: `Add a note on ${n} and try again`, no_pr: `Add a note on ${n} and try again` }[t.status] || 'Add something for ' + n;
 }
 export function autosizeAnswer(el) {
   if (!el) return;

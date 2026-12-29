@@ -51,27 +51,23 @@ class Cluster(_Runtime):
 
     def status(self, job, attempt):
         data = self.call("GET", f"/tf-{job}-{attempt}")
-        if not data:
-            return "missing"
-        return "ended" if self._condition_ended(data.get("status", {})) else "running"
+        return "missing" if not data else "ended" if self._condition_ended(data.get("status", {})) else "running"
 
     def delete(self, job, attempt):
-        if attempt:
-            self.call("DELETE", f"/tf-{job}-{attempt}", {"propagationPolicy": "Background"})
+        if attempt: self.call("DELETE", f"/tf-{job}-{attempt}", {"propagationPolicy": "Background"})
 
     def _job_body(self, job, attempt, deadline, image):
         container = dict(name="agent", image=image, command=["python3", "/app/factory/worker.py"],
-                         env=[dict(name="TF_INTERNAL", value=self.internal),
-                              dict(name="TF_GRANT", value=self.token(job, attempt))],
-                         resources=dict(requests=dict(cpu="500m", memory="768Mi"), limits=dict(cpu="1", memory="1Gi", **{"ephemeral-storage": "2Gi"})),
+                         env=[dict(name="TF_INTERNAL", value=self.internal), dict(name="TF_GRANT", value=self.token(job, attempt))],
+                         resources=dict(requests=dict(cpu="500m", memory="768Mi"),
+                                        limits=dict(cpu="1", memory="1Gi", **{"ephemeral-storage": "2Gi"})),
                          securityContext=dict(allowPrivilegeEscalation=False, capabilities=dict(drop=["ALL"])))
         pod = dict(automountServiceAccountToken=False, restartPolicy="Never", containers=[container],
                    securityContext=dict(runAsNonRoot=True, runAsUser=1000, seccompProfile=dict(type="RuntimeDefault")))
-        template = dict(metadata=dict(labels=dict(app="agent")), spec=pod)
-        spec = dict(backoffLimit=0, ttlSecondsAfterFinished=300, template=template,
+        spec = dict(backoffLimit=0, ttlSecondsAfterFinished=300,
+                    template=dict(metadata=dict(labels=dict(app="agent")), spec=pod),
                     activeDeadlineSeconds=max(1, deadline - int(time.time())))
-        return dict(apiVersion="batch/v1", kind="Job",
-                    metadata=dict(name=f"tf-{job}-{attempt}"), spec=spec)
+        return dict(apiVersion="batch/v1", kind="Job", metadata=dict(name=f"tf-{job}-{attempt}"), spec=spec)
 
     def start(self, job, attempt, deadline, image):
         self.call("POST", data=self._job_body(job, attempt, deadline, image))
@@ -82,48 +78,29 @@ class DockerCluster(_Runtime):
         super().__init__(config, config.get("TF_GATE_HOST") or "factory")
         self.network = config.get("TF_DOCKER_NETWORK") or "factory-gate"
         socket_path = config.get("TF_DOCKER_SOCKET") or "/var/run/docker.sock"
-        self.client = client or httpx.Client(
-            transport=transport or httpx.HTTPTransport(uds=socket_path),
-            base_url="http://docker",
-            timeout=15,
-        )
+        self.client = client or httpx.Client(transport=transport or httpx.HTTPTransport(uds=socket_path),
+                                             base_url="http://docker", timeout=15)
 
     def _call(self, method, path, data=None, ok=()):
-        try:
-            r = self.client.request(method, path, json=data)
-        except (httpx.HTTPError, OSError):
-            raise RuntimeError("Docker unavailable.") from None
-        if r.status_code in ok:
-            return None
-        if not r.is_success:
-            raise RuntimeError("Docker rejected the request.")
+        try: r = self.client.request(method, path, json=data)
+        except (httpx.HTTPError, OSError): raise RuntimeError("Docker unavailable.") from None
+        if r.status_code in ok: return None
+        if not r.is_success: raise RuntimeError("Docker rejected the request.")
         return r.json() if r.content else None
 
     def status(self, job, attempt):
         data = self._call("GET", f"/containers/tf-{job}-{attempt}/json", ok=(404,))
-        if not data:
-            return "missing"
+        if not data: return "missing"
         state = data.get("State") or {}
-        if state.get("Running") is True or state.get("Status") in ("created", "running", "restarting"):
-            return "running"
-        return "ended"
+        return "running" if state.get("Running") is True or state.get("Status") in ("created", "running", "restarting") else "ended"
 
     def delete(self, job, attempt):
-        if attempt:
-            self._call("DELETE", f"/containers/tf-{job}-{attempt}?force=1", ok=(404,))
+        if attempt: self._call("DELETE", f"/containers/tf-{job}-{attempt}?force=1", ok=(404,))
 
     def start(self, job, attempt, deadline, image):
         name = f"tf-{job}-{attempt}"
-        body = {
-            "Image": image,
-            "User": "1000:1000",
-            "Cmd": ["python3", "/app/factory/worker.py"],
-            "Env": [f"TF_INTERNAL={self.internal}", f"TF_GRANT={self.token(job, attempt)}"],
-            "HostConfig": {
-                "CapDrop": ["ALL"],
-                "SecurityOpt": ["no-new-privileges:true"],
-                "NetworkMode": self.network,
-            },
-        }
+        body = {"Image": image, "User": "1000:1000", "Cmd": ["python3", "/app/factory/worker.py"],
+                "Env": [f"TF_INTERNAL={self.internal}", f"TF_GRANT={self.token(job, attempt)}"],
+                "HostConfig": {"CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"], "NetworkMode": self.network}}
         self._call("POST", f"/containers/create?name={name}", body, ok=(409,))
         self._call("POST", f"/containers/{name}/start", ok=(304,))

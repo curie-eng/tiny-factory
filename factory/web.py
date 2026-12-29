@@ -256,6 +256,11 @@ def create_app(engine, db, config, providers=None):
         link = '<a class="btn" href="/auth/github">Continue with GitHub</a>' if signin()["configured"] else ""
         return ((STATIC / "login.html").read_text().replace("{{github}}", link).replace("{{hidden}}", "").replace("{{error}}", message)), status
 
+    def _redirect_login(clear_cookie=False):
+        response = redirect("/login", 303)
+        if clear_cookie: response.delete_cookie(COOKIE, **cookie_flags())
+        return response
+
     def signed_in(name, token=None, ttl=43200, github=False, version=None, github_id=None):
         # Only the browser holds the random key needed to decrypt this session's GitHub token.
         key = secrets.token_hex(32)
@@ -280,10 +285,8 @@ def create_app(engine, db, config, providers=None):
             conn.execute("SELECT pg_advisory_xact_lock(74129002)")
             conn.execute("DELETE FROM web_attempts WHERE greatest(expires,locked)<=now()")
             row = conn.execute("SELECT *,locked>now() AS blocked FROM web_attempts WHERE bucket=%s", (bucket,)).fetchone()
-            if row and (row["blocked"] or (github and row["attempts"] >= 20)):
-                return False
-            if success:
-                conn.execute("DELETE FROM web_attempts WHERE bucket=%s", (bucket,))
+            if row and (row["blocked"] or (github and row["attempts"] >= 20)): return False
+            if success: conn.execute("DELETE FROM web_attempts WHERE bucket=%s", (bucket,))
             else:
                 conn.execute("""INSERT INTO web_attempts VALUES (%s,1,now()+%s*interval '1 second',NULL)
                     ON CONFLICT(bucket) DO UPDATE SET attempts=web_attempts.attempts+1,
@@ -293,32 +296,30 @@ def create_app(engine, db, config, providers=None):
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
-        if request.method != "POST":
-            return login_page()
+        if request.method != "POST": return login_page()
         if "Origin" in request.headers and request.headers["Origin"].lower().rstrip("/") not in origins:
             return login_page("Cross-site sign-in refused.", 403)
         name = request.form.get("username", "").strip()
         password = users.get(name, (None, ""))[1]
         valid = secrets.compare_digest(password.encode(), request.form.get("password", "").encode()) and bool(password)
-        if not permit("user:" + (name if password else ""), valid):
-            return login_page("Too many attempts. Try again later.", 429)
+        if not permit("user:" + (name if password else ""), valid): return login_page("Too many attempts. Try again later.", 429)
         return signed_in(name) if valid else login_page("Wrong username or password.", 401)
 
     @app.post("/logout")
     def logout():
-        with db.connection() as conn:
-            conn.execute("DELETE FROM web_sessions WHERE sid=%s", (g.sid,))
-        response = redirect("/login", 303)
-        response.delete_cookie(COOKIE, **cookie_flags())
-        return response
+        with db.connection() as conn: conn.execute("DELETE FROM web_sessions WHERE sid=%s", (g.sid,))
+        return _redirect_login(clear_cookie=True)
+
+    def _github_oauth_ready(bucket):
+        sig = signin()
+        if not sig["configured"]: abort(404)
+        if not permit(bucket, github=True): return None, login_page("Too many GitHub sign-in attempts.", 429)
+        return sig, None
 
     @app.get("/auth/github")
     def github_start():
-        sig = signin()
-        if not sig["configured"]:
-            abort(404)
-        if not permit("start", github=True):
-            return login_page("Too many GitHub sign-in attempts.", 429)
+        sig, refused = _github_oauth_ready("start")
+        if refused: return refused
         state, browser, verifier = (secrets.token_hex(32) for _ in range(3))
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
         with db.connection() as conn:
@@ -326,35 +327,33 @@ def create_app(engine, db, config, providers=None):
             conn.execute("""INSERT INTO web_oauth(state,browser,verifier,signin_version,expires)
                             VALUES (%s,%s,%s,%s,now()+interval '10 minutes')""",
                          (digest(state), digest(browser), verifier, sig["version"]))
-        query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state, code_challenge=challenge, code_challenge_method="S256"))
+        query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state,
+                               code_challenge=challenge, code_challenge_method="S256"))
         response = redirect("https://github.com/login/oauth/authorize?" + query, 303)
         response.set_cookie(OAUTH, browser, path="/auth/github", max_age=600, **cookie_flags())
         return response
 
     @app.get("/auth/github/callback")
     def github_callback():
-        sig = signin()
-        if not sig["configured"]:
-            abort(404)
-        if not permit("callback", github=True):
-            return login_page("Too many GitHub sign-in attempts.", 429)
+        sig, refused = _github_oauth_ready("callback")
+        if refused: return refused
         with db.connection() as conn:
-            row = conn.execute("""DELETE FROM web_oauth WHERE state=%s AND browser=%s AND expires>now() RETURNING verifier,signin_version""", (digest(request.args.get("state", "")), digest(request.cookies.get(OAUTH, "")))).fetchone()
+            row = conn.execute(
+                "DELETE FROM web_oauth WHERE state=%s AND browser=%s AND expires>now() RETURNING verifier,signin_version",
+                (digest(request.args.get("state", "")), digest(request.cookies.get(OAUTH, "")))).fetchone()
         code = request.args.get("code")
         if not row or not code or request.args.get("error") or row["signin_version"] != sig["version"]:
             return login_page("GitHub sign-in expired or was cancelled. Try again.", 400)
         try:
             data = dict(client_id=sig["client_id"], client_secret=sig["secret"], redirect_uri=sig["callback"],
                         code=code, code_verifier=row["verifier"])
-            result = httpx.post("https://github.com/login/oauth/access_token", data=data, headers={"Accept": "application/json"}).raise_for_status().json()
-            token = result["access_token"]
-            ttl = min(43200, int(result.get("expires_in", 43200)))
-            if not isinstance(token, str) or not token or ttl <= 0:
-                raise ValueError
+            result = httpx.post("https://github.com/login/oauth/access_token", data=data,
+                                headers={"Accept": "application/json"}).raise_for_status().json()
+            token, ttl = result["access_token"], min(43200, int(result.get("expires_in", 43200)))
+            if not isinstance(token, str) or not token or ttl <= 0: raise ValueError
             url = config.get("TF_GITHUB_API", "https://api.github.com").rstrip("/") + "/user"
             profile = httpx.get(url, headers={"Authorization": f"Bearer {token}"}).raise_for_status().json()
-            name = profile["login"]
-            account = profile.get("id")
+            name, account = profile["login"], profile.get("id")
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return login_page("GitHub sign-in was refused.", 400)
         if not isinstance(name, str) or name.lower() not in allowed:
@@ -400,35 +399,27 @@ def create_app(engine, db, config, providers=None):
         if missing is not None:
             data["missing_setup"] = missing
         tag = digest(current.checksum + app.json.dumps(data, sort_keys=True))
-        if request.if_none_match.contains_weak(tag):
-            response = Response(status=304)
-        else:
-            header = app.json.dumps(dict(data, now=int(time.time())))
-            response = Response(header[:-1] + ',"tickets":' + current.tickets + '}', mimetype="application/json")
+        response = (Response(status=304) if request.if_none_match.contains_weak(tag) else Response(
+            app.json.dumps(dict(data, now=int(time.time())))[:-1] + ',"tickets":' + current.tickets + '}',
+            mimetype="application/json"))
         response.set_etag(tag)
         return response
 
     @app.route("/api/providers", methods=["GET", "POST"])
     def provider_settings():
-        if providers is None:
-            return error(503, "Provider setup unavailable.")
+        if providers is None: return error(503, "Provider setup unavailable.")
         try:
-            if request.method in ("POST", "PATCH"):
-                providers.update(request.form)
+            if request.method in ("POST", "PATCH"): providers.update(request.form)
             return jsonify(providers.status())
-        except providers.invalid as exc:
-            return error(400, str(exc))
+        except providers.invalid as exc: return error(400, str(exc))
 
     @app.get("/api/labels")
     def labels():
-        try:
-            return jsonify(engine.label_options())
-        except (ValueError, RuntimeError):
-            return error(503, "Ticket labels unavailable.")
+        try: return jsonify(engine.label_options())
+        except (ValueError, RuntimeError): return error(503, "Ticket labels unavailable.")
 
     @app.get("/api/settings")
-    def settings():
-        return jsonify(engine.settings())
+    def settings(): return jsonify(engine.settings())
 
     def output_page(ticket, after):
         lines = engine.output(ticket, after)
@@ -437,8 +428,7 @@ def create_app(engine, db, config, providers=None):
     @app.get("/api/output")
     def output():
         ticket = number(request.args.get("ticket"))
-        if not ticket:
-            return error(400, "A ticket number is required.")
+        if not ticket: return error(400, "A ticket number is required.")
         return jsonify(output_page(ticket, number(request.args.get("after"), 0)))
 
     @app.get("/api/runs/<int:ticket>/<int:run>/trace")
@@ -447,43 +437,36 @@ def create_app(engine, db, config, providers=None):
             return error(403, "Your account has read-only access.")
         with db.connection() as conn:
             row = conn.execute("""
-                WITH runs AS (
-                  SELECT run FROM logs WHERE ticket=%(ticket)s GROUP BY run
-                  UNION SELECT id FROM jobs WHERE ticket=%(ticket)s
-                ), ordinals AS (
-                  SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
-                  FROM runs JOIN inbox ON number=%(ticket)s
-                )
-                SELECT o.ordinal, o.run AS run_id, inbox.data->'number' AS number,
-                       inbox.data->>'title' AS title, inbox.data->>'body' AS body,
-                       inbox.data->>'ticket_url' AS ticket_url, inbox.data->>'identifier' AS identifier,
-                       inbox.data->>'started_by' AS started_by, inbox.data->'created_at' AS created_at,
-                       inbox.data->'updated_at' AS updated_at, inbox.data->'run' AS run,
-                       inbox.data->>'status' AS status, inbox.data->'cost_usd' AS cost_usd,
-                       inbox.data->'tested' AS tested, inbox.data->'impact' AS impact, inbox.data->'run_history' AS run_history,
-                       inbox.data->'impact_reasons' AS impact_reasons, inbox.data->'review' AS review,
-                       j.spent, j.result->'checks' AS job_checks, j.result->'tested' AS job_tested,
-                       j.result->'impact' AS job_impact, j.result->'impact_reasons' AS job_impact_reasons,
-                       j.result->'review' AS job_review, j.result->>'status' AS job_status
-                FROM ordinals o JOIN inbox ON number=%(ticket)s
-                LEFT JOIN jobs j ON j.id=o.run
+                WITH runs AS (SELECT run FROM logs WHERE ticket=%(ticket)s GROUP BY run
+                              UNION SELECT id FROM jobs WHERE ticket=%(ticket)s),
+                     ordinals AS (SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
+                                  FROM runs JOIN inbox ON number=%(ticket)s)
+                SELECT o.ordinal, o.run AS run_id, inbox.data, j.spent, j.result
+                FROM ordinals o JOIN inbox ON number=%(ticket)s LEFT JOIN jobs j ON j.id=o.run
                 WHERE o.ordinal=%(run)s
             """, dict(ticket=ticket, run=run)).fetchone()
             if not row:
                 return error(404, "Run trace not found.")
-            logs = conn.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq", (ticket, row["run_id"])).fetchall()
-        pick = lambda key: row[key] if row[key] is not None else row[key.removeprefix("job_")]
-        history = next((x for x in row["run_history"] or [] if x.get("run") == row["ordinal"]), {})
+            logs = conn.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
+                                (ticket, row["run_id"])).fetchall()
+        data, res = row["data"] or {}, row["result"] or {}
+        pick = lambda key: res[key] if res.get(key) is not None else data.get(key)
+        history = next((x for x in data.get("run_history") or [] if x.get("run") == row["ordinal"]), {})
         hist_review = {"verdict": history["verdict"]} if history.get("verdict") else None
-        tested = pick("job_tested") or []
-        checks = row["job_checks"] if row["job_checks"] is not None else [item for item in tested if isinstance(item, str) and item.startswith("ran `")]
-        ticket_data = {key: row[key] for key in row if not key.startswith("job_") and key not in ("ordinal", "run_id", "spent") and row[key] is not None}
-        if history: ticket_data.update({k: history.get(k) for k in ("status", "cost_usd", "impact")}, review=hist_review)
+        tested = pick("tested") or []
+        checks = res["checks"] if res.get("checks") is not None else [
+            item for item in tested if isinstance(item, str) and item.startswith("ran `")]
+        keys = ("number", "title", "body", "ticket_url", "identifier", "started_by", "created_at",
+                "updated_at", "run", "status", "cost_usd", "tested", "impact", "run_history", "impact_reasons", "review")
+        ticket_data = {k: data[k] for k in keys if data.get(k) is not None}
+        if history:
+            ticket_data.update({k: history.get(k) for k in ("status", "cost_usd", "impact")}, review=hist_review)
+        cost = history.get("cost_usd") if history else (data["cost_usd"] if data.get("cost_usd") is not None else row["spent"])
         trace = {"ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs],
-                 "checks": checks, "tested": tested, "impact": history.get("impact") if history else pick("job_impact"),
-                 "impact_reasons": pick("job_impact_reasons"), "review": hist_review if history else pick("job_review"),
-                 "cost_usd": history.get("cost_usd") if history else (row["cost_usd"] if row["cost_usd"] is not None else row["spent"]),
-                 "spend": row["spent"], "status": history.get("status") if history else (row["job_status"] or row["status"])}
+                 "checks": checks, "tested": tested, "impact": history.get("impact") if history else pick("impact"),
+                 "impact_reasons": pick("impact_reasons"), "review": hist_review if history else pick("review"),
+                 "cost_usd": cost, "spend": row["spent"],
+                 "status": history.get("status") if history else (res.get("status") or data.get("status"))}
         return jsonify(scrub_secrets(redact(trace), trace_secrets))
 
     def audit(action, ids, outcome):
@@ -491,8 +474,11 @@ def create_app(engine, db, config, providers=None):
         with db.connection() as conn:
             conn.execute("INSERT INTO web_audit(actor,github,action,tickets,outcome) VALUES (%s,%s,%s,%s,%s)", (user["login"], user["github"] is not None, action, ids, outcome))
 
+    def req_data():
+        return (request.get_json(silent=True) if request.is_json else request.form.to_dict()) or {}
+
     def eval_body():
-        data = dict((request.get_json(silent=True) if request.is_json else request.form.to_dict()) or {})
+        data = dict(req_data())
         for key in ("cases", "variants", "held_out_files"):
             if isinstance(data.get(key), str):
                 try: data[key] = json.loads(data[key])
@@ -504,11 +490,19 @@ def create_app(engine, db, config, providers=None):
         except ValueError as exc: return error(status, str(exc))
         except BlockingIOError: return error(409, "Someone is already acting on this. Refresh before trying again.")
 
-    @app.post("/api/evals/cases")
-    def eval_cases(): return eval_ok(lambda: {"case": engine.eval_case(eval_body(), g.user["login"])})
-
-    @app.patch("/api/evals/cases/<int:case_id>")
-    def eval_case_update(case_id): return eval_ok(lambda: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])})
+    for route, methods, fn, extra in (
+        ("/api/evals/cases", ["POST"], lambda: {"case": engine.eval_case(eval_body(), g.user["login"])}, {}),
+        ("/api/evals/cases/<int:case_id>", ["PATCH"],
+         lambda case_id: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])}, {}),
+        ("/api/evals/suites/<int:suite_id>", ["GET"],
+         lambda suite_id: engine.eval_suite_results(suite_id), {"status": 404}),
+        ("/api/lessons/<int:lesson_id>", ["PATCH"],
+         lambda lesson_id: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])}, {}),
+        ("/api/lessons/<int:lesson_id>/promote", ["POST"],
+         lambda lesson_id: {"lesson": engine.promote_lesson(lesson_id, g.user["login"])}, {}),
+    ):
+        app.add_url_rule(route, endpoint=route, methods=methods,
+                         view_func=lambda _fn=fn, _ex=extra, **kw: eval_ok(lambda: _fn(**kw), **_ex))
 
     @app.route("/api/evals/suites", methods=["POST", "GET"])
     def eval_suites():
@@ -516,38 +510,34 @@ def create_app(engine, db, config, providers=None):
         if g.user["role"] != "admin": return error(403, "Administrator access is required.")
         return eval_ok(lambda: {"suite": engine.eval_suite(eval_body(), g.user["login"])})
 
-    @app.get("/api/evals/suites/<int:suite_id>")
-    def eval_suite_get(suite_id): return eval_ok(lambda: engine.eval_suite_results(suite_id), status=404)
-
     @app.route("/api/lessons", methods=["GET", "POST"])
     def lessons():
         if request.method == "GET": return jsonify(ok=True, lessons=engine.lessons())
         return eval_ok(lambda: {"lesson": engine.create_lesson(eval_body(), g.user["login"])})
 
-    @app.patch("/api/lessons/<int:lesson_id>")
-    def lesson_update(lesson_id): return eval_ok(lambda: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])})
-
-    @app.post("/api/lessons/<int:lesson_id>/promote")
-    def lesson_promote(lesson_id): return eval_ok(lambda: {"lesson": engine.promote_lesson(lesson_id, g.user["login"])})
-
     @app.route("/api/tokens", methods=["GET", "POST"])
     def tokens():
         if request.method in ("POST", "PATCH"):
-            data = request.get_json(silent=True) or request.form.to_dict()
+            data = req_data()
             name, role = str(data.get("name", "")).strip(), str(data.get("role", "")).strip()
-            if not name or len(name) > 100 or role not in {"viewer", "member", "admin"}: return error(400, "Enter a token name and choose a valid role.")
+            if not name or len(name) > 100 or role not in {"viewer", "member", "admin"}:
+                return error(400, "Enter a token name and choose a valid role.")
             token = "tf_" + secrets.token_urlsafe(24)
             with db.connection() as conn:
-                conn.execute("INSERT INTO web_tokens(token_hash,name,role) VALUES (%s,%s,%s)", (digest(token), name, role))
+                conn.execute("INSERT INTO web_tokens(token_hash,name,role) VALUES (%s,%s,%s)",
+                             (digest(token), name, role))
             audit("create_token", [0], "ok")
             return jsonify(ok=True, id=digest(token), token=token, name=name, role=role)
         with db.connection() as conn:
-            rows = conn.execute("SELECT token_hash,token_hash AS id,name,role,created FROM web_tokens ORDER BY created,name").fetchall()
-        items = [dict(r, mounted=False) for r in rows] + [dict(id=h, token_hash=h, name=n, role=r, created=None, mounted=True) for h, (n, r) in api_tokens.items()]
-        return jsonify(ok=True, tokens=items)
+            rows = conn.execute(
+                "SELECT token_hash,token_hash AS id,name,role,created FROM web_tokens ORDER BY created,name").fetchall()
+        mounted = [dict(id=h, token_hash=h, name=n, role=r, created=None, mounted=True)
+                   for h, (n, r) in api_tokens.items()]
+        return jsonify(ok=True, tokens=[dict(r, mounted=False) for r in rows] + mounted)
+
     @app.post("/api/tokens/revoke")
     def token_revoke():
-        data = request.get_json(silent=True) or request.form.to_dict()
+        data = req_data()
         key = str(data.get("id") or data.get("token_hash") or data.get("token") or data.get("name") or "").strip()
         key = digest(key) if key.startswith("tf_") else key
         with db.connection() as conn:
@@ -564,35 +554,33 @@ def create_app(engine, db, config, providers=None):
             fields = {k: v for k, v in fields.items() if k != "csrf"}
         if cmd == "settings":
             if "labels" in fields and isinstance(fields["labels"], str):
-                try:
-                    fields["labels"] = json.loads(fields["labels"])
-                except (ValueError, RecursionError):
-                    return fail(400, "Invalid labels.")
+                try: fields["labels"] = json.loads(fields["labels"])
+                except (ValueError, RecursionError): return fail(400, "Invalid labels.")
             problem = validate_settings(fields, config["TF_REPO"])
             if problem: return fail(200, problem[1], problem[0])
         elif cmd in ("dismiss", "undo"):
             raw = raw if raw is not None else (n if n is not None else fields.get("t", fields.get("tickets", fields.get("number", ""))))
             raw = ",".join(str(x) for x in raw) if isinstance(raw, list) else str(raw)
             tickets = list(dict.fromkeys(number(s) for s in raw.split(",") if s.strip()))
-            if not tickets or None in tickets or len(tickets) > 500 or (n is not None and not number(n)): return fail(400, "Provide between 1 and 500 positive ticket numbers.")
+            if not tickets or None in tickets or len(tickets) > 500 or (n is not None and not number(n)):
+                return fail(400, "Provide between 1 and 500 positive ticket numbers.")
             fields = {"tickets": tickets}
         elif cmd not in ("pause", "resume"):
             raw = raw if raw is not None else (n if n is not None else fields.get("t", fields.get("number", "")))
             ticket = number(fields.get("number", raw) if cmd == "message" else raw)
             if not ticket: return fail(400, "A ticket number is required.")
-            if cmd in ("merge", "close", "fix_conflict") and not str(fields.get("sha", "")).strip(): return fail(400, "A commit id is required.")
-        user = g.user
-        github = user["github"] is not None
-        outcome = "error"
+            if cmd in ("merge", "close", "fix_conflict") and not str(fields.get("sha", "")).strip():
+                return fail(400, "A commit id is required.")
+        user, github, outcome = g.user, g.user["github"] is not None, "error"
         try:
             if github:
                 key = base64.urlsafe_b64encode(bytes.fromhex(request.cookies[COOKIE]))
                 token = Fernet(key).decrypt(user["github"]).decode()
             try:
-                extra = {"github_id": gid} if github and type(gid := user.get("github_id")) is int and 0 < gid < 2**53 else {}
+                gid = user.get("github_id")
+                extra = {"github_id": gid} if github and type(gid) is int and 0 < gid < 2**53 else {}
                 result = engine.action(cmd, ticket, fields, user["login"], token=token, **extra)
-            except ValueError as exc:
-                return fail(200, str(exc))
+            except ValueError as exc: return fail(200, str(exc))
             except BlockingIOError:
                 outcome = "conflict"
                 return fail(409, "Someone is already acting on this. Refresh before trying again.")
@@ -601,10 +589,9 @@ def create_app(engine, db, config, providers=None):
                 result = dict(result, ticket=render_ticket(result["ticket"]))
             return 200, dict(result, ok=True)
         finally:
-            ids = fields["tickets"] if cmd in ("dismiss", "undo") else [ticket or 0]
-            audit(cmd, ids, outcome)
+            audit(cmd, fields["tickets"] if cmd in ("dismiss", "undo") else [ticket or 0], outcome)
     def action(cmd, n=None):
-        fields = request.get_json(silent=True) if request.is_json else request.form.to_dict()
+        fields = req_data()
         status, data = perform(cmd, fields if isinstance(fields, dict) else {}, n=n, raw=n or request.args.get("t"))
         return jsonify(data), status
 
@@ -632,40 +619,36 @@ def create_app(engine, db, config, providers=None):
             if not ticket: raise ValueError("A valid ticket number is required.")
             return ticket
         if name == "get_output":
-            n, after = number(args.get("ticket", args.get("number"))), number(args.get("after"), 0) if args.get("after") is not None else 0
+            n = number(args.get("ticket", args.get("number")))
             if not n: raise ValueError("A ticket number is required.")
-            return output_page(n, after)
+            return output_page(n, number(args.get("after"), 0) if args.get("after") is not None else 0)
         if name == "get_settings":
             _require_role(role, "admin")
             settings, status = dict(engine.settings()), redact(providers.status()) if providers is not None else {}
             return dict(settings, settings=settings, providers=status, provider_status=status)
+        if name in ("eval_action", "lesson_action"):
+            cmd, login = str(args.get("action") or "").replace("-", "_"), g.user["login"]
+            key_id = number(args.get("id", args.get("case_id" if name == "eval_action" else "lesson_id")))
+            ops = ({
+                "create_case": ("member", lambda: {"case": engine.eval_case(args, login)}),
+                "update_case": ("member", lambda: {"case": engine.update_eval_case(key_id, args, login)}),
+                "create_suite": ("admin", lambda: {"suite": engine.eval_suite(args, login)}),
+                "get_suite": ("viewer", lambda: engine.eval_suite_results(number(args.get("id", args.get("suite_id"))))),
+            } if name == "eval_action" else {
+                "list": ("viewer", lambda: {"lessons": engine.lessons()}),
+                "create": ("member", lambda: {"lesson": engine.create_lesson(args, login)}),
+                "dismiss": ("member", lambda: {"lesson": engine.update_lesson(key_id, dict(args, status="dismissed"), login)}),
+                "promote": ("member", lambda: {"lesson": engine.promote_lesson(key_id, login)}),
+            })
+            if cmd not in ops: raise ValueError(f"Invalid {name.split('_')[0]} action.")
+            _require_role(role, ops[cmd][0])
+            return dict(ok=True, **ops[cmd][1]())
         if name == "ticket_action":
             _require_role(role, "member")
             cmd = str(args.get("action") or "").replace("-", "_")
             if cmd not in TICKET_ACTIONS: raise ValueError("Invalid ticket action.")
             fields = {k: v for k, v in args.items() if k in ("number", "sha", "text", "id", "t", "tickets")}
             status, result = perform(cmd, fields, raw=args.get("ticket", args.get("number", args.get("t"))))
-        elif name in ("eval_action", "lesson_action"):
-            cmd = str(args.get("action") or "").replace("-", "_")
-            login = g.user["login"]
-            if name == "eval_action":
-                ops = {
-                    "create_case": ("member", lambda: {"case": engine.eval_case(args, login)}),
-                    "update_case": ("member", lambda: {"case": engine.update_eval_case(number(args.get("id", args.get("case_id"))), args, login)}),
-                    "create_suite": ("admin", lambda: {"suite": engine.eval_suite(args, login)}),
-                    "get_suite": ("viewer", lambda: engine.eval_suite_results(number(args.get("id", args.get("suite_id"))))),
-                }
-            else:
-                lid = number(args.get("id", args.get("lesson_id")))
-                ops = {
-                    "list": ("viewer", lambda: {"lessons": engine.lessons()}),
-                    "create": ("member", lambda: {"lesson": engine.create_lesson(args, login)}),
-                    "dismiss": ("member", lambda: {"lesson": engine.update_lesson(lid, dict(args, status="dismissed"), login)}),
-                    "promote": ("member", lambda: {"lesson": engine.promote_lesson(lid, login)}),
-                }
-            if cmd not in ops: raise ValueError(f"Invalid {name.split('_')[0]} action.")
-            _require_role(role, ops[cmd][0])
-            return dict(ok=True, **ops[cmd][1]())
         elif name == "factory_control":
             _require_role(role, "admin")
             cmd = str(args.get("action") or "")

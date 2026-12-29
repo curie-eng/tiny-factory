@@ -26,12 +26,10 @@ def _require(ok, message):
 def public_ip(value):
     try:
         ip = ipaddress.ip_address(value)
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        return ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local
-                                      or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
-    except ValueError:
-        return False
+        ip = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+        return ip.is_global and not any((ip.is_private, ip.is_loopback, ip.is_link_local,
+                                        ip.is_reserved, ip.is_multicast, ip.is_unspecified))
+    except ValueError: return False
 
 
 def model_url(raw):
@@ -39,33 +37,22 @@ def model_url(raw):
              and "\\" not in raw, "Enter an HTTPS base URL.")
     _require("@" not in raw and "?" not in raw and "#" not in raw,
              "Use a base URL without credentials, a query string or a fragment.")
-    try:
-        parsed = urlsplit(raw)
-        port = parsed.port
-    except ValueError:
-        raise InvalidSetup("Enter a valid HTTPS base URL.") from None
+    try: parsed, port = urlsplit(raw), urlsplit(raw).port
+    except ValueError: raise InvalidSetup("Enter a valid HTTPS base URL.") from None
     _require(parsed.scheme == "https" and parsed.hostname, "Use an HTTPS base URL.")
     _require(parsed.username is None and parsed.password is None, "Remove credentials from the base URL.")
     _require(not parsed.query and not parsed.fragment, "Remove the query string or fragment from the base URL.")
     _require(port is None or 1 <= port <= 65535, "Enter a valid port in the base URL.")
     host = parsed.hostname.lower()
-    netloc = f"[{host}]" if ":" in host else host
-    if port is not None and port != 443:
-        netloc += f":{port}"
+    netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port is not None and port != 443 else "")
     return f"https://{netloc}{parsed.path.rstrip('/')}", host, port or 443
 
 
 def model_addresses(host, port):
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        raise InvalidSetup("The base URL host could not be resolved.") from None
-    ips = []
-    for info in infos:
-        ip = info[4][0]
-        _require(public_ip(ip), "The base URL must resolve only to public addresses.")
-        if ip not in ips:
-            ips.append(ip)
+    try: infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError: raise InvalidSetup("The base URL host could not be resolved.") from None
+    ips = list(dict.fromkeys(info[4][0] for info in infos))
+    for ip in ips: _require(public_ip(ip), "The base URL must resolve only to public addresses.")
     _require(ips, "The base URL host could not be resolved.")
     return ips
 
@@ -141,42 +128,33 @@ class Providers:
                                 fields={k: values.get(k, "") for k in fields})
             if name == "model":
                 result[name]["key_present"] = bool(values.get("key"))
-                if not values.get("model"):
-                    result[name]["fields"].pop("model", None)
+                if not values.get("model"): result[name]["fields"].pop("model", None)
                 if not changes.get("model") and self.env_model:
-                    result[name].update(configured=True, mounted=True, key_present=True,
-                                        env=dict(self.env_model))
+                    result[name].update(configured=True, mounted=True, key_present=True, env=dict(self.env_model))
         return result
 
     def model_config(self, c=None):
         version, changes = self.read(c)
         values = (self.defaults | changes).get("model")
-        model = dict(values) if isinstance(values, dict) and all(values.get(k) for k in ("base_url", "key")) else None
-        return version, model
+        return version, dict(values) if isinstance(values, dict) and all(values.get(k) for k in ("base_url", "key")) else None
 
     def route(self, token):
         return json.loads(self.box.decrypt(token)) if self.box and token else None
 
     def set_model(self, c, model):
-        if not self.box:
-            return
+        if not self.box: return
         version, changes = self.read(c)
         old = (self.defaults | changes).get("model")
-        if not isinstance(old, dict) or old.get("model") == model:
-            return
+        if not isinstance(old, dict) or old.get("model") == model: return
         changes["model"] = dict(old, model=model)
-        if not self._write(c, version, changes):
-            raise ValueError("Settings changed. Reload Admin before saving.")
+        if not self._write(c, version, changes): raise ValueError("Settings changed. Reload Admin before saving.")
 
-    def model(self, c=None):
-        return self.model_config(c)[1]
+    def model(self, c=None): return self.model_config(c)[1]
+    def model_addresses(self, host, port): return model_addresses(host, port)
 
     def model_target(self, raw):
         base, host, port = model_url(raw)
         return host, port, urlsplit(base).path.rstrip("/") + "/chat/completions"
-
-    def model_addresses(self, host, port):
-        return model_addresses(host, port)
 
     def update(self, form):
         name, action = form.get("provider"), form.get("action")
@@ -296,20 +274,17 @@ class Providers:
                 except ValueError as exc:
                     raise InvalidSetup(str(exc)) from None
             elif name == "slack":
-                _require(all(re.fullmatch("[UW][A-Z0-9]{8,}", uid) for uid in users),
-                         "Copy each Slack member ID from their profile.")
+                _require(all(re.fullmatch("[UW][A-Z0-9]{8,}", uid) for uid in users), "Copy each Slack member ID from their profile.")
                 _require(v["bot_token"].startswith("xoxb-") and v["app_token"].startswith("xapp-")
                          and re.fullmatch("[CG][A-Z0-9]+", v["channel"]),
                          "Use xoxb and xapp tokens and a channel ID starting with C or G.")
                 with httpx.Client(base_url="https://slack.com/api/", timeout=8) as client:
                     def call(method, token, **params):
-                        response = client.post(method, headers={"Authorization": "Bearer " + v[token]}, data=params)
-                        result = response.raise_for_status().json()
+                        result = client.post(method, headers={"Authorization": "Bearer " + v[token]}, data=params).raise_for_status().json()
                         _require(result.get("ok"), "Check Slack tokens, app scopes and channel access.")
                         return result
                     bot = call("auth.test", "bot_token")
-                    try:
-                        channel = call("conversations.info", "bot_token", channel=v["channel"])["channel"]
+                    try: channel = call("conversations.info", "bot_token", channel=v["channel"])["channel"]
                     except InvalidSetup:
                         call("conversations.history", "bot_token", channel=v["channel"], limit=1)
                         channel = {"is_member": True}
@@ -317,8 +292,7 @@ class Providers:
                              "Invite the bot to an active channel.")
                     _require(call("apps.connections.open", "app_token").get("url", "").startswith("wss://"),
                              "Enable Socket Mode and grant connections:write.")
-        except InvalidSetup:
-            raise
+        except InvalidSetup: raise
         except Exception:
             raise InvalidSetup(dict(github="Check the App ID, private key and repository installation.",
                                     bitbucket="Check the Bitbucket token, username and repository access.",

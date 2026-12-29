@@ -96,8 +96,7 @@ export const stripAnsi = (s) => String(s ?? '').replace( /\x1b\][^\x07\x1b]*(?:\
 export const workKey = (n, run) => `${n}:${run}`;
 export const refreshInbox = () => { if (S.route === 'inbox' || S.route === 'admin') renderInbox({ preserve: true }); };
 function showInbox(opts = {}) {
-  if (!S.data) return;
-  renderInbox({ preserve: true, ...opts });
+  if (S.data) renderInbox({ preserve: true, ...opts });
 }
 export const setMineOnly = (on) => {
   S.mineOnly = !!on;
@@ -111,13 +110,8 @@ export const syncChatLatest = (pane) => {
 };
 export const setIf = (el, prop, val) => { if (el && el[prop] !== val) el[prop] = val; };
 export const setAttrIf = (el, attr, val) => { if (el && el.getAttribute(attr) !== val) el.setAttribute(attr, val); };
-export const cycleIndex = (len, cur, key) => {
-  if (!len) return -1;
-  if (key === 'Home') return 0;
-  if (key === 'End') return len - 1;
-  const d = (key === 'ArrowDown' || key === 'ArrowRight') ? 1 : -1;
-  return (cur < 0 ? 0 : cur + d + len) % len;
-};
+export const cycleIndex = (len, cur, key) => !len ? -1 : key === 'Home' ? 0 : key === 'End' ? len - 1
+  : (cur < 0 ? 0 : cur + ((key === 'ArrowDown' || key === 'ArrowRight') ? 1 : -1) + len) % len;
 
 function appendKids(el, kids) {
   for (const kid of kids) {
@@ -165,16 +159,13 @@ export function h(spec, ...args) {
   return el;
 }
 
-export const btn = (spec, ...args) => {
-  const [tag, rest] = typeof spec === 'string' ? [spec, args] : ['button', [spec, ...args]];
+const withTag = (defTag, baseAttrs, spec, args) => {
+  const [tag, rest] = typeof spec === 'string' ? [spec, args] : [defTag, [spec, ...args]];
   const attrs = rest[0]?.constructor === Object ? rest.shift() : {};
-  return h(tag, { type: 'button', ...attrs }, ...rest);
+  return h(tag, { ...baseAttrs, ...attrs }, ...rest);
 };
-export const extLink = (href, spec, ...args) => {
-  const [tag, rest] = typeof spec === 'string' ? [spec, args] : ['a', [spec, ...args]];
-  const attrs = rest[0]?.constructor === Object ? rest.shift() : {};
-  return h(tag, { href, target: '_blank', rel: 'noopener noreferrer', ...attrs }, ...rest);
-};
+export const btn = (spec, ...args) => withTag('button', { type: 'button' }, spec, args);
+export const extLink = (href, spec, ...args) => withTag('a', { href, target: '_blank', rel: 'noopener noreferrer' }, spec, args);
 export const repoLink = (repo, code, cls) => {
   const slug = String(repo || '');
   const attrs = { class: cls, 'data-repo': '', 'data-repo-key': `${slug}\0${code || ''}` };
@@ -246,11 +237,12 @@ export function safeUrl(u) {
   try { return new URL(s).href; } catch { return null; }
 }
 
+const HOST_NAMES = [[/(^|\.)github\.com$/i, 'GitHub'], [/(^|\.)bitbucket\.org$/i, 'Bitbucket'],
+  [/(^|\.)atlassian\.net$/i, 'Jira'], [/(^|\.)slack\.com$/i, '']];
 export function placeName(url) {
   try {
     const host = new URL(url).hostname.replace(/^www\./i, '');
-    return /(^|\.)github\.com$/i.test(host) ? 'GitHub' : /(^|\.)bitbucket\.org$/i.test(host) ? 'Bitbucket'
-      : /(^|\.)atlassian\.net$/i.test(host) ? 'Jira' : /(^|\.)slack\.com$/i.test(host) ? '' : host;
+    return HOST_NAMES.find(([re]) => re.test(host))?.[1] ?? host;
   } catch { return ''; }
 }
 
@@ -260,10 +252,12 @@ export const fmtTime = (ts) => fmtDate(ts, 'toLocaleTimeString', { hour: '2-digi
 export const fmtFull = (ts) => fmtDate(ts, 'toLocaleString', {
   weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
 });
+export const fmtLiveDuration = (sec, s = Math.max(0, Math.floor(sec))) =>
+  s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
 export const fmtAge = (ts) => {
   if (!ts) return '';
   const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  return d < 60 ? 'now' : d < 3600 ? Math.floor(d / 60) + 'm' : d < 86400 ? Math.floor(d / 3600) + 'h' : Math.floor(d / 86400) + 'd';
+  return d < 60 ? 'now' : d < 86400 ? fmtLiveDuration(d) : Math.floor(d / 86400) + 'd';
 };
 const pad2 = (n) => String(n).padStart(2, '0');
 export const fmtDuration = (sec) => {
@@ -271,8 +265,6 @@ export const fmtDuration = (sec) => {
   const [hh, mm, ss] = [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60];
   return hh ? `${hh}h${pad2(mm)}m` : mm ? `${mm}m${pad2(ss)}s` : `${ss}s`;
 };
-export const fmtLiveDuration = (sec, s = Math.max(0, Math.floor(sec))) =>
-  s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
 export const md = (tag, cls, html, text) => h(tag, { class: cls, ...(html != null ? { html } : { text: text || '' }) });
 
 /* ---------- domain helpers ---------- */
@@ -517,10 +509,8 @@ export async function postAction(url, params, method = 'POST') {
 }
 
 function blankOutput(ticket, finished) {
-  return {
-    ticket, lines: [], seen: new Set(), lastSeq: 0, autoFollow: true, scrollTop: 0,
-    finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false
-  };
+  return { ticket, lines: [], seen: new Set(), lastSeq: 0, autoFollow: true, scrollTop: 0,
+    finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false };
 }
 export function ensureOutputState(t) {
   const n = (t && S.route === 'inbox' && (!isMobile() || S.detailOpen)) ? t.number : null;
@@ -1025,14 +1015,13 @@ export async function init() {
   }
   const ok = await loadState({ initial: true });
   if (ok && S.data?.role === 'admin') await loadSettings();
-  if (ok && S.data) {
-    const cur = parsePath();
-    if (cur.route === 'admin') return renderAdmin();
-    S.detailOpen = !!cur.detail;
-    selectRouteTicket(cur.ticket);
-    const initTicket = S.selected != null ? findTicket(S.selected) : null;
-    if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
-    renderInbox();
-    updateNav();
-  } else if (!S.data) renderLoadError();
+  if (!ok || !S.data) return !S.data && renderLoadError();
+  const cur = parsePath();
+  if (cur.route === 'admin') return renderAdmin();
+  S.detailOpen = !!cur.detail;
+  selectRouteTicket(cur.ticket);
+  const initTicket = S.selected != null ? findTicket(S.selected) : null;
+  if (initTicket?.status === 'question' && initTicket.can_answer === true) S.focusAnswerPending = initTicket.number;
+  renderInbox();
+  updateNav();
 }

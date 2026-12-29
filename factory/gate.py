@@ -24,25 +24,20 @@ class SpendLimit(HTTPException):
 
 
 def _rate(value):
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
+    if value is None or isinstance(value, bool): return None
+    try: number = float(value)
+    except (TypeError, ValueError): return None
     return number if math.isfinite(number) and number >= 0 else None
 
 
 def usage_cost(usage, prices, reserve):
-    if not isinstance(usage, dict):
-        return reserve
+    if not isinstance(usage, dict): return reserve
     cost = _rate(usage.get("cost"))
     if usage.get("is_byok"):
         details = usage.get("cost_details")
         up = _rate(details.get("upstream_inference_cost")) if isinstance(details, dict) else None
         return cost + up if cost is not None and up is not None else None
-    if cost is not None:
-        return cost
+    if cost is not None: return cost
     prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
     details = usage.get("prompt_tokens_details") or {}
     hits = details.get("cached_tokens", 0) if isinstance(details, dict) else -1
@@ -53,21 +48,17 @@ def usage_cost(usage, prices, reserve):
 
 
 def scrub(value):
-    try:
-        return scrub_secrets(value, g.secrets, reject_null=True)
-    except (ValueError, UnicodeEncodeError):
-        abort(400)
+    try: return scrub_secrets(value, g.secrets, reject_null=True)
+    except (ValueError, UnicodeEncodeError): abort(400)
 
 
 def body():
     try:
         data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            abort(400)
+        if not isinstance(data, dict): abort(400)
         json.dumps(data, allow_nan=False)
         return scrub(data)
-    except (ValueError, RecursionError):
-        abort(400)
+    except (ValueError, RecursionError): abort(400)
 
 
 def strings(value):
@@ -156,17 +147,14 @@ def create_gate(db, config, providers=None):
     @app.post("/heartbeat")
     def heartbeat():
         with db.connection() as conn:
-            if not conn.execute(f"UPDATE jobs SET heartbeat={NOW} WHERE {LIVE}", (g.digest,)).rowcount:
-                abort(401)
+            if not conn.execute(f"UPDATE jobs SET heartbeat={NOW} WHERE {LIVE}", (g.digest,)).rowcount: abort(401)
         return {"ok": True}
 
     @app.post("/log")
     def log():
         data = body()
         kind, text = data.get("kind", "agent"), data.get("text")
-        if not isinstance(kind, str) or not re.fullmatch(r"[\w.-]{1,40}", kind):
-            abort(400)
-        if not isinstance(text, str) or not 0 < len(text) <= 65536:
+        if not isinstance(kind, str) or not re.fullmatch(r"[\w.-]{1,40}", kind) or not isinstance(text, str) or not 0 < len(text) <= 65536:
             abort(400)
         return write("", log=(kind, text))
 
@@ -174,24 +162,15 @@ def create_gate(db, config, providers=None):
     @app.post("/result")
     def report():
         data = body()
-        if not isinstance(data.get("summary"), str) or not isinstance(data.get("files", {}), dict):
-            abort(400)
+        if not isinstance(data.get("summary"), str) or not isinstance(data.get("files", {}), dict): abort(400)
         for content in data.get("files", {}).values():
-            if content is None:
-                continue
-            try:
-                decoded = base64.b64decode(content, validate=True)
-            except (TypeError, ValueError):
-                abort(400)
-            if any(secret.encode() in decoded for secret in g.secrets):
-                abort(400)
+            if content is None: continue
+            try: decoded = base64.b64decode(content, validate=True)
+            except (TypeError, ValueError): abort(400)
+            if any(secret.encode() in decoded for secret in g.secrets): abort(400)
         if request.path == "/checkpoint":
-            index = data.get("index")
-            if type(index) is not int or not 0 <= index <= 2**31 - 1:
-                abort(400)
-            partial = data.get("partial") is True
-            cost_key = data.get("cost_key", index)
-            if type(cost_key) not in (int, str) or isinstance(cost_key, bool):
+            index, partial, cost_key = data.get("index"), data.get("partial") is True, data.get("cost_key", data.get("index"))
+            if type(index) is not int or not 0 <= index <= 2**31 - 1 or type(cost_key) not in (int, str) or isinstance(cost_key, bool):
                 abort(400)
             return write(
                 ", checkpoint=%s, task=jsonb_set(task,'{step_totals}',"
@@ -200,10 +179,8 @@ def create_gate(db, config, providers=None):
                 "AND (coalesce((checkpoint->>'index')::int,-1)<%s OR "
                 "(coalesce((checkpoint->>'index')::int,-1)=%s AND %s::boolean))",
                 (index, index, partial))
-        if data.get("status") not in ("pr", "failed", "question", "no_pr"):
-            abort(400)
-        if (not isinstance(data.get("question", ""), str) or not strings(data.get("tested", []))
-                or data["status"] == "question" and not data.get("question", "").strip()):
+        if (data.get("status") not in ("pr", "failed", "question", "no_pr") or not isinstance(data.get("question", ""), str)
+                or not strings(data.get("tested", [])) or data["status"] == "question" and not data.get("question", "").strip()):
             abort(400)
         return write(", result=%s", (Jsonb(data),))
 

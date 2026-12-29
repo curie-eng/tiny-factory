@@ -67,6 +67,24 @@ def _validate_review(data):
         out["lessons"] = [x for x in (" ".join(item.split())[:240] for item in raw) if x][:5]
     return out
 
+def _write_files(repo: Path, files: dict, validate: bool = False) -> None:
+    for rel, encoded in files.items():
+        path = safe_rel_path(repo, rel)
+        if encoded is None:
+            if not path.is_symlink():
+                path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(base64.b64decode(encoded, validate=validate))
+
+def _diff_opcodes(old_bytes: bytes, new_bytes: bytes):
+    return difflib.SequenceMatcher(
+        None, old_bytes.decode("utf-8", "replace").splitlines(), new_bytes.decode("utf-8", "replace").splitlines()
+    ).get_opcodes()
+
+def _format_findings(review: dict) -> str:
+    return "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
+
 def _on_signal(signum: int, _frame: object) -> None:
     global _STOP
     _STOP = signum
@@ -222,30 +240,24 @@ class Client:
     def req(self, method: str, path: str, payload: dict | None = None) -> bytes:
         headers = {"Authorization": f"Bearer {self.grant}"}
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
+        if body is not None: headers["Content-Type"] = "application/json"
         req = urllib.request.Request(f"{self.base_url}{path}", data=body, headers=headers, method=method)
         for attempt in range(5):
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    return resp.read()
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp: return resp.read()
             except urllib.error.HTTPError as exc:
                 print(f"Gate {method} {path} returned HTTP {exc.code}", file=sys.stderr)
-                if method != "GET" or exc.code < 500 or attempt == 4:
-                    raise RuntimeError(f"{method} {path} HTTP {exc.code}") from None
+                if method != "GET" or exc.code < 500 or attempt == 4: raise RuntimeError(f"{method} {path} HTTP {exc.code}") from None
             except (urllib.error.URLError, OSError) as exc:
                 reason = getattr(exc, "reason", exc)
                 print(f"Gate {method} {path}: {type(reason).__name__} errno={getattr(reason, 'errno', None)}", file=sys.stderr)
-                if method != "GET" or attempt == 4:
-                    raise RuntimeError(f"{method} {path} failed: {type(reason).__name__}") from None
+                if method != "GET" or attempt == 4: raise RuntimeError(f"{method} {path} failed: {type(reason).__name__}") from None
             time.sleep(2 ** attempt)
 
     def log(self, kind: str, text: str) -> None:
         if cleaned := cut(text, 240, self.grant):
-            try:
-                self.req("POST", "/log", {"text": cleaned, "kind": kind})
-            except Exception:
-                pass
+            try: self.req("POST", "/log", {"text": cleaned, "kind": kind})
+            except Exception: pass
 
     def checkpoint(self, index: int, summary: str, files: dict[str, str | None], plan: str = "",
                    test_command: str = "", partial: bool = False, active: int | None = None,
@@ -279,7 +291,7 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
     try: grace = float(idle_grace_s if idle_grace_s is not None else os.environ.get("TF_OPENCODE_POST_STOP_GRACE_S") or 15.0)
     except ValueError: grace = 15.0
 
-    def drain(stream, buf, cb=None):
+    def on_drain(stream, buf, cb=None):
         total = 0
         for line in stream:
             if cb:
@@ -289,7 +301,7 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
                 buf.append(line[: 262_144 - total])
                 total += len(buf[-1])
 
-    threads = [threading.Thread(target=drain, args=a, daemon=True) for a in ((proc.stdout, out_buf, on_line), (proc.stderr, err_buf))]
+    threads = [threading.Thread(target=on_drain, args=a, daemon=True) for a in ((proc.stdout, out_buf, on_line), (proc.stderr, err_buf))]
     for t in threads: t.start()
     start, timed_out, finished = time.monotonic(), False, False
     try:
@@ -324,19 +336,13 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
 def write_opencode_config(home: Path, internal_url: str, grant: str, models: list[str]) -> Path:
     cfg_dir = home / ".config" / "opencode"
     cfg_dir.mkdir(parents=True, exist_ok=True)
-    entries = {
-        mid: {
-            "name": mid,
-            "tool_call": True, "reasoning": False, "attachment": False,
-            "limit": {"context": 1000000, "output": 16384},
-        }
-        for raw in models if (mid := raw.strip())
-    }
-    cfg = {
-        "$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False, "snapshot": False, "lsp": False, "formatter": False,
-        "permission": {"*": "allow", "webfetch": "deny", "websearch": "deny", "external_directory": "deny", "doom_loop": "deny"},
-        "provider": {"factory": {"npm": "@ai-sdk/openai-compatible", "name": "Factory", "options": {"baseURL": f"{internal_url.rstrip('/')}/v1", "apiKey": grant}, "models": entries}},
-    }
+    entries = {mid: {"name": mid, "tool_call": True, "reasoning": False, "attachment": False,
+                     "limit": {"context": 1000000, "output": 16384}} for raw in models if (mid := raw.strip())}
+    cfg = {"$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False, "snapshot": False,
+           "lsp": False, "formatter": False,
+           "permission": {"*": "allow", "webfetch": "deny", "websearch": "deny", "external_directory": "deny", "doom_loop": "deny"},
+           "provider": {"factory": {"npm": "@ai-sdk/openai-compatible", "name": "Factory",
+                                    "options": {"baseURL": f"{internal_url.rstrip('/')}/v1", "apiKey": grant}, "models": entries}}}
     path = cfg_dir / "opencode.json"
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2)
@@ -428,41 +434,26 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
             texts, state = [], {"saw_stop": False}
 
             def on_line(line: str) -> None:
-                if not (s := line.strip()):
-                    return
-                try:
-                    ev = json.loads(s)
-                except json.JSONDecodeError:
-                    client.log("raw", s)
-                    return
-                if isinstance(ev, dict) and (mapped := _map_event(ev, texts, state)):
-                    client.log(*mapped)
+                if not (s := line.strip()): return
+                try: ev = json.loads(s)
+                except json.JSONDecodeError: return client.log("raw", s)
+                if isinstance(ev, dict) and (mapped := _map_event(ev, texts, state)): client.log(*mapped)
 
-            def should_finish() -> bool:
-                return bool(state["saw_stop"] and _valid_payload("\n".join(texts), key, allowed))
-
+            should_finish = lambda: bool(state["saw_stop"] and _valid_payload("\n".join(texts), key, allowed))
             attempt_timeout = timeout_s if deadline is None else min(timeout_s, max(0.001, float(deadline) - time.time()))
             code, _out, err = run_process(cmd, repo, env, attempt_timeout, client, "opencode", on_line=on_line, should_finish=should_finish)
-            if state.get("error"):
-                raise RuntimeError(f"opencode error: {cut(state['error'], 300, client.grant)}")
-            if code != 0:
-                raise RuntimeError(f"opencode exited with {code}: {cut(err, 300, client.grant)}")
-            if not state["saw_stop"]:
-                raise RuntimeError("opencode ended without a final stop step")
+            if state.get("error"): raise RuntimeError(f"opencode error: {cut(state['error'], 300, client.grant)}")
+            if code != 0: raise RuntimeError(f"opencode exited with {code}: {cut(err, 300, client.grant)}")
+            if not state["saw_stop"]: raise RuntimeError("opencode ended without a final stop step")
             text = "\n".join(texts)
-            parsed = _valid_payload(text, key, allowed)
-            if parsed is not None:
-                return parsed
+            if (parsed := _valid_payload(text, key, allowed)) is not None: return parsed
             raw = extract_json(text, key)
             issue = "malformed JSON" if not isinstance(raw, dict) or key not in raw else f"invalid {key} {raw.get(key)!r}"
-            if attempt == 0:
-                client.log("say", f"{role} returned {issue}, asking for repair.")
-                cur_prompt = ( f"Return ONLY the JSON object for this {role} response with {key} set to one of " f"{'|'.join(allowed)}:\n" + "\n".join(texts)[-12000:] )
-            else:
-                raise RuntimeError(f"model returned {issue} from {role}")
+            if attempt != 0: raise RuntimeError(f"model returned {issue} from {role}")
+            client.log("say", f"{role} returned {issue}, asking for repair.")
+            cur_prompt = f"Return ONLY the JSON object for this {role} response with {key} set to one of {'|'.join(allowed)}:\n{text[-12000:]}"
     finally:
-        if cfg_path:
-            cfg_path.unlink(missing_ok=True)
+        if cfg_path: cfg_path.unlink(missing_ok=True)
 
 def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str, str] | None:
     val = str(ans.get(key) or "").strip().lower().replace("-", "_")
@@ -507,14 +498,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
     if cp and start_index > 0 and not check_cmd and not cp_has_check:
         raise RuntimeError("Checkpoint is missing the selected check command; cannot safely resume.")
     if cp and isinstance(cp.get("files"), dict):
-        for rel, encoded in cp["files"].items():
-            path = safe_rel_path(repo, rel)
-            if encoded is None:
-                if not path.is_symlink():
-                    path.unlink(missing_ok=True)
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(base64.b64decode(encoded))
+        _write_files(repo, cp["files"])
         client.log("say", f"Resumed from checkpoint at step {start_index}.")
 
     def task_timeout(key, env_name, default_ms):
@@ -555,41 +539,32 @@ def execute_task(client: Client, work_dir: Path) -> int:
     )
 
     def cumulative_for(files: dict) -> tuple[dict, dict]:
-        if source_baseline is None:
-            return files, baseline
+        if source_baseline is None: return files, baseline
         final = dict(baseline)
         for rel, encoded in files.items():
-            if encoded is None:
-                final.pop(rel, None)
-            else:
-                final[rel] = base64.b64decode(encoded)
+            final.pop(rel, None) if encoded is None else final.__setitem__(rel, base64.b64decode(encoded))
         return diff_files(source_baseline, final), source_baseline
 
-    def check_env() -> dict[str, str]:
-        return {"TF_CHANGED_FILES": "\n".join(sorted(current_diff()))}
+    check_env = lambda: {"TF_CHANGED_FILES": "\n".join(sorted(current_diff()))}
 
     def checkpoint_partial() -> None:
         if completed > 0:
             try:
                 client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True,
                                   active=live_active, cost_key="progress", review_dirty=review_dirty)
-            except Exception:
-                pass
+            except Exception: pass
 
     def finish_early(early: tuple[str, str, str]) -> int:
-        pending = current_diff()
-        if pending:
-            paths = ", ".join(sorted(pending))
-            return client.result("failed", summary=f"Unpublished edits in {paths}; {early[0]} cannot accept them. The change was not published.", tested=tested)
+        if pending := current_diff():
+            msg = f"Unpublished edits in {', '.join(sorted(pending))}; {early[0]} cannot accept them. The change was not published."
+            return client.result("failed", summary=msg, tested=tested)
         return client.result(early[0], summary=early[1], question=early[2], tested=tested)
 
     def implementer_answer(ans, ok_val):
         nonlocal summary
-        if isinstance(ans.get("tested"), list):
-            tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
+        if isinstance(ans.get("tested"), list): tested.extend(f"model-reported (unverified): {x}" for x in ans["tested"])
         early = _check_early(ans, "outcome", ok_val, "implementer")
-        if not early:
-            summary = str(ans.get("summary") or summary)
+        if not early: summary = str(ans.get("summary") or summary)
         return early
 
     def run_check(cmd: str, ticket: str = "", repair: bool = False, label: str = "Check") -> tuple[str, str, str] | None:
@@ -619,21 +594,24 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 f"Prior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\n"
                 f"Output:\n{output[-4000:]}\n\nTicket:\n{ticket}"
             )
-            before = current_diff()
-            ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
-            if current_diff() != before:
-                review_dirty = True
+            ans = repair_with_implementer(prompt)
             if early := _check_early(ans, "outcome", "pr", "implementer"):
                 return early
         return None
 
+    def repair_with_implementer(prompt: str) -> dict:
+        nonlocal review_dirty
+        before = current_diff()
+        ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
+        if current_diff() != before:
+            review_dirty = True
+        return ans
+
     def diff_counts(files: dict, base: dict | None = None) -> tuple[int, int]:
-        old_base = baseline if base is None else base
-        added = deleted = 0
+        old_base, added, deleted = baseline if base is None else base, 0, 0
         for rel, encoded in files.items():
-            old = old_base.get(rel, b"").decode("utf-8", "replace").splitlines()
-            new = (base64.b64decode(encoded) if encoded is not None else b"").decode("utf-8", "replace").splitlines()
-            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new).get_opcodes():
+            new = base64.b64decode(encoded) if encoded is not None else b""
+            for tag, i1, i2, j1, j2 in _diff_opcodes(old_base.get(rel, b""), new):
                 deleted += i2 - i1 if tag in ("replace", "delete") else 0
                 added += j2 - j1 if tag in ("replace", "insert") else 0
         return added, deleted
@@ -659,19 +637,15 @@ def execute_task(client: Client, work_dir: Path) -> int:
         if kind == "conflict" and task.get("conflict_files"):
             ticket += f"\n\nConflicting files: {', '.join(task['conflict_files'])}"
         for label, field in (("Prior question", "prior_question"), ("Prior summary", "prior_summary")):
-            if task.get(field):
-                ticket += f"\n\n{label}:\n{task[field]}"
+            if task.get(field): ticket += f"\n\n{label}:\n{task[field]}"
         if recent := task.get("recent_messages"):
-            lines = [f"{m.get('name') or m.get('who', '')}: {m.get('text', '')}" for m in recent]
-            ticket += "\n\nRecent conversation:\n" + "\n".join(lines)
+            ticket += "\n\nRecent conversation:\n" + "\n".join(f"{m.get('name') or m.get('who', '')}: {m.get('text', '')}" for m in recent)
         review_index = next((i for i, s in enumerate(steps) if is_review(s)), None)
         review_step = steps[review_index] if review_index is not None else None
         impl_index = next((i for i, s in enumerate(steps) if not is_check(s) and not is_review(s) and not s.get("read_only")), 0)
         check_index = next((i for i, s in enumerate(steps) if is_check(s)), len(steps) - 1)
         totals = task.get("step_totals") if isinstance(task.get("step_totals"), dict) else {}
-        seqs = [int(key.split(":")[0]) for key in totals
-                if isinstance(key, str) and re.fullmatch(r"\d+:\d+", key)]
-        cost_seq = max(seqs, default=len(steps))
+        cost_seq = max((int(k.split(":")[0]) for k in totals if isinstance(k, str) and re.fullmatch(r"\d+:\d+", k)), default=len(steps))
 
         def progress(active: int, cost_key: str = "progress") -> None:
             nonlocal live_active
@@ -685,10 +659,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
             progress(active, f"{cost_seq}:{step_i}")
 
         def call_readonly(step, prompt, role, model):
-            before_modes = {}
+            before_modes, after_modes = {}, {}
             before = scan_repo(repo, before_modes)
             ans = call_opencode(client, repo, home, model, prompt, role, deadline=deadline, timeout_s=step_timeout_s)
-            after_modes = {}
             if (scan_repo(repo, after_modes) != before or after_modes != before_modes or any(p.is_symlink() for p in repo.rglob("*"))):
                 restore_repo(repo, before, before_modes)
                 client.log("say", f"Read-only step {step.get('name', '')} modified files; reverted.")
@@ -696,8 +669,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
 
         def run_review(files: dict) -> dict:
             review_files, review_base = cumulative_for(files)
-            paths = sorted(review_files)
-            det_impact, reasons = impact_for(files)
+            paths, (det_impact, reasons) = sorted(review_files), impact_for(files)
             model = review_step.get("model") or task.get("review_model") or task["default_model"]
             chunks = []
             for rel, enc in sorted(review_files.items()):
@@ -705,18 +677,14 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 new = (base64.b64decode(enc) if enc is not None else b"").decode("utf-8", "replace").splitlines(True)
                 chunks.append((rel, "".join(difflib.unified_diff(old, new, fromfile=f"a/{rel}", tofile=f"b/{rel}"))))
             full_diff = "".join(chunk for _, chunk in chunks)
+            preview = full_diff
             if len(full_diff) > 16000:
-                omitted_paths, used = [], 0
+                omitted, used = [], 0
                 for rel, chunk in chunks:
-                    if used + len(chunk) > 16000:
-                        omitted_paths.append(rel)
+                    if used + len(chunk) > 16000: omitted.append(rel)
                     used += len(chunk)
-                omitted_bytes = len(full_diff[16000:].encode("utf-8"))
-                preview = full_diff[:16000]
-                preview += (f"\n\n[Diff truncated: {omitted_bytes} bytes omitted for: "
-                            f"{', '.join(omitted_paths)}]")
-            else:
-                preview = full_diff
+                preview = (f"{full_diff[:16000]}\n\n[Diff truncated: {len(full_diff[16000:].encode('utf-8'))} "
+                           f"bytes omitted for: {', '.join(omitted)}]")
             prompt = (
                 f"PR reviewer in {repo} (read-only).\nStep: {review_step.get('name', 'PR Review')}\nDo: {review_step.get('do', '')}\n"
                 f"Deterministic impact: {det_impact} ({'; '.join(reasons)}).\nChanged paths: {', '.join(paths)}\n"
@@ -727,10 +695,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 "\"lessons\":[\"optional concise reusable rule\"]}. Include up to 5 optional lessons (max 240 chars each)."
             )
             ans = call_readonly(review_step, prompt, "reviewer", model)
-            try:
-                return {**_validate_review(ans), "model": model}
-            except ValueError as exc:
-                raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
+            try: return {**_validate_review(ans), "model": model}
+            except ValueError as exc: raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
 
         def finalize(initial_review=None) -> int:
             nonlocal summary, review_dirty, impact_floor
@@ -757,17 +723,14 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 if not review or review["verdict"] != "revise" or revision:
                     break
                 client.log("say", "Reviewer requested revision; asking implementer to repair once.")
-                findings = "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
+                findings = _format_findings(review)
                 prompt = (
                     "The PR reviewer requested changes. Fix the findings and reply with JSON: "
                     "outcome (pr|question|no_pr), summary, question, reason, tested. Current-run edits are pending changes relative to the base; keep them.\n"
                     f"Findings:\n{findings}\nPrior summary: {summary or '(none)'}\nPlan:\n{plan or '(none)'}\n\nTicket:\n{ticket}"
                 )
                 progress(impl_index)
-                before_repair = current_diff()
-                ans = call_opencode(client, repo, home, task["default_model"], prompt, "implementer", deadline=deadline, timeout_s=step_timeout_s)
-                if current_diff() != before_repair:
-                    review_dirty = True
+                ans = repair_with_implementer(prompt)
                 close_cost(impl_index, check_index)
                 if early := implementer_answer(ans, "pr"):
                     return finish_early(early)
@@ -784,9 +747,8 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
                 impact = max(impact, review["impact"], impact_floor, key=IMPACT_ORDER.get)
             if review and review["verdict"] == "revise":
-                findings = "\n".join(f"- {item}" for item in review["findings"]) or "(none)"
                 question = ("The PR reviewer still requested changes after one repair; decide whether to continue.\n"
-                            + findings)
+                            + _format_findings(review))
                 return client.result("question", summary=summary, question=question, tested=tested,
                                      impact=impact, impact_reasons=reasons, review=review)
             extra = {"impact": impact, "impact_reasons": reasons, "checks": executed, **({"review": review} if review else {})}
@@ -795,10 +757,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 if eval_repo[0] is None:
                     eval_repo[0] = run_sh(cmd, "check")[0] if cmd else False
                 added, deleted = diff_counts(final_files)
-                for rel, encoded in held_out.items():
-                    path = safe_rel_path(repo, rel)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(base64.b64decode(encoded, validate=True))
+                _write_files(repo, held_out, validate=True)
                 held_passed = run_sh(cmd, "held-out")[0] if cmd else not held_out
                 extra.update(repo_check_passed=bool(eval_repo[0]), held_out_passed=held_passed,
                              changed_files=len(final_files), changed_lines=added + deleted)
@@ -882,10 +841,8 @@ def main() -> int:
     client = Client(internal, grant)
     def heartbeat():
         while not finished.wait(30):
-            try:
-                client.req("POST", "/heartbeat", {})
-            except (RuntimeError, OSError):
-                continue
+            try: client.req("POST", "/heartbeat", {})
+            except (RuntimeError, OSError): continue
 
     finished = threading.Event()
     threading.Thread(target=heartbeat, daemon=True).start()
@@ -902,13 +859,10 @@ def main() -> int:
     except Exception as exc:
         msg = redact(str(exc), grant)
         client.log("say", msg)
-        try:
-            client.result("failed", summary=msg)
-        except Exception:
-            pass
+        try: client.result("failed", summary=msg)
+        except Exception: pass
         return 1
-    finally:
-        finished.set()
+    finally: finished.set()
 
 if __name__ == "__main__":
     raise SystemExit(main())
