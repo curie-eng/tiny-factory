@@ -301,6 +301,10 @@ def test_release_workflow_publishes_multi_arch_engine_and_worker_images():
     assert by_id["worker"]["with"]["push"] is True
     assert by_id["self-test"]["with"]["platforms"] == "linux/amd64"
     assert "linux/arm64:aarch64" in text and "linux/amd64:x86_64" in text
+    smoke = next(step["run"] for step in steps if isinstance(step, dict) and "linux/arm64:aarch64" in step.get("run", ""))
+    assert "docker buildx imagetools inspect" in smoke
+    assert "plat_digest" in smoke
+    assert '"$worker_ref"' not in smoke.split("docker run", 1)[1]
     assert "Release blocked: no successful Check workflow run found" in text
 
 

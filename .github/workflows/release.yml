@@ -86,11 +86,16 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
       - run: |
-          worker_ref="ghcr.io/${GITHUB_REPOSITORY}-worker@${{ steps.worker.outputs.digest }}"
+          worker_repo="ghcr.io/${GITHUB_REPOSITORY}-worker"
+          worker_ref="${worker_repo}@${{ steps.worker.outputs.digest }}"
+          manifest=$(docker buildx imagetools inspect "$worker_ref" --raw)
           for pair in "linux/amd64:x86_64" "linux/arm64:aarch64"; do
             plat="${pair%%:*}"
             arch="${pair##*:}"
-            docker run --rm --platform "$plat" --network=none --entrypoint "" "$worker_ref" \
+            goarch="${plat#linux/}"
+            plat_digest=$(printf '%s' "$manifest" | jq -er --arg arch "$goarch" \
+              '.manifests[] | select(.platform.os=="linux" and .platform.architecture==$arch and .annotations["vnd.docker.reference.type"] != "attestation-manifest") | .digest')
+            docker run --rm --platform "$plat" --network=none --entrypoint "" "${worker_repo}@${plat_digest}" \
               sh -eu -c 'test "$(uname -m)" = "'"$arch"'" && test "$(id -u)" -eq 1000 && opencode --version && python3 --version'
           done
       - id: self-test
