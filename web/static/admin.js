@@ -75,7 +75,7 @@ const ADMIN_SECS = [
   ['Repository', 'Where work starts and where results land.', [], true],
   ['Limits', 'Spending, concurrency and timeout caps.', ['spend_limit_usd', 'max_concurrent', 'check_timeout_s', 'step_timeout_s']]
 ];
-const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
+const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Repositories: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
 const fieldInput = (attrs) => h('input.in', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...attrs });
 const fixedField = (label, value, attrs = {}, hint = '', cls = '') => h('div.field' + cls,
   h('span.col-label', { text: label }), h('div.fixed-value', { ...attrs, text: value }), hint && h('p.hint', { text: hint }));
@@ -471,13 +471,56 @@ function buildAdminView() {
   form.addEventListener('submit', onSaveSettings);
   form.addEventListener('input', () => { defaultModelDraft = false; });
   form.addEventListener('click', (e) => { if (e.target.closest('[data-add-person],[data-remove-person]')) defaultModelDraft = false; });
-  return h('div', form, buildWorkflowSection(set), buildTokensSection(), h('div.form-foot',
+  return h('div', form, buildWorkflowSection(set), buildReposSection(), buildTokensSection(), h('div.form-foot',
     h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
     h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
 }
+function buildReposSection() {
+  const repo = fieldInput({ id: 'repo-name', name: 'repo', placeholder: 'owner/repo', 'data-repo-name': '' });
+  const image = fieldInput({ id: 'repo-image', name: 'agent_image', placeholder: 'Inherit default AGENT_IMAGE', 'data-repo-image': '' });
+  const labels = fieldInput({ id: 'repo-labels', name: 'labels', placeholder: 'Comma-separated labels', 'data-repo-labels': '' });
+  const add = btn('button.btn.sm.primary', { 'data-repo-add': '' }, h('span', { text: 'Add repository' }));
+  const list = h('div.tokens-list', { 'data-repo-list': '' }, 'Loading repositories…');
+  const load = async () => {
+    try {
+      const { data } = await fetchJson('/api/repos');
+      const primaryName = String(data?.primary || '');
+      const primary = primaryName.toLowerCase();
+      const rows = data?.repos || [];
+      const all = primaryName && !rows.some((r) => String(r.repo || '').toLowerCase() === primary) ? [{ repo: primaryName }, ...rows] : rows;
+      list.replaceChildren(...(all.length ? all.map((r) => {
+        const isPrimary = String(r.repo || '').toLowerCase() === primary;
+        const meta = isPrimary ? 'Primary' : [r.agent_image || 'Default image', ...(r.labels || [])].join(' · ');
+        return h('div.provider-row.token-row.repo-row', { 'data-repo-row': r.repo },
+          h('strong.provider-name', h('span', { text: r.repo })), h('span', { text: meta }),
+          !isPrimary && btn('button.btn.sm.danger', { 'data-repo-remove': r.repo, 'aria-label': `Remove repository ${r.repo}` },
+            h('span', { text: 'Remove' })));
+      }) : [h('p.hint', { text: 'No repositories.' })]));
+    } catch { list.textContent = 'Repositories unavailable. Reload to retry.'; }
+  };
+  add.onclick = async () => {
+    const labelList = labels.value.split(',').map((v) => v.trim()).filter(Boolean);
+    const res = await runAndReload('/api/repos',
+      { repo: repo.value.trim(), agent_image: image.value.trim(), labels: JSON.stringify(labelList) }, 'POST',
+      'Repository saved.', 'Could not save repository.', load);
+    if (res?.ok) { repo.value = ''; image.value = ''; labels.value = ''; }
+  };
+  list.addEventListener('click', (e) => {
+    const button = e.target.closest('[data-repo-remove]');
+    if (button) runAndReload('/api/repos/delete', { repo: button.dataset.repoRemove }, 'POST',
+      'Repository removed.', 'Could not remove repository.', load);
+  });
+  const section = adminSection('Repositories', 'Register secondary repositories for this factory.',
+    [h('div.form-grid', h('div.field', h('label', { for: 'repo-name', text: 'Repository' }), repo),
+      h('div.field', h('label', { for: 'repo-image', text: 'Worker image (optional)' }), image),
+      h('div.field', h('label', { for: 'repo-labels', text: 'Labels (optional)' }), labels)),
+      h('div.provider-actions', add), list], 'repos-sec', { 'data-repos-section': '' });
+  load();
+  return section;
+}
 function buildTokensSection() {
   const name = fieldInput({ id: 'token-name', name: 'name', placeholder: 'ci-agent', autocomplete: 'off', 'data-token-name': '' });
-  const role = h('select.in', { id: 'token-role', name: 'role', 'data-token-role': '' }, ...['viewer', 'member', 'admin'].map((value) => h('option', { value, selected: value === 'member', text: value })));
+  const role = h('select.in', { id: 'token-role', name: 'role', 'data-token-role': '' }, ...['viewer', 'member', 'admin', 'intake'].map((value) => h('option', { value, selected: value === 'member', text: value })));
   const create = btn('button.btn.sm.primary', { 'data-token-create': '' }, h('span', { text: 'Create token' }));
   const secret = h('div.field.wide.token-reveal', { 'data-token-secret': '', hidden: true });
   const list = h('div.tokens-list', { 'data-token-list': '' }, 'Loading tokens…');
