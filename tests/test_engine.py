@@ -2916,6 +2916,57 @@ def test_review_lessons_persist_dedupe_promote_and_dismiss(system):
     assert dismissed["status"] == "dismissed"
 
 
+def test_answer_lesson_capture_and_context_telemetry(system):
+    from factory.domain import extract_answer_lesson
+
+    assert extract_answer_lesson("Use option 1") == ""
+    assert extract_answer_lesson("Lesson:   Keep diffs small") == "Keep diffs small"
+    assert extract_answer_lesson("Remember: Run codegen first") == "Run codegen first"
+    assert extract_answer_lesson("Rule: Check boundaries") == "Check boundaries"
+    assert extract_answer_lesson("always: Pass --context") == "Always: Pass --context"
+    assert extract_answer_lesson("NEVER: Force push main") == "Never: Force push main"
+    assert extract_answer_lesson("Remember:   ") == ""
+
+    def post_question(question, **extra):
+        key = max(jobs.started)
+        resp = create_gate(pool, {}).test_client().post(
+            "/result", json=dict(status="question", summary="Need input", question=question, files={}, **extra),
+            headers={"Authorization": "Bearer " + jobs.token(*key)})
+        assert resp.status_code == 200
+        a.tick()
+
+    (a, _), repo, jobs, pool = system
+    repo.comment = lambda *args: {"id": 500}
+    a.sync()
+    start_worker(a, jobs)
+    post_question("Which approach?", context_chars=60000, context_tokens=15000, context_bloat=True)
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        assert ticket["status"] == "question", ticket
+        assert ticket["context_chars"] == 60000
+        assert ticket["context_tokens"] == 15000
+        assert ticket["context_bloat"] is True
+        assert ticket["run_history"][-1]["context_bloat"] is True
+        assert ticket["run_history"][-1]["context_tokens"] == 15000
+    a.action("answer", 7, {"text": "Use option 1", "id": "k1"}, "alex", "tok")
+    assert a.lessons() == []
+
+    start_worker(a, jobs)
+    post_question("Any rule?")
+    a.action("answer", 7, {"text": "Lesson: Keep PRs under 100 lines", "id": "k2"}, "alex", "tok")
+    lessons = a.lessons()
+    assert len(lessons) == 1
+    assert lessons[0]["source"] == "answer"
+    assert lessons[0]["ticket"] == 7
+    assert lessons[0]["status"] == "pending"
+    assert lessons[0]["text"] == "Keep PRs under 100 lines"
+
+    start_worker(a, jobs)
+    post_question("Repeat?")
+    a.action("answer", 7, {"text": "Remember: keep prs under 100 lines", "id": "k3"}, "alex", "tok")
+    assert len(a.lessons()) == 1
+
+
 def test_intake_triage_dedupe_approve_and_dismiss(system):
     (a, b), repo, jobs, pool = system
     created = []

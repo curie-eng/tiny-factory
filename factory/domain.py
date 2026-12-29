@@ -7,12 +7,25 @@ import yaml
 
 ACTIVE = {"queued", "running", "publishing"}
 SECRET_RE = re.compile(r"\b(?:eyJ[\w-]*\.[\w-]+\.[\w-]+|(?:gh[pousr]_|github_pat_|sk-|tf_)[\w.~:/+=-]+|(?i:bearer)\s+([\w.~:/+=-]+))")
+LESSON_PREFIX_RE = re.compile(r"^\s*(?:lesson|remember|rule|always|never)\s*:", re.I)
 GENERATED_DIRS = {".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 DEFAULT_STEPS = [
     {"name": "Plan", "do": "Read the ticket and repository. Plan or ask one question.", "read_only": True},
     {"name": "Implement", "do": "Implement the approved request, test and report the change."},
 ]
 DEFAULT_REVIEW = {"name": "PR Review", "do": "Review the ticket and final diff read-only and return strict JSON.", "read_only": True, "review": True}
+
+
+def extract_answer_lesson(text):
+    raw = str(text or "").strip()
+    match = LESSON_PREFIX_RE.match(raw)
+    if not match:
+        return ""
+    lead = match.group(0).split(":", 1)[0].strip()
+    rest = raw[match.end():].strip()
+    if not rest:
+        return ""
+    return f"{lead.capitalize()}: {rest}" if lead.lower() in ("always", "never") else rest
 
 
 def valid_model(value):

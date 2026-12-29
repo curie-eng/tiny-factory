@@ -3,9 +3,9 @@ import hashlib
 import logging
 import re
 import time
-from .domain import (ACTIVE, epoch, generated_path, missing_setup, normalize_labels, normalize_review, normalize_review_comment,
-                     project_pr, restore, review_comment_text, safe_path, select_steps, thread as thread_messages, valid_model,
-                     validate_settings, view, workflow)
+from .domain import (ACTIVE, epoch, extract_answer_lesson, generated_path, missing_setup, normalize_labels, normalize_review,
+                     normalize_review_comment, project_pr, restore, review_comment_text, safe_path, select_steps,
+                     thread as thread_messages, valid_model, validate_settings, view, workflow)
 
 def now():
     return int(time.time())
@@ -360,6 +360,8 @@ class Engine:
             self._comment_reply(t, n, login, body, identity, token)
             if cmd == "answer":
                 self._log(c, "answer", f"decision:answer:{interface}:{n}:{identity}", n, interface, login, {"text": body[:500]})
+                if lesson := extract_answer_lesson(body):
+                    self._append_lessons([lesson], n, "answer")
             if cmd == "answer" and t.get("intake_triage") and re.match(r"^(?:2\b|dismiss\b|close\b|skip\b|ignore\b)", body, re.I):
                 t.pop("intake_triage", None)
                 t.update(status="stopped", summary="Intake dismissed.", question="", dismissed=True, ended_at=now())
@@ -476,14 +478,14 @@ class Engine:
                     issue_number=None, issue_url=None, created_at=at, updated_at=at)
     def lessons(self):
         with self.store.lock(-6) as c: return self.store.get("workflow_lessons", [], c=c)
-    def _append_review_lessons(self, t, review):
-        items = (review.get("lessons") if isinstance(review, dict) else None) or []
-        if not items: return
+    def _append_lessons(self, items, ticket, source):
+        cleaned = [x for x in map(self._lesson_text, items or []) if x]
+        if not cleaned: return
         with self.store.lock(-6) as c:
             lessons = self.store.get("workflow_lessons", [], c=c)
-            for text in filter(None, map(self._lesson_text, items)):
+            for text in cleaned:
                 if not self._lesson_dup(lessons, text):
-                    lessons.append(self._lesson_new(lessons, text, t.get("number"), "review"))
+                    lessons.append(self._lesson_new(lessons, text, ticket, source))
             self.store.put(c, "workflow_lessons", lessons)
     def _valid_lesson_text(self, lessons, raw, skip=None):
         _check(text := self._lesson_text(raw), "A lesson is required.")
@@ -1033,9 +1035,10 @@ class Engine:
     def _record_run(self, t, job, status):
         t["total_cost_usd"] = float(t.get("total_cost_usd") or 0) + float(job["spent"] or 0)
         verdict = r.get("verdict") if isinstance(r := t.get("review"), dict) else None
+        ctx = {k: t[k] for k in ("context_chars", "context_tokens", "context_bloat") if k in t}
         t["run_history"] = [*(t.get("run_history") or []), dict(
             run=t.get("run", 0), status=status, cost_usd=job["spent"], impact=t.get("impact"),
-            verdict=verdict, started_at=t.get("started_at"), ended_at=t.get("ended_at"))]
+            verdict=verdict, started_at=t.get("started_at"), ended_at=t.get("ended_at"), **ctx)]
 
     def advance(self, c, t):
         n = t["number"]
@@ -1144,8 +1147,9 @@ class Engine:
     def finish(self, c, t, job):
         result, n, status = job["result"], t["number"], job["result"]["status"]
         summary = safe(result.get("summary", ""))[:30000]
+        ctx = {k: result[k] for k in ("context_chars", "context_tokens", "context_bloat") if k in result}
         t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []), ended_at=now(), updated_at=now(),
-                 **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})
+                 **ctx, **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})
         if status == "pr" and t.get("prior_impact"):
             t["impact"] = max(t.get("impact") or "low", t["prior_impact"], key=("low", "medium", "high").index)
         text = safe(result.get("question") or summary)[:30000]
@@ -1180,10 +1184,12 @@ class Engine:
         self.keep_resume(t, job) if status == "failed" else t.pop("resume", None)
         review = result.get("review") if isinstance(result.get("review"), dict) else None
         if t.get("kind") != "eval" and review and review.get("lessons"):
-            self._append_review_lessons(t, review)
+            self._append_lessons(review.get("lessons"), t.get("number"), "review")
         if status == "pr" and t.get("kind") != "eval" and review and review.get("verdict") in ("approve", "revise"):
             kind = "review_revision" if review["verdict"] == "revise" else "review"
             self._log(c, kind, f"{kind}:internal:{n}:{job['id']}", n, data=dict(pr_number=t.get("pr_number"), review_id=job["id"]))
         self._record_run(t, job, status)
-        self._log(c, status, f"run:{job['id']}:{status}", n, actor=t.get("started_by", ""), data=dict(status=status, outcome=status, impact=t.get("impact"), verdict=review.get("verdict") if review else None, spend=job["spent"], would_auto_merge=None))
+        event_data = dict(status=status, outcome=status, impact=t.get("impact"),
+                          verdict=review.get("verdict") if review else None, spend=job["spent"], would_auto_merge=None, **ctx)
+        self._log(c, status, f"run:{job['id']}:{status}", n, actor=t.get("started_by", ""), data=event_data)
         self.store.cancel(c, n)
