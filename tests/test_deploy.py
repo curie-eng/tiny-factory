@@ -695,3 +695,46 @@ def test_long_line_ratchet_passes_at_cap_and_fails_above(tmp_path):
     assert above_cap.returncode != 0
     assert "factory/long.py:1" in above_cap.stdout
     assert "factory/long.py:345" in above_cap.stdout
+
+
+def test_docker_compose_local_trial_contract():
+    data = yaml.safe_load((ROOT / "deploy/docker-compose.yml").read_text(encoding="utf-8"))
+    pg = data["services"]["postgres"]
+    assert pg["image"] == "postgres:16"
+    assert pg["healthcheck"]["test"]
+
+    factory = data["services"]["factory"]
+    assert factory["depends_on"]["postgres"]["condition"] == "service_healthy"
+    assert factory["ports"] == ["127.0.0.1:8080:8080"]
+    assert "/var/run/docker.sock:/var/run/docker.sock" in factory["volumes"]
+    env = factory["environment"]
+    assert env["TF_RUNTIME"] == "docker"
+    assert env["TF_LOCAL_HTTP"] == "1"
+    assert env["TF_GATE_HOST"] == "factory"
+    assert env["TF_DOCKER_NETWORK"] == "factory-gate"
+    assert env["TF_ORIGINS"] == "http://localhost:8080"
+    assert env["TF_PUBLIC_URL"] == "http://localhost:8080"
+    for key in (
+        "TF_DATABASE_URL",
+        "TF_WORKER_SECRET",
+        "TF_ADMIN_USER",
+        "TF_ADMIN_PASSWORD",
+        "TF_REPO",
+        "TF_ALLOWED_LOGINS",
+        "AGENT_IMAGE",
+    ):
+        assert key in env
+    assert set(factory["networks"]) == {"default", "factory-gate"}
+    net = data["networks"]["factory-gate"]
+    assert net["name"] == "factory-gate"
+    assert net["internal"] is True
+
+    text = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert "## Laptop trial with Docker Compose" in text
+    section = text[text.index("## Laptop trial with Docker Compose"):text.index("## Local K3s laptop quickstart")]
+    assert "docker compose -f deploy/docker-compose.yml up" in section
+    assert "http://localhost:8080" in section
+    assert "IMAGE" in section and "AGENT_IMAGE" in section
+    assert "WORKERS.md" in section
+    assert "OrbStack" in section and "Docker Desktop" in section
+    assert "DOCKER_GID" in section

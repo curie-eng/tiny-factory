@@ -140,6 +140,11 @@ def create_app(engine, db, config, providers=None):
     mounted_id = config.get("TF_GITHUB_CLIENT_ID", "")
     public = config.get("TF_PUBLIC_URL", "").rstrip("/")
     version = (config.get("TF_VERSION") or "").strip() or "dev"
+    local_http = config.get("TF_LOCAL_HTTP") == "1"
+
+    def cookie_flags():
+        host = (request.host or "").split(":", 1)[0].lower()
+        return dict(FLAGS, secure=not (local_http and host in ("localhost", "127.0.0.1")))
     secret_path = directory / "github-client-secret"
     mounted_secret = secret_path.read_text().strip() if secret_path.exists() else ""
     trace_secrets = sorted({mounted_secret, *(pw for _, pw in users.values()), *raw_tokens} - {""}, key=len, reverse=True)
@@ -172,7 +177,7 @@ def create_app(engine, db, config, providers=None):
         response.headers.update({"Content-Security-Policy": CSP, "Cache-Control": "no-store",
                                  "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin"})
         if request.endpoint == "github_callback":
-            response.delete_cookie(OAUTH, path="/auth/github", **FLAGS)
+            response.delete_cookie(OAUTH, path="/auth/github", **cookie_flags())
             response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
@@ -267,7 +272,7 @@ def create_app(engine, db, config, providers=None):
                             VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second',now())""",
                          (digest(key), name, secrets.token_hex(32), encrypted, account, ttl))
         response = redirect("/", 303)
-        response.set_cookie(COOKIE, key, max_age=ttl, **FLAGS)
+        response.set_cookie(COOKIE, key, max_age=ttl, **cookie_flags())
         return response
 
     def permit(bucket, success=False, github=False):
@@ -304,7 +309,7 @@ def create_app(engine, db, config, providers=None):
         with db.connection() as conn:
             conn.execute("DELETE FROM web_sessions WHERE sid=%s", (g.sid,))
         response = redirect("/login", 303)
-        response.delete_cookie(COOKIE, **FLAGS)
+        response.delete_cookie(COOKIE, **cookie_flags())
         return response
 
     @app.get("/auth/github")
@@ -323,7 +328,7 @@ def create_app(engine, db, config, providers=None):
                          (digest(state), digest(browser), verifier, sig["version"]))
         query = urlencode(dict(client_id=sig["client_id"], redirect_uri=sig["callback"], state=state, code_challenge=challenge, code_challenge_method="S256"))
         response = redirect("https://github.com/login/oauth/authorize?" + query, 303)
-        response.set_cookie(OAUTH, browser, path="/auth/github", max_age=600, **FLAGS)
+        response.set_cookie(OAUTH, browser, path="/auth/github", max_age=600, **cookie_flags())
         return response
 
     @app.get("/auth/github/callback")

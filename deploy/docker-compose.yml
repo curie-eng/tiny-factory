@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: factory
+      POSTGRES_DB: factory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factory}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U factory -d factory"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  factory:
+    image: ${IMAGE:-ghcr.io/curie-eng/tiny-factory-engine:latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # On Linux set DOCKER_GID=$(stat -c %g /var/run/docker.sock) if socket access is denied.
+    group_add:
+      - "${DOCKER_GID:-0}"
+    environment:
+      TF_RUNTIME: docker
+      TF_LOCAL_HTTP: "1"
+      TF_GATE_HOST: factory
+      TF_DOCKER_NETWORK: factory-gate
+      TF_ORIGINS: http://localhost:8080
+      TF_PUBLIC_URL: http://localhost:8080
+      TF_DATABASE_URL: ${TF_DATABASE_URL:-postgresql://factory:${POSTGRES_PASSWORD:-factory}@postgres:5432/factory?sslmode=disable}
+      TF_WORKER_SECRET: ${TF_WORKER_SECRET:?Set TF_WORKER_SECRET to at least 32 random bytes}
+      TF_ADMIN_USER: ${TF_ADMIN_USER:?Set TF_ADMIN_USER}
+      TF_ADMIN_PASSWORD: ${TF_ADMIN_PASSWORD:?Set TF_ADMIN_PASSWORD}
+      TF_REPO: ${TF_REPO:?Set TF_REPO to owner/repo}
+      TF_ALLOWED_LOGINS: ${TF_ALLOWED_LOGINS:?Set TF_ALLOWED_LOGINS}
+      AGENT_IMAGE: ${AGENT_IMAGE:-ghcr.io/curie-eng/tiny-factory-worker:latest}
+    networks:
+      - default
+      - factory-gate
+networks:
+  factory-gate:
+    name: factory-gate
+    internal: true
+volumes:
+  pgdata:
