@@ -13,6 +13,62 @@ export async function loadSettings() {
   } catch { return false; }
 }
 
+export async function loadConfig() {
+  try {
+    const { status, data } = await fetchJson('/api/config');
+    return status === 401 || status === 304 ? false : !!(S.config = data);
+  } catch { return false; }
+}
+
+const AUTO_MERGE_LABELS = { off: 'Off', shadow: 'Shadow only', low: 'Low impact', low_medium: 'Low and medium' };
+const roText = (v) => (v == null || v === '' ? 'Not set' : Array.isArray(v) ? (v.join(', ') || 'None') : String(v));
+const onOff = (v) => (v ? 'On' : 'Off');
+
+export function renderConfig() {
+  const cfg = S.config, old = $('#view');
+  if (!old?.parentNode) return;
+  const grid = (pairs) => h('div.form-grid', pairs.map(([l, v, a]) => fixedField(l, v, a)));
+  const view = cfg ? h('div.view.admin-view.config-view', { id: 'view', 'data-config-view': '' },
+    h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
+      h('a.back.admin-back', { href: '/', 'data-go': 'inbox' }, icon('arrowLeft'), h('span', { text: 'Back' })),
+      h('div.thread-head-main', h('div.thread-head-top', h('h1.thread-title', { text: 'Config' })),
+        h('div.det-meta', 'config / ', repoLink(S.data?.repo || cfg.repo, S.data?.code, 'det-meta-item det-meta-link'),
+          h('span.sep', { text: '·' }), h('span', { text: 'Read-only view' }))))),
+    h('div.admin-wrap',
+      h('p.config-ro-banner', { role: 'status', text: 'Read-only configuration. Ask an admin to change settings.' }),
+      adminSection('Repository', 'Where work starts and where results land.', grid([
+        ['Repo', roText(cfg.repo), { 'data-config-repo': '' }], ['Ticket source', roText(cfg.ticket_source)],
+        ['Labels that start work', roText(cfg.labels)], ['Default model', roText(cfg.default_model)]])),
+      adminSection('Limits', 'Spending, concurrency and timeout caps.', grid([
+        ['Spending limit per ticket', cfg.spend_limit_usd != null ? '$' + cfg.spend_limit_usd : 'Not set'],
+        ['Tickets at once', roText(cfg.max_concurrent)], ['Check timeout (seconds)', roText(cfg.check_timeout_s)],
+        ['Step timeout (seconds)', roText(cfg.step_timeout_s)]]), 'limits-sec'),
+      adminSection('Pull requests', 'Automation rules for pull requests.', grid([
+        ['Auto-merge impact level', AUTO_MERGE_LABELS[cfg.auto_merge_level] || roText(cfg.auto_merge_level)],
+        ['Request CI on publication', onOff(cfg.auto_ci)], ['Repair failed checks', onOff(cfg.repair_ci)],
+        ['Resolve merge conflicts', onOff(cfg.repair_conflicts)]])),
+      adminSection('Workflow', 'Steps loaded from tiny-factory.yaml in the repository.', wfBody(cfg), 'wf-sec')))
+    : errorView('Config', 'Loading configuration…', 'Fetching read-only factory settings.', 'reload');
+  old.replaceWith(view);
+  $('.main-pane')?.classList.add('is-admin'); $('#app')?.classList.add('view-admin'); updateDocTitle();
+}
+
+function wfBody(set) {
+  const steps = (Array.isArray(set.workflow_steps) ? set.workflow_steps : []).filter((s) => s && typeof s === 'object');
+  const wfText = typeof set.workflow === 'string' ? set.workflow : '';
+  const wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
+  return [
+    wfErr && h('p.wf-error', { role: 'alert', text: wfErr }),
+    h('ol.wf-steps', { 'aria-label': 'Workflow steps' },
+      ...steps.map((st, i) => h('li.wf-step', h('span.wf-step-num', { text: `${i + 1}.` }),
+        h('span.wf-step-name', { text: st.name || st.key || '' }),
+        ...(Array.isArray(st.labels) ? st.labels : []).map((label) => h('span.wf-tag', { text: label })),
+        st.read_only && h('span.wf-tag', { text: 'read only' })))),
+    h('div.wf-check-row', h('span.wf-step-num', { text: `${steps.length + 1}.` }),
+      h('span.wf-step-name', { text: 'Check' }), h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' })),
+    wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }), h('div.code-box', h('pre', { text: wfText })))];
+}
+
 const ADMIN_FIELDS = [
   { name: 'spend_limit_usd', label: 'Spending limit per ticket', prefix: '$', inputmode: 'decimal', hint: 'A run stops at this limit. It must be above zero.', num: true },
   { name: 'max_concurrent', label: 'Tickets at once', inputmode: 'numeric', hint: 'Other labelled tickets wait in the queue.', num: true },
@@ -125,23 +181,11 @@ function workflowEditUrl(set) {
 }
 
 function buildWorkflowSection(set) {
-  const steps = (Array.isArray(set.workflow_steps) ? set.workflow_steps : [])
-    .filter((s) => s && typeof s === 'object');
-  const wfText = typeof set.workflow === 'string' ? set.workflow : '', wfErr = typeof set.workflow_error === 'string' ? set.workflow_error.trim() : '';
-  const checkRow = h('div.wf-check-row', h('span.wf-step-num', { text: `${steps.length + 1}.` }),
-    h('span.wf-step-name', { text: 'Check' }), h('span.wf-tag.wf-tag-factory', { text: 'run by the factory' }));
   const editUrl = workflowEditUrl(set), codeName = S.data?.code === 'bitbucket' ? 'Bitbucket' : 'GitHub';
   const section = adminSection('Workflow', '', [
     h('p.hint.wf-help', { text: 'Steps come from tiny-factory.yaml in the repository. Setup, Check and timeout stay there too.' }),
-    wfErr && h('p.wf-error', { role: 'alert', text: wfErr })], 'wf-sec', {},
+    ...wfBody(set)], 'wf-sec', {},
     editUrl && extLink(editUrl, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: `Edit on ${codeName}` })));
-  const list = h('ol.wf-steps', { 'aria-label': 'Workflow steps' },
-    ...steps.map((st, i) => h('li.wf-step', h('span.wf-step-num', { text: `${i + 1}.` }),
-      h('span.wf-step-name', { text: st.name || st.key || '' }),
-      ...(Array.isArray(st.labels) ? st.labels : []).map((label) => h('span.wf-tag', { text: label })),
-      st.read_only && h('span.wf-tag', { text: 'read only' }))));
-  section.append(list, checkRow, wfText && h('details.wf-raw', h('summary', { text: 'tiny-factory.yaml' }),
-    h('div.code-box', h('pre', { text: wfText }))));
   const lessonList = h('div.lessons-list', { 'data-lesson-list': '' }, 'Loading lessons…');
   const loadLessons = () => loadRows('/api/lessons', 'lessons', lessonList, 'No pending lessons.',
     'Lessons unavailable. Reload to retry.', (rows) => rows

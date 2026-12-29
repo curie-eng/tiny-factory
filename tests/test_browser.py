@@ -2346,13 +2346,20 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path, browser):
             page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
             page.on("dialog", lambda dialog: dialog.accept())
             page.goto(origin + "/admin")
-            fits(page)
             section = page.locator(".tokens-sec")
             expect(section).to_be_visible()
+            expect(page.locator(".providers")).not_to_contain_text("Loading connections")
+            expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
+            expect(section.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
+            fits(page)
             assert "[redacted]" not in section.locator(".form-sec-head p").inner_text()
-            name_box = section.get_by_label("Token name").bounding_box()
-            create_box = section.get_by_role("button", name="Create token", exact=True).bounding_box()
-            assert name_box and create_box
+            name_box, create_box = page.evaluate("""() => {
+                const sec = document.querySelector('.tokens-sec');
+                const n = sec.querySelector('#token-name').getBoundingClientRect();
+                const c = sec.querySelector('[data-token-create]').getBoundingClientRect();
+                return [{x: n.x, y: n.y, width: n.width, height: n.height},
+                        {x: c.x, y: c.y, width: c.width, height: c.height}];
+            }""")
             assert create_box["y"] >= name_box["y"] + name_box["height"] + 8
             section.get_by_label("Token name").fill(f"agent-{width}")
             section.get_by_label("Role").select_option("member")
@@ -2672,4 +2679,39 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
         for width in (1280, 360):
             page.set_viewport_size(dict(width=width, height=800))
             fits(page)
+        assert not errors
+
+
+def test_non_admin_readonly_config_and_decision_options(system, tmp_path, browser):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    (tmp_path / "team-logins").write_text("reader:viewer:sample\nwriter:member:sample")
+    node.sync()
+    save_ticket(node, 7, status="question", group="needs",
+                question="Pick a strategy:\n1. **Use PostgreSQL (Recommended)**\n2. Use SQLite")
+    errors = []
+    with serve(node, pool, tmp_path) as origin:
+        viewer = login(browser, origin, "reader", 1280, errors)
+        cfg_btn = viewer.locator("[data-config-open]")
+        expect(cfg_btn).to_be_visible()
+        cfg_btn.click()
+        expect(viewer).to_have_url(origin + "/config")
+        expect(viewer.locator("[data-config-view]")).to_be_visible()
+        expect(viewer.locator(".config-ro-banner")).to_contain_text("Read-only configuration")
+        expect(viewer.locator("[data-config-repo]")).to_have_text("org/project")
+        fits(viewer)
+        viewer.goto(origin + "/t/7")
+        expect(viewer.locator("[data-decision-options]")).to_have_count(0)
+        member = login(browser, origin, "writer", 1280, errors)
+        member.goto(origin + "/t/7")
+        opts = member.locator("[data-decision-options]")
+        expect(opts).to_be_visible()
+        expect(opts.locator(".decision-opt")).to_have_count(2)
+        expect(opts.locator(".decision-opt.is-recommended")).to_contain_text("Recommended")
+        member.route("**/api/answer*", lambda r: r.fulfill(
+            status=200, content_type="application/json", body='{"ok": true}'))
+        with member.expect_request("**/api/answer*") as req:
+            opts.locator('[data-decision-option="1"]').click()
+        body = req.value.post_data or ""
+        assert "1.+Use+PostgreSQL" in body or "1.%20Use%20PostgreSQL" in body
         assert not errors

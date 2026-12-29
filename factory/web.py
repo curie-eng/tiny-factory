@@ -248,6 +248,7 @@ def create_app(engine, db, config, providers=None):
 
     @app.get("/")
     @app.get("/admin")
+    @app.get("/config")
     @app.get("/t/<n>")
     def page(n=None):
         return Response((STATIC / "app.html").read_bytes(), mimetype="text/html")
@@ -420,6 +421,17 @@ def create_app(engine, db, config, providers=None):
 
     @app.get("/api/settings")
     def settings(): return jsonify(engine.settings())
+
+    @app.get("/api/config")
+    def config_view():
+        s, src = engine.settings(), getattr(engine, "ticket_source", None)
+        keys = ("repo", "base_branch", "labels", "spend_limit_usd", "max_concurrent", "check_timeout_s", "step_timeout_s",
+                "auto_merge_level", "auto_ci", "repair_ci", "repair_conflicts", "default_model", "model_provider",
+                "workflow", "workflow_steps", "workflow_error")
+        data = {k: s[k] for k in keys if k in s}
+        data["version"] = version
+        if isinstance(src, str): data["ticket_source"] = src
+        return jsonify(scrub_secrets(redact(data), trace_secrets))
 
     def output_page(ticket, after):
         lines = engine.output(ticket, after)
