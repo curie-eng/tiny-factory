@@ -238,7 +238,8 @@ def test_engine_image_declares_version_build_arg_and_env():
 def test_worker_image_selects_opencode_asset_by_target_arch(tmp_path):
     steps = instructions(ROOT / "deploy/agent/Dockerfile")
     assert "ARG OPENCODE_VERSION=2.6.7" in steps
-    assert "ARG TARGETARCH=amd64" in steps
+    assert "ARG TARGETARCH" in steps
+    assert "ARG TARGETARCH=amd64" not in steps
     download = next(
         step for step in steps
         if step.startswith("RUN ") and "opencode" in step and "curl" in step
@@ -272,7 +273,8 @@ def test_worker_image_selects_opencode_asset_by_target_arch(tmp_path):
             capture_output=True, text=True, timeout=10,
         )
 
-    for arch, asset in (("amd64", "opencode-linux-x64.tar.gz"),
+    for arch, asset in (("", "opencode-linux-x64.tar.gz"),
+                        ("amd64", "opencode-linux-x64.tar.gz"),
                         ("arm64", "opencode-linux-arm64.tar.gz")):
         result = run(arch)
         assert result.returncode == 0, result.stderr

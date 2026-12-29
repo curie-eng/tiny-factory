@@ -2,7 +2,7 @@
 FROM debian:bookworm-slim
 
 ARG OPENCODE_VERSION=2.6.7
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/home/agent \
@@ -25,10 +25,10 @@ RUN apt-get update \
       ripgrep \
  && rm -rf /var/lib/apt/lists/*
 
-RUN case "$TARGETARCH" in \
+RUN case "${TARGETARCH:-amd64}" in \
       amd64) asset=opencode-linux-x64.tar.gz ;; \
       arm64) asset=opencode-linux-arm64.tar.gz ;; \
-      *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH:-amd64}" >&2; exit 1 ;; \
     esac \
  && curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/${asset}" \
       -o /tmp/opencode.tar.gz \
