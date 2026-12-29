@@ -4,7 +4,7 @@ Use a dedicated namespace, an empty PostgreSQL 16 database owned by the app role
 
 ## Local K3s laptop quickstart
 
-Use this path for a single-node K3s cluster on a laptop with one repository. Published release images are currently `linux/amd64` only, so use an amd64 laptop or an amd64 K3s node until multi-arch builds ship. Keep the cluster private and assume K3s is already installed with NetworkPolicy enforcement, its bundled Traefik ingress and local-path storage.
+Use this path for a single-node K3s cluster on a laptop with one repository. `deploy/agent/Dockerfile` supports `linux/amd64` and `linux/arm64` builds, and multi-arch release images ship starting with the next release after v0.7.0. Until those release images ship, use an amd64 laptop or an amd64 K3s node with published release images. Keep the cluster private and assume K3s is already installed with NetworkPolicy enforcement, its bundled Traefik ingress and local-path storage.
 
 1. Set the release and environment, then create the namespace. Replace the tag, repository, GitHub login and host with your values. `TF_ALLOWED_LOGINS` is the allowlist and seeds Admin People. Add `127.0.0.1 factory.localhost` to `/etc/hosts` if your resolver does not send `*.localhost` to loopback.
 
@@ -15,7 +15,9 @@ cd tiny-factory
 export KUBECTL_CONTEXT=default NAMESPACE=tiny-factory
 export TF_REPO=your-org/your-repo TF_ALLOWED_LOGINS=your-github-login
 export TF_ORIGINS=https://factory.localhost TF_PUBLIC_URL=https://factory.localhost
+# IMAGE runs the Tiny Factory engine (web, gate, hooks, scheduler).
 export IMAGE="ghcr.io/curie-eng/tiny-factory-engine:$RELEASE_TAG"
+# AGENT_IMAGE runs the isolated worker sandbox Jobs.
 export AGENT_IMAGE="ghcr.io/curie-eng/tiny-factory-worker:$RELEASE_TAG"
 kubectl --context "$KUBECTL_CONTEXT" create namespace "$NAMESPACE"
 ```
@@ -71,6 +73,41 @@ curl -fsS "$TF_PUBLIC_URL/ready"
 ```
 
 6. Sign in at `$TF_PUBLIC_URL` with the local admin login. Open the sliders at the bottom of the sidebar, then Admin → Connections to configure Code with a GitHub App installed on the one repository and configure Model. Select the start label under Labels that start work, confirm People, save, then apply that label to one new issue and watch the run in the inbox. Edit the default branch's `tiny-factory.yaml` for workflow changes; see [WORKFLOWS.md](WORKFLOWS.md) for the schema and recipes.
+
+7. Run on your own repository. Build a custom `AGENT_IMAGE` from `ghcr.io/curie-eng/tiny-factory-worker:<tag>` in a separate directory that contains only the Dockerfile and dependency manifests, then push the image and set `AGENT_IMAGE` to that immutable reference before rerunning `deploy/ship.sh`. Choose the recipe for your toolchain in [WORKERS.md](WORKERS.md), and verify the image with the `--network=none` [offline readiness check](WORKERS.md#verify-offline-readiness) before deploying it.
+
+| Toolchain | Recipe | Dependency manifests |
+| --- | --- | --- |
+| Go | [Go recipe](WORKERS.md#go) | `go.mod` and `go.sum` |
+| Rust | [Rust recipe](WORKERS.md#rust) | `Cargo.toml` and `Cargo.lock` |
+| Node or TypeScript | [Node / TypeScript recipe](WORKERS.md#node--typescript) | `package.json` and `package-lock.json` |
+| Python | [Python recipe](WORKERS.md#python) | `requirements.txt` or `pyproject.toml` |
+
+Create `worker/Dockerfile` from the recipe, then build from the manifests-only directory:
+
+```sh
+tag=$(date -u +%Y%m%d%H%M%S)
+mkdir -p worker-build
+cp worker/Dockerfile worker-build/Dockerfile
+cp go.mod go.sum worker-build/
+docker build -t "registry.example.org/team/my-worker:$tag" worker-build
+docker push "registry.example.org/team/my-worker:$tag"
+export AGENT_IMAGE="registry.example.org/team/my-worker:$tag"
+deploy/ship.sh
+```
+
+Replace the Go manifest copies with the files for your toolchain. The build context is only `worker-build`, so repository source and secrets are not baked into the image.
+
+Add a minimal `tiny-factory.yaml` on the repository's default branch. Replace the check command with your repository's offline test command, and provide the repository's `/plan` command or replace that step instruction. See [WORKFLOWS.md](WORKFLOWS.md) for repo-native OpenCode skills and per-label step filtering.
+
+```yaml
+check: python3 -m pytest -q
+workflow: [
+  {name: Plan, read_only: true, do: "Use the repository's /plan command to analyze the ticket. Return planner JSON with decision, summary, plan and test_command."},
+  {name: Implement, do: "Implement the approved plan, run the check and return implementer JSON."},
+  {name: PR Review, review: true, do: "Review the ticket and final diff read-only and return strict reviewer JSON."}
+]
+```
 
 To graduate from the laptop, run the same single-node pattern on one EC2 instance or one K3s server with a durable data volume or managed PostgreSQL, the same Secret and worker secret, a stable private HTTPS endpoint and tested backups. Both engine replicas and worker Pods can share that one node for a small installation. One installation still serves one repository, with one default-branch `tiny-factory.yaml`.
 
@@ -134,7 +171,9 @@ export KUBECTL_CONTEXT=example-context NAMESPACE=factory-team
 export TF_REPO=example/project TF_ALLOWED_LOGINS=example-maintainer
 export TF_ORIGINS=https://factory.example.org TF_PUBLIC_URL=https://factory.example.org
 export TF_IMPORT_EXISTING=true
+# IMAGE runs the Tiny Factory engine (web, gate, hooks, scheduler).
 export IMAGE="ghcr.io/curie-eng/tiny-factory-engine:$RELEASE_TAG"
+# AGENT_IMAGE runs the isolated worker sandbox Jobs.
 export AGENT_IMAGE="ghcr.io/curie-eng/tiny-factory-worker:$RELEASE_TAG"
 docker pull "$IMAGE"
 docker pull "$AGENT_IMAGE"

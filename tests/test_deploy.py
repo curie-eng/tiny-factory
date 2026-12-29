@@ -369,6 +369,75 @@ def test_deployment_cold_start_allows_admin_model_and_code_setup():
     assert "Optional `model-key`" in text[text.index("## Run it"):]
 
 
+def test_deployment_quickstart_covers_own_repository_worker_build(tmp_path):
+    from factory.domain import workflow
+
+    text = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    quickstart = text[text.index("## Local K3s laptop quickstart"):text.index("## Try one ticket")]
+    release = text[text.index("### Install from a published release"):text.index("#### In-cluster PostgreSQL 16")]
+    for section in (quickstart, release):
+        lines = section.splitlines()
+        engine = next(i for i, line in enumerate(lines) if line.startswith("export IMAGE="))
+        agent = next(i for i, line in enumerate(lines) if line.startswith("export AGENT_IMAGE="))
+        engine_context = " ".join(lines[max(0, engine - 1):engine + 1]).lower()
+        agent_context = " ".join(lines[max(0, agent - 1):agent + 1]).lower()
+        for word in ("engine", "web", "gate", "hooks", "scheduler"):
+            assert word in engine_context
+        assert "worker" in agent_context and "sandbox" in agent_context
+
+    own = quickstart[quickstart.index("Run on your own repository"):]
+    assert "[WORKERS.md](WORKERS.md)" in own
+    assert "[WORKFLOWS.md](WORKFLOWS.md)" in own
+    assert "ghcr.io/curie-eng/tiny-factory-worker:<tag>" in own
+    assert "--network=none" in own
+    for recipe in ("WORKERS.md#go", "WORKERS.md#rust", "WORKERS.md#node--typescript",
+                   "WORKERS.md#python", "WORKERS.md#verify-offline-readiness"):
+        assert f"]({recipe})" in own
+
+    blocks = re.findall(r"```(\w+)\n(.*?)```", own, re.S)
+    shell = next(body for lang, body in blocks if lang == "sh")
+    starter = next(body for lang, body in blocks if lang == "yaml")
+    config = workflow(starter)
+    steps = {step["name"]: step for step in config["steps"]}
+    assert list(steps) == ["Plan", "Implement", "PR Review", "Check"]
+    assert steps["Plan"]["read_only"] is True
+    assert steps["Implement"].get("read_only", False) is False
+    assert steps["PR Review"]["review"] is True
+    assert steps["PR Review"]["read_only"] is True
+    assert config["check"] == "python3 -m pytest -q"
+
+    work = tmp_path / "repo"
+    (work / "worker").mkdir(parents=True)
+    (work / "deploy").mkdir()
+    (work / "worker/Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (work / "go.mod").write_text("module example\n", encoding="utf-8")
+    (work / "go.sum").write_text("", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CAPTURE/docker.log"\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    ship = work / "deploy/ship.sh"
+    ship.write_text(
+        '#!/bin/sh\nprintf "%s\\n%s\\n" "$PWD" "$AGENT_IMAGE" > "$CAPTURE/ship.log"\n',
+        encoding="utf-8",
+    )
+    ship.chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", CAPTURE=str(tmp_path))
+    subprocess.run(["bash", "-c", shell], cwd=work, env=env, check=True,
+                   capture_output=True, text=True, timeout=10)
+    docker_calls = (tmp_path / "docker.log").read_text(encoding="utf-8").splitlines()
+    build = next(call for call in docker_calls if call.startswith("build "))
+    push = next(call for call in docker_calls if call.startswith("push "))
+    tag = build.split("-t ", 1)[1].split()[0]
+    assert build.split()[-1] == "worker-build"
+    assert push == f"push {tag}"
+    assert (tmp_path / "ship.log").read_text(encoding="utf-8").splitlines() == [str(work), tag]
+
+
 def test_worker_guide_documents_base_contract_and_offline_recipes():
     guide = (ROOT / "docs/WORKERS.md").read_text(encoding="utf-8")
     for keyword in ("ghcr.io/curie-eng/tiny-factory-worker", "USER agent", "--network=none",
