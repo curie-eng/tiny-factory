@@ -83,10 +83,8 @@ export const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel
 export const storeGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 export const storeSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
 const storeJson = (k) => {
-  try {
-    const v = JSON.parse(storeGet(k) || 'null');
-    return v && typeof v === 'object' ? v : {};
-  } catch { return {}; }
+  try { const v = JSON.parse(storeGet(k) || 'null'); return v && typeof v === 'object' ? v : {}; }
+  catch { return {}; }
 };
 const storeSetJson = (k, v) => storeSet(k, JSON.stringify(v || {}));
 export const isMobile = () => matchMedia(MOBILE_MQ).matches;
@@ -112,9 +110,7 @@ export const syncChatLatest = (pane) => {
   if (lat) lat.hidden = S.currentTab !== 'chat' || chatAtBottom(pane);
 };
 export const setIf = (el, prop, val) => { if (el && el[prop] !== val) el[prop] = val; };
-export const setAttrIf = (el, attr, val) => {
-  if (el && el.getAttribute(attr) !== val) el.setAttribute(attr, val);
-};
+export const setAttrIf = (el, attr, val) => { if (el && el.getAttribute(attr) !== val) el.setAttribute(attr, val); };
 export const cycleIndex = (len, cur, key) => {
   if (!len) return -1;
   if (key === 'Home') return 0;
@@ -197,16 +193,9 @@ export const svgEl = (tag, attrs) => {
 };
 
 export function icon(name, size = 14) {
-  const svg = svgEl('svg', {
-    class: 'ico', viewBox: '0 0 16 16', width: size, height: size,
-    'aria-hidden': 'true', focusable: 'false'
-  });
-  const raw = ICONS[name];
-  for (const d of (Array.isArray(raw) ? raw : [raw || ''])) {
-    svg.appendChild(svgEl('path', {
-      d, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.45',
-      'stroke-linecap': 'round', 'stroke-linejoin': 'round'
-    }));
+  const svg = svgEl('svg', { class: 'ico', viewBox: '0 0 16 16', width: size, height: size, 'aria-hidden': 'true', focusable: 'false' });
+  for (const d of (Array.isArray(ICONS[name]) ? ICONS[name] : [ICONS[name] || ''])) {
+    svg.appendChild(svgEl('path', { d, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
   }
   return svg;
 }
@@ -241,18 +230,11 @@ function flashShow(el, text, ms, key, kind = 'info') {
   clearTimeout(S[key]);
   S[key] = setTimeout(() => { el.hidden = true; }, ms);
 }
-const hideToast = () => {
-  const el = $('#toast');
-  if (el) el.hidden = true;
-  clearTimeout(S.toastTimer);
-};
-export const showToast = (msg, kind = 'info') =>
-  flashShow($('#toast'), msg, kind === 'error' ? 8000 : 4000, 'toastTimer', kind);
+const hideToast = () => { const el = $('#toast'); if (el) el.hidden = true; clearTimeout(S.toastTimer); };
+export const showToast = (msg, kind = 'info') => flashShow($('#toast'), msg, kind === 'error' ? 8000 : 4000, 'toastTimer', kind);
 export const errorView = (eyebrow, heading, text, action) =>
   h('div.view.admin-view', { id: 'view' },
-    h('div.admin-error',
-      h('span.empty-k', { text: eyebrow }), h('h1', { text: heading }),
-      h('p', { text }),
+    h('div.admin-error', h('span.empty-k', { text: eyebrow }), h('h1', { text: heading }), h('p', { text }),
       btn('button.btn.primary', { 'data-action': action }, icon('retry'), h('span', { text: 'Try again' }))));
 
 /* ---------- formatting and markdown ---------- */
@@ -281,9 +263,7 @@ export const fmtFull = (ts) => fmtDate(ts, 'toLocaleString', {
 export const fmtAge = (ts) => {
   if (!ts) return '';
   const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  if (d < 60) return 'now';
-  if (d < 3600) return Math.floor(d / 60) + 'm';
-  return d < 86400 ? Math.floor(d / 3600) + 'h' : Math.floor(d / 86400) + 'd';
+  return d < 60 ? 'now' : d < 3600 ? Math.floor(d / 60) + 'm' : d < 86400 ? Math.floor(d / 3600) + 'h' : Math.floor(d / 86400) + 'd';
 };
 const pad2 = (n) => String(n).padStart(2, '0');
 export const fmtDuration = (sec) => {
@@ -351,18 +331,13 @@ export function counts(tickets) {
   return c;
 }
 
-export const currentSidebarTicket = () => (S.route === 'inbox' && S.missingTicket === null && S.selected != null
-  ? findTicket(S.selected) : null);
+export const currentSidebarTicket = () => (S.route === 'inbox' && S.missingTicket === null && S.selected != null ? findTicket(S.selected) : null);
 export const sidebarTicket = (t, cur) => matchesMine(t) || (cur && t.number === cur.number);
 
 export function visibleTickets() {
   if (!S.data) return [];
-  const cur = currentSidebarTicket();
-  const all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
-  return [
-    ...GROUPS.flatMap((g) => all.filter((t) => displayGroup(t) === g)),
-    ...all.filter((t) => !GROUPS.includes(displayGroup(t)))
-  ];
+  const cur = currentSidebarTicket(), all = S.data.tickets.filter((t) => sidebarTicket(t, cur));
+  return [...GROUPS.flatMap((g) => all.filter((t) => displayGroup(t) === g)), ...all.filter((t) => !GROUPS.includes(displayGroup(t)))];
 }
 function pickDefault() {
   const all = S.data ? S.data.tickets : [];
@@ -380,12 +355,8 @@ const statusIconName = (status) => ({
 }[status] || (ICONS[status] ? status : 'question'));
 
 export function liveStatus(t) {
-  const branch = baseBranch();
-  const conflict = hasMergeConflict(t);
-  const merging = isMergingQueue(t);
-  const fixing = isFixingCi(t) && !conflict;
-  const ci = ciEffective(t);
-  return { branch, conflict, merging, fixing, ci };
+  return { branch: baseBranch(), conflict: hasMergeConflict(t), merging: isMergingQueue(t),
+    fixing: isFixingCi(t) && !hasMergeConflict(t), ci: ciEffective(t) };
 }
 
 export function statusIcon(t, withHidden) {
@@ -423,14 +394,11 @@ export function updateChrome() {
   if (d.repo) setAttrIf($('.brand'), 'title', d.repo);
   const sideVersion = $('.side-version');
   if (sideVersion) {
-    const version = d.version || 'dev';
-    const versionKey = `${version}\0${repoKey}`;
+    const version = d.version || 'dev', versionKey = `${version}\0${repoKey}`;
     if (sideVersion.dataset.versionKey !== versionKey) {
       const el = repoLink(d.repo, d.code, 'side-version');
-      delete el.dataset.repo;
-      delete el.dataset.repoKey;
-      el.dataset.versionKey = versionKey;
-      el.textContent = version;
+      delete el.dataset.repo; delete el.dataset.repoKey;
+      el.dataset.versionKey = versionKey; el.textContent = version;
       if (el.tagName === 'A') el.title = String(d.repo || '');
       sideVersion.replaceWith(el);
     }
@@ -439,16 +407,11 @@ export function updateChrome() {
   updateNav();
   const pill = $('.pill');
   if (pill) {
-    const cts = counts(d.tickets);
-    const live = cts.running + cts.waiting;
-    const disc = !!S.poll.disconnected;
+    const cts = counts(d.tickets), live = cts.running + cts.waiting, disc = !!S.poll.disconnected;
     const text = d.paused ? 'Paused' : disc ? 'reconnecting' : d.sync_delayed ? 'Sync delayed' : live ? 'Live' : 'Idle';
     const others = (d.online || []).filter((name) => name !== d.me);
-    const title = (d.paused ? 'New work waits until you resume' : text)
-      + (others.length ? ' · Online: ' + others.join(', ') : '');
-    setIf(pill, 'textContent', text);
-    setIf(pill, 'title', title);
-    setAttrIf(pill, 'aria-label', title);
+    const title = (d.paused ? 'New work waits until you resume' : text) + (others.length ? ' · Online: ' + others.join(', ') : '');
+    setIf(pill, 'textContent', text); setIf(pill, 'title', title); setAttrIf(pill, 'aria-label', title);
     setIf(pill, 'className', 'pill' + (d.paused ? ' hold' : disc || d.sync_delayed ? ' bad' : live ? ' live' : ''));
   }
   $$('[data-go="admin"], [data-action="pause"]').forEach((el) => { el.hidden = d.role !== 'admin'; });
@@ -547,10 +510,7 @@ export async function postAction(url, params, method = 'POST') {
     const body = params || new URLSearchParams();
     if (!body.has('csrf')) body.set('csrf', S.data?.csrf || '');
     const res = await fetch(url, { method, body, credentials: 'same-origin', headers: { Accept: 'application/json' } });
-    if (res.status === 401) {
-      location.href = '/login';
-      return { ok: false, error: 'Your session ended. Sign in again.' };
-    }
+  if (res.status === 401) { location.href = '/login'; return { ok: false, error: 'Your session ended. Sign in again.' }; }
     const json = await res.json().catch(() => null);
     return (json && typeof json.ok === 'boolean') ? json : { ok: false, error: 'The server sent an unreadable answer.' };
   } catch { return { ok: false, error: 'The server did not answer.' }; }
@@ -753,11 +713,7 @@ export async function navigateAdmin() {
   renderAdmin();
 }
 
-export const hideDiscardBar = () => {
-  const bar = $('.discard-bar');
-  if (bar) bar.hidden = true;
-  S.discardTarget = null;
-};
+export const hideDiscardBar = () => { const bar = $('.discard-bar'); if (bar) bar.hidden = true; S.discardTarget = null; };
 
 function performLeaveAdmin(dest) {
   const ticket = dest?.ticket != null && findTicket(dest.ticket) ? Number(dest.ticket) : null;
@@ -872,14 +828,9 @@ export async function doPauseToggle() {
   updateChrome();
   const res = await postAction(was ? '/api/resume' : '/api/pause');
   S.pausePending = false;
-  if (res?.ok) {
-    S.data.paused = !was;
-    setSr(S.data.paused ? 'New work paused.' : 'New work resumed.');
-  } else {
-    showToast(`Could not ${was ? 'resume' : 'pause'} new work. ${res?.error || 'The server did not answer.'}`, 'error');
-  }
-  updateChrome();
-  renderInbox({ preserve: true });
+  if (res?.ok) { S.data.paused = !was; setSr(S.data.paused ? 'New work paused.' : 'New work resumed.'); }
+  else showToast(`Could not ${was ? 'resume' : 'pause'} new work. ${res?.error || 'The server did not answer.'}`, 'error');
+  updateChrome(); renderInbox({ preserve: true });
 }
 
 async function dismissRows(nums, verb = 'Cleared') {
@@ -904,8 +855,7 @@ async function dismissRows(nums, verb = 'Cleared') {
   if (S.data && (S.route === 'inbox' || S.route === 'admin')) renderInbox({ preserve: true, resetDetail: true });
   if (failed) {
     const msg = `Could not clear ${failed} ${failed === 1 ? 'ticket' : 'tickets'}. ${error}`;
-    setAlert(msg);
-    showToast(msg, 'error');
+    setAlert(msg); showToast(msg, 'error');
   } else setSr(`${verb} ${ids.length}.`);
 }
 export const clearFinished = () => {
@@ -954,10 +904,7 @@ const CLICK_ROUTES = [
     if (el.dataset.go === 'admin') return S.route === 'admin' ? requestLeaveAdmin() : navigateAdmin();
     return S.route === 'admin' ? requestLeaveAdmin({ ticket: S.returnTicket }) : navigateInbox();
   }],
-  ['[data-discard-cancel]', (e) => {
-    e.preventDefault();
-    hideDiscardBar();
-  }],
+  ['[data-discard-cancel]', (e) => { e.preventDefault(); hideDiscardBar(); }],
   ['[data-discard-confirm]', (e) => { e.preventDefault(); performLeaveAdmin(S.discardTarget || { ticket: S.returnTicket }); }],
   ['[data-logout]', (e) => { e.preventDefault(); $('.logout-form')?.submit(); }],
   ['[data-shelf-toggle]', (e, el) => {
@@ -983,15 +930,11 @@ const CLICK_ROUTES = [
     const p = $('.people');
     if (!p) return;
     const r = personRow({ github: '', chat: '' }, $$('.person', p).length);
-    p.appendChild(r);
-    $('input', r)?.focus();
-    setAdminDirty(true);
+    p.appendChild(r); $('input', r)?.focus(); setAdminDirty(true);
   }],
   ['[data-remove-person]', (_, el) => {
     const r = el.closest('.person'), p = r?.parentElement;
-    r?.remove();
-    $('.person input', p)?.focus();
-    setAdminDirty(true);
+    r?.remove(); $('.person input', p)?.focus(); setAdminDirty(true);
   }], ['.work-toggle', (e, el) => { e.preventDefault();
     const line = el.closest('.work-line');
     const n = Number(line?.dataset.ticket || 0), run = Number(line?.dataset.workRun || 0);

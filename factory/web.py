@@ -79,37 +79,36 @@ def render_ticket(ticket):
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
+def _parse_role_lines(path, label, seen, on_item):
+    for line in path.read_text().splitlines() if path.exists() else ():
+        if not line.strip(): continue
+        name, _, rest = line.partition(":")
+        role, _, value = rest.partition(":")
+        name, value = name.strip(), value.strip()
+        if role not in {"admin", "member", "viewer"} or not name or not value or on_item(name, role, value, seen):
+            raise ValueError(f"Invalid or duplicate {label}.")
+
 def accounts(config, directory):
     users = {}
-    admin = config.get("TF_ADMIN_USER")
-    password = config.get("TF_ADMIN_PASSWORD")
+    admin, password = config.get("TF_ADMIN_USER"), config.get("TF_ADMIN_PASSWORD")
     if not (admin and password) and (directory / "admin-login").exists():
         admin, _, password = (directory / "admin-login").read_text().partition("\n")[0].partition(":")
     if admin and password and admin.strip() and password.strip():
         users[admin.strip()] = ("admin", password.strip())
-    team = directory / "team-logins"
-    for line in team.read_text().splitlines() if team.exists() else ():
-        if not line.strip():
-            continue
-        name, _, rest = line.partition(":")
-        role, _, password = rest.partition(":")
-        name = name.strip()
-        if (role not in {"admin", "member", "viewer"} or not name or not password.strip() or name.lower() in {u.lower() for u in users}):
-            raise ValueError("Invalid or duplicate team account.")
-        users[name] = (role, password)
+    def add_user(name, role, pw, seen):
+        if name.lower() in seen: return True
+        seen.add(name.lower()); users[name] = (role, pw)
+    _parse_role_lines(directory / "team-logins", "team account", {u.lower() for u in users}, add_user)
     return users
 
 def mounted_tokens(directory, raw=None):
-    tokens, path = {}, directory / "api-tokens"
-    for line in path.read_text().splitlines() if path.exists() else ():
-        name, _, rest = line.partition(":")
-        role, _, token = rest.partition(":")
-        if line.strip() and (role not in {"admin", "member", "viewer"} or not name.strip() or not token.strip() or digest(token.strip()) in tokens):
-            raise ValueError("Invalid or duplicate API token.")
-        if line.strip():
-            tokens[digest(token.strip())] = (name.strip(), role)
-            if raw is not None:
-                raw.append(token.strip())
+    tokens = {}
+    def add_token(name, role, token, _seen):
+        h = digest(token)
+        if h in tokens: return True
+        tokens[h] = (name, role)
+        if raw is not None: raw.append(token)
+    _parse_role_lines(directory / "api-tokens", "API token", None, add_token)
     return tokens
 def redact(value):
     if isinstance(value, dict): return {k: redact(v) for k, v in value.items() if k not in ("key", "pem") and not any(x in k.lower() for x in ("secret", "token", "password", "private"))}
@@ -488,58 +487,43 @@ def create_app(engine, db, config, providers=None):
             conn.execute("INSERT INTO web_audit(actor,github,action,tickets,outcome) VALUES (%s,%s,%s,%s,%s)", (user["login"], user["github"] is not None, action, ids, outcome))
 
     def eval_body():
-        data = request.get_json(silent=True) if request.is_json else request.form.to_dict()
-        data = dict(data) if isinstance(data, dict) else {}
+        data = dict((request.get_json(silent=True) if request.is_json else request.form.to_dict()) or {})
         for key in ("cases", "variants", "held_out_files"):
             if isinstance(data.get(key), str):
-                try:
-                    data[key] = json.loads(data[key])
-                except (ValueError, RecursionError):
-                    pass
+                try: data[key] = json.loads(data[key])
+                except (ValueError, RecursionError): pass
         return data
 
     def eval_ok(fn, status=400):
-        try:
-            result = fn()
-        except ValueError as exc:
-            return error(status, str(exc))
-        except BlockingIOError:
-            return error(409, "Someone is already acting on this. Refresh before trying again.")
-        return jsonify(ok=True, **result)
+        try: return jsonify(ok=True, **fn())
+        except ValueError as exc: return error(status, str(exc))
+        except BlockingIOError: return error(409, "Someone is already acting on this. Refresh before trying again.")
 
     @app.post("/api/evals/cases")
-    def eval_cases():
-        return eval_ok(lambda: {"case": engine.eval_case(eval_body(), g.user["login"])})
+    def eval_cases(): return eval_ok(lambda: {"case": engine.eval_case(eval_body(), g.user["login"])})
 
     @app.patch("/api/evals/cases/<int:case_id>")
-    def eval_case_update(case_id):
-        return eval_ok(lambda: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])})
+    def eval_case_update(case_id): return eval_ok(lambda: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])})
 
     @app.route("/api/evals/suites", methods=["POST", "GET"])
     def eval_suites():
-        if request.method == "GET":
-            return jsonify(ok=True, suites=engine.eval_suites())
-        if g.user["role"] != "admin":
-            return error(403, "Administrator access is required.")
+        if request.method == "GET": return jsonify(ok=True, suites=engine.eval_suites())
+        if g.user["role"] != "admin": return error(403, "Administrator access is required.")
         return eval_ok(lambda: {"suite": engine.eval_suite(eval_body(), g.user["login"])})
 
     @app.get("/api/evals/suites/<int:suite_id>")
-    def eval_suite_get(suite_id):
-        return eval_ok(lambda: engine.eval_suite_results(suite_id), status=404)
+    def eval_suite_get(suite_id): return eval_ok(lambda: engine.eval_suite_results(suite_id), status=404)
 
     @app.route("/api/lessons", methods=["GET", "POST"])
     def lessons():
-        if request.method == "GET":
-            return jsonify(ok=True, lessons=engine.lessons())
+        if request.method == "GET": return jsonify(ok=True, lessons=engine.lessons())
         return eval_ok(lambda: {"lesson": engine.create_lesson(eval_body(), g.user["login"])})
 
     @app.patch("/api/lessons/<int:lesson_id>")
-    def lesson_update(lesson_id):
-        return eval_ok(lambda: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])})
+    def lesson_update(lesson_id): return eval_ok(lambda: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])})
 
     @app.post("/api/lessons/<int:lesson_id>/promote")
-    def lesson_promote(lesson_id):
-        return eval_ok(lambda: {"lesson": engine.promote_lesson(lesson_id, g.user["login"])})
+    def lesson_promote(lesson_id): return eval_ok(lambda: {"lesson": engine.promote_lesson(lesson_id, g.user["login"])})
 
     @app.route("/api/tokens", methods=["GET", "POST"])
     def tokens():
@@ -656,24 +640,25 @@ def create_app(engine, db, config, providers=None):
             if cmd not in TICKET_ACTIONS: raise ValueError("Invalid ticket action.")
             fields = {k: v for k, v in args.items() if k in ("number", "sha", "text", "id", "t", "tickets")}
             status, result = perform(cmd, fields, raw=args.get("ticket", args.get("number", args.get("t"))))
-        elif name == "eval_action":
+        elif name in ("eval_action", "lesson_action"):
             cmd = str(args.get("action") or "").replace("-", "_")
-            ops = {
-                "create_case": ("member", lambda: {"case": engine.eval_case(args, g.user["login"])}),
-                "update_case": ("member", lambda: {"case": engine.update_eval_case(number(args.get("id", args.get("case_id"))), args, g.user["login"])}),
-                "create_suite": ("admin", lambda: {"suite": engine.eval_suite(args, g.user["login"])}),
-                "get_suite": ("viewer", lambda: engine.eval_suite_results(number(args.get("id", args.get("suite_id"))))),
-            }
-            if cmd not in ops: raise ValueError("Invalid eval action.")
-            _require_role(role, ops[cmd][0])
-            return dict(ok=True, **ops[cmd][1]())
-        elif name == "lesson_action":
-            cmd, lid = str(args.get("action") or "").replace("-", "_"), number(args.get("id", args.get("lesson_id")))
-            ops = {"list": ("viewer", lambda: {"lessons": engine.lessons()}),
-                   "create": ("member", lambda: {"lesson": engine.create_lesson(args, g.user["login"])}),
-                   "dismiss": ("member", lambda: {"lesson": engine.update_lesson(lid, dict(args, status="dismissed"), g.user["login"])}),
-                   "promote": ("member", lambda: {"lesson": engine.promote_lesson(lid, g.user["login"])})}
-            if cmd not in ops: raise ValueError("Invalid lesson action.")
+            login = g.user["login"]
+            if name == "eval_action":
+                ops = {
+                    "create_case": ("member", lambda: {"case": engine.eval_case(args, login)}),
+                    "update_case": ("member", lambda: {"case": engine.update_eval_case(number(args.get("id", args.get("case_id"))), args, login)}),
+                    "create_suite": ("admin", lambda: {"suite": engine.eval_suite(args, login)}),
+                    "get_suite": ("viewer", lambda: engine.eval_suite_results(number(args.get("id", args.get("suite_id"))))),
+                }
+            else:
+                lid = number(args.get("id", args.get("lesson_id")))
+                ops = {
+                    "list": ("viewer", lambda: {"lessons": engine.lessons()}),
+                    "create": ("member", lambda: {"lesson": engine.create_lesson(args, login)}),
+                    "dismiss": ("member", lambda: {"lesson": engine.update_lesson(lid, dict(args, status="dismissed"), login)}),
+                    "promote": ("member", lambda: {"lesson": engine.promote_lesson(lid, login)}),
+                }
+            if cmd not in ops: raise ValueError(f"Invalid {name.split('_')[0]} action.")
             _require_role(role, ops[cmd][0])
             return dict(ok=True, **ops[cmd][1]())
         elif name == "factory_control":

@@ -47,9 +47,15 @@ class Engine:
         self.store.save(c, t)
         if self.slack:
             self._sync_slack(c, t, old)
+    def _slack_update(self, c, n, run, payload, urgent, coalesce):
+        channel, thread_ts = self.store.slack_thread(c, n)
+        digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
+        self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, coalesce)
+        return channel, thread_ts
+
     def _sync_slack(self, c, t, old=None):
         n = t["number"]
-        channel, thread_ts = self.store.slack_thread(c, n)
+        _, thread_ts = self.store.slack_thread(c, n)
         if not thread_ts and old and old["status"] == t["status"] and t["status"] not in ACTIVE and old.get("ci") == t.get("ci"):
             return
         if t.get("run", 0) == 0 and t.get("status") != "queued" and not thread_ts:
@@ -57,14 +63,13 @@ class Engine:
         run = t.get("run", 0) + 1 if t.get("status") == "queued" else max(t.get("run", 0), 1)
         waiting = t["status"] == "running" and not self.store.contacts(c).get(n, True)
         steps = [dict(name=s["name"], state="pending" if waiting and s["state"] == "live" else s["state"]) for s in t.get("steps", [])]
-        activity = ""
         if t["status"] == "queued" or waiting:
             activity = "Waiting for worker contact." if waiting else "Paused" if self.store.get("paused", c=c) else "Waiting for worker slot"
         elif t["status"] in ("running", "publishing"):
-            activity = self.store.activity(c, n)
-            if not activity:
-                live = next((s["name"] for s in steps if s["state"] == "live"), "")
-                activity = f"Working on {live}" if live else "Starting worker"
+            live = next((s["name"] for s in steps if s["state"] == "live"), "")
+            activity = self.store.activity(c, n) or (f"Working on {live}" if live else "Starting worker")
+        else:
+            activity = ""
         payload = dict(
             ticket=n, reference=t.get("identifier", f"#{n}"), title=t.get("title", ""),
             status="queued" if waiting else t["status"], run=run, steps=steps, activity=activity,
@@ -72,9 +77,8 @@ class Engine:
             ticket_url=t.get("ticket_url", ""), pr_number=t.get("pr_number"), pr_url=t.get("pr_url", ""),
             ci=t.get("ci", "none"), ci_url=t.get("ci_url", ""), cost_usd=round(float(t.get("cost_usd") or 0), 4),
         )
-        digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
-        urgent = (not old or old.get("status") != t["status"] or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE)
-        self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, self.slack_coalesce)
+        urgent = not old or old.get("status") != t["status"] or old.get("ci") != t.get("ci") or t["status"] not in ACTIVE
+        self._slack_update(c, n, run, payload, urgent, self.slack_coalesce)
     def _external_match(self, t):
         return bool(self.external and getattr(self.external, "source", None) == t.get("external_source"))
     def _require_external(self, t, external=None):
@@ -289,19 +293,18 @@ class Engine:
                 s["start_labels"] = saved.get("start_labels", {})
                 if "labels" in fields:
                     options, labels = self.label_options(c, saved), fields["labels"]
-                    if (fields.get("label_source") != options["source"] or not isinstance(labels, list) or not labels or not all(isinstance(v, str) and v in options["labels"] for v in labels)):
+                    if (fields.get("label_source") != options["source"] or not isinstance(labels, list) or not labels
+                            or not all(isinstance(v, str) and v in options["labels"] for v in labels)):
                         raise ValueError("Choose labels from the current ticket source.")
                     s["start_labels"][self.ticket_source] = list(dict.fromkeys(labels))
                 s.pop("labels")
                 for flag in ("repair_ci", "repair_conflicts"):
-                    if flag in fields:
-                        s[flag] = fields[flag] == "true"
+                    if flag in fields: s[flag] = fields[flag] == "true"
                 if "people" in fields:
                     s["people"] = [dict(github=row.partition(",")[0].strip(), chat=row.partition(",")[2].strip())
                                    for row in fields["people"].splitlines() if row.strip()]
                 for key in ("check_timeout_s", "step_timeout_s"):
-                    if key in fields:
-                        s[key] = int(str(fields[key]).strip())
+                    if key in fields: s[key] = int(str(fields[key]).strip())
                 s.update(max_concurrent=maximum, spend_limit_usd=float(fields.get("spend_limit_usd", s["spend_limit_usd"])),
                          auto_ci=fields.get("auto_ci", str(s["auto_ci"])).lower() == "true")
                 if "auto_merge_level" in fields: s["auto_merge_level"] = fields["auto_merge_level"].strip()
@@ -372,13 +375,11 @@ class Engine:
             elif cmd == "merge" and view(t)["can_merge"]:
                 if current["ci"] == "running":
                     t.update(status="merging", approval=dict(sha=sha, actor=login, pr=pr, base=current["base"]["ref"], at=now()))
-                    self._log(c, "merge", f"decision:merge:{interface}:{t['number']}:{pr}:{sha}", t["number"],
-                              interface, login, dict(pr_number=pr, head_sha=sha, base=current["base"]["ref"]))
-                    return
-                self.host.merge(pr, sha, base=current["base"]["ref"])
-                t.update(status="merged", merged_by=login)
-                self._log(c, "merge", f"decision:merge:{interface}:{t['number']}:{pr}:{sha}", t["number"],
-                          interface, login, dict(pr_number=pr, head_sha=sha, base=current["base"]["ref"]))
+                else:
+                    self.host.merge(pr, sha, base=current["base"]["ref"])
+                    t.update(status="merged", merged_by=login)
+                self._log(c, "merge", f"decision:merge:{interface}:{n}:{pr}:{sha}", n, interface, login,
+                          dict(pr_number=pr, head_sha=sha, base=current["base"]["ref"]))
             elif cmd == "fix_conflict" and view(t)["can_fix_conflict"]:
                 self.queue(c, t, login, "Resolve the conflict and keep both sides' changes.", "conflict", github_id=github_id)
             else:
@@ -436,16 +437,22 @@ class Engine:
                  impact=result.get("impact"), review=result.get("review"), cost_usd=cost,
                  duration_s=max(0, ended - int(t.get("started_at") or ended)))
 
-    def _lesson_text(self, value):
-        return " ".join(str(value or "").split())[:240]
+    def _find_by_id(self, c, store_key, item_id, message):
+        items = self.store.get(store_key, [], c=c)
+        item = next((x for x in items if x.get("id") == item_id), None)
+        _check(item, message)
+        return items, item
+
+    def _lesson_text(self, value, limit=240):
+        return " ".join(str(value or "").split())[:limit]
     def _lesson_dup(self, lessons, text, skip=None):
         key = self._lesson_text(text).casefold()
         return any(x is not skip and x.get("status") in ("pending", "promoted")
                    and self._lesson_text(x.get("text")).casefold() == key for x in lessons)
     def _lesson_new(self, lessons, text, ticket, source, target_step=""):
         at = now()
-        return dict(id=max([x.get("id", 0) for x in lessons] + [0]) + 1, ticket=ticket, source=source, text=text,
-                    target_step=" ".join(str(target_step or "").split())[:120], status="pending",
+        return dict(id=max((x.get("id", 0) for x in lessons), default=0) + 1, ticket=ticket, source=source, text=text,
+                    target_step=self._lesson_text(target_step, 120), status="pending",
                     issue_number=None, issue_url=None, created_at=at, updated_at=at)
     def lessons(self):
         with self.store.lock(-6) as c: return self.store.get("workflow_lessons", [], c=c)
@@ -464,8 +471,8 @@ class Engine:
             lessons = self.store.get("workflow_lessons", [], c=c)
             _check(text := self._lesson_text(fields.get("text")), "A lesson is required.")
             _check(not self._lesson_dup(lessons, text), "That lesson is already queued.")
-            try: ticket = int(fields.get("ticket")) if fields.get("ticket") not in (None, "") else None
-            except (TypeError, ValueError): raise ValueError("Invalid ticket number.") from None
+            raw_ticket = fields.get("ticket")
+            ticket = self._eval_number(raw_ticket, "Invalid ticket number.") if raw_ticket not in (None, "") else None
             _check(ticket is None or ticket > 0, "Invalid ticket number.")
             source = fields.get("source") if fields.get("source") in ("review", "manual") else "manual"
             lesson = self._lesson_new(lessons, text, ticket, source, fields.get("target_step"))
@@ -473,22 +480,19 @@ class Engine:
             return lesson
     def update_lesson(self, lesson_id, fields, login=""):
         with self.store.lock(-6) as c:
-            lessons = self.store.get("workflow_lessons", [], c=c)
-            lesson = next((x for x in lessons if x.get("id") == lesson_id), None); _check(lesson, "Lesson not found.")
+            lessons, lesson = self._find_by_id(c, "workflow_lessons", lesson_id, "Lesson not found.")
             if "text" in fields:
                 _check(text := self._lesson_text(fields.get("text")), "A lesson is required.")
                 _check(not self._lesson_dup(lessons, text, lesson), "That lesson is already queued.")
                 lesson["text"] = text
-            if "target_step" in fields:
-                lesson["target_step"] = " ".join(str(fields.get("target_step") or "").split())[:120]
+            if "target_step" in fields: lesson["target_step"] = self._lesson_text(fields.get("target_step"), 120)
             if "status" in fields: _check(fields.get("status") == "dismissed", "Invalid status."); lesson["status"] = "dismissed"
             lesson["updated_at"] = now()
             self.store.put(c, "workflow_lessons", lessons)
             return lesson
     def promote_lesson(self, lesson_id, login=""):
         with self.store.lock(-6) as c:
-            lessons = self.store.get("workflow_lessons", [], c=c)
-            lesson = next((x for x in lessons if x.get("id") == lesson_id), None); _check(lesson, "Lesson not found.")
+            _, lesson = self._find_by_id(c, "workflow_lessons", lesson_id, "Lesson not found.")
             if lesson.get("status") == "promoted" and lesson.get("issue_number"): return lesson
             _check(lesson.get("status") != "dismissed", "Dismissed lessons cannot be promoted.")
             creator = self.external if self.ticket_source in ("linear", "jira") else self.tracker
@@ -498,8 +502,7 @@ class Engine:
                 f"Target step: {safe(target)}\n\nUpdate tiny-factory.yaml and open a PR.")
         issue = creator.create_issue(f"Add workflow lesson: {text}"[:180], body, labels, f"<!-- tf:lesson:{lesson_id} -->")
         with self.store.lock(-6) as c:
-            lessons = self.store.get("workflow_lessons", [], c=c)
-            lesson = next((x for x in lessons if x.get("id") == lesson_id), None); _check(lesson, "Lesson not found.")
+            lessons, lesson = self._find_by_id(c, "workflow_lessons", lesson_id, "Lesson not found.")
             lesson.update(status="promoted", issue_number=issue.get("number"),
                           issue_url=issue.get("html_url") or issue.get("url") or "", updated_at=now())
             self.store.put(c, "workflow_lessons", lessons)
@@ -532,9 +535,7 @@ class Engine:
 
     def update_eval_case(self, case_id, fields, login=""):
         with self.store.lock(-6) as c:
-            cases = self.store.get("eval_cases", [], c=c)
-            case = next((x for x in cases if x.get("id") == case_id), None)
-            _check(case, "Eval case not found.")
+            cases, case = self._find_by_id(c, "eval_cases", case_id, "Eval case not found.")
             case.update({key: str(fields[key] or "") for key in ("prompt", "expected_outcome", "check_override") if key in fields})
             if "held_out_files" in fields:
                 case["held_out_files"] = self._eval_held_out(fields["held_out_files"])
@@ -601,9 +602,7 @@ class Engine:
 
     def eval_suite_results(self, suite_id):
         with self.store.lock(-6) as c:
-            suites = self.store.get("eval_suites", [], c=c)
-            suite = next((x for x in suites if x.get("id") == suite_id), None)
-            _check(suite, "Eval suite not found.")
+            _, suite = self._find_by_id(c, "eval_suites", suite_id, "Eval suite not found.")
             tickets = {t.get("number"): t for t in self.store.tickets(c=c)}
             cases = {x.get("id"): x for x in self.store.get("eval_cases", [], c=c)}
             rows = []
@@ -675,14 +674,11 @@ class Engine:
                 self.store.put(sync, "base", next(iter(pulls.values()))["base"]["ref"])
             refreshed = set()
             for issue in issues:
-                n = issue["number"]
-                pull = pulls.get(n)
+                n, pull = issue["number"], pulls.get(issue["number"])
                 try:
                     self.refresh(issue, pull, settings, importing)
-                    if pull:
-                        refreshed.add(n)
-                except Exception as exc:
-                    self._sync_error(n, exc)
+                    if pull: refreshed.add(n)
+                except Exception as exc: self._sync_error(n, exc)
             # Reconcile tracked pull requests that no longer match an active issue label.
             for row in self.store.pending_reviews(sync):
                 n = row["number"]
@@ -719,30 +715,19 @@ class Engine:
                     self.store.put(sync, f"external_synced:{src}", started)
             for ticket in (t for t in self.store.tickets() if t.get("kind") != "eval"):
                 n = ticket["number"]
-                if ticket.get("status") not in ("queued", "running") or ticket.get("pr_number"):
-                    continue
-                if ticket.get("external_id"):
-                    tracker, active = (self.external if self._external_match(ticket) else None), external_visible
-                else:
-                    tracker, active = self.tracker, visible
-                if not tracker or n in active:
-                    continue
-                if not settings["labels"]:
-                    continue
+                if ticket.get("status") not in ("queued", "running") or ticket.get("pr_number"): continue
+                tracker, active = ((self.external if self._external_match(ticket) else None), external_visible) if ticket.get("external_id") else (self.tracker, visible)
+                if not tracker or n in active or not settings["labels"]: continue
                 try:
-                    if any(row["number"] == n for label in settings["labels"] for row in tracker.issues(label)):
-                        continue
+                    if any(row["number"] == n for label in settings["labels"] for row in tracker.issues(label)): continue
                     with self.store.lock(n) as c:
                         current = self.store.ticket(c, n)
-                        if current.get("status") not in ("queued", "running") or current.get("pr_number"):
-                            continue
+                        if current.get("status") not in ("queued", "running") or current.get("pr_number"): continue
                         self._cancel_job(c, current)
                         self._complete_steps(current)
-                        current.update(status="stopped", summary="Start label removed.", dismissed=True,
-                                       ended_at=now(), updated_at=now())
+                        current.update(status="stopped", summary="Start label removed.", dismissed=True, ended_at=now(), updated_at=now())
                         self.save(c, current)
-                except Exception as exc:
-                    self._sync_error(n, exc)
+                except Exception as exc: self._sync_error(n, exc)
             self._sync_reverts(sync)
             self.store.put(sync, "failures", 0)
             self.store.put(sync, "synced", started)
@@ -760,11 +745,9 @@ class Engine:
                 rows = reader()
         except Exception:
             return
-        rows = [
-            dict(sha=r.get("sha") or r.get("hash") or "",
-                 message=r.get("message") or ((r.get("commit") or {}).get("message")) or r.get("title") or "")
-            for r in (rows or []) if isinstance(r, dict)
-        ]
+        rows = [dict(sha=r.get("sha") or r.get("hash") or "",
+                     message=r.get("message") or ((r.get("commit") or {}).get("message")) or r.get("title") or "")
+                for r in (rows or []) if isinstance(r, dict)]
         if rows and rows[0]["sha"]:
             self.store.put(c, "commit_high_water", rows[0]["sha"])
         for row in rows:
@@ -789,13 +772,11 @@ class Engine:
                 self.store.put(c, "circuit_breaker", detail)
                 if self.slack:
                     n = hit["number"]
-                    channel, thread_ts = self.store.slack_thread(c, n)
                     payload = dict(ticket=n, reference=hit.get("identifier") or f"#{n}", title=hit.get("title", ""),
                                    status="circuit_breaker", run=0, ticket_url=hit.get("ticket_url", ""),
                                    pr_number=hit.get("pr_number"), pr_url=hit.get("pr_url", ""),
                                    summary=f"Auto-merge circuit breaker tripped by revert {sha[:7]}; level changed from {prev} to shadow.")
-                    digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
-                    self.store.upsert_slack_run(c, n, 0, channel, thread_ts, payload, digest, urgent=True, coalesce=0)
+                    self._slack_update(c, n, 0, payload, urgent=True, coalesce=0)
 
     def _owns_head(self, t, pr, allowed):
         if t.get("pr_number") != pr["number"]:
@@ -1044,10 +1025,8 @@ class Engine:
     def keep_resume(self, t, job):
         checkpoint, meta = (job or {}).get("checkpoint"), (job or {}).get("meta")
         if isinstance(checkpoint, dict) and isinstance(meta, dict) and (checkpoint.get("index") or 0) > 0:
-            t["resume"] = dict(branch=meta.get("branch"),
-                               head=meta.get("head"),
-                               default_sha=meta.get("default_sha"),
-                               checkpoint=checkpoint)
+            t["resume"] = dict(branch=meta.get("branch"), head=meta.get("head"),
+                               default_sha=meta.get("default_sha"), checkpoint=checkpoint)
 
     def fail(self, c, t, reason):
         job = self.store.job(c, t["number"])
@@ -1064,13 +1043,10 @@ class Engine:
 
     def _record_run(self, t, job, status):
         t["total_cost_usd"] = float(t.get("total_cost_usd") or 0) + float(job["spent"] or 0)
-        t["run_history"] = [*(t.get("run_history") or []), dict(run=t.get("run", 0),
-            status=status,
-            cost_usd=job["spent"],
-            impact=t.get("impact"),
-            verdict=r.get("verdict") if isinstance(r := t.get("review"), dict) else None,
-            started_at=t.get("started_at"),
-            ended_at=t.get("ended_at"))]
+        verdict = r.get("verdict") if isinstance(r := t.get("review"), dict) else None
+        t["run_history"] = [*(t.get("run_history") or []), dict(
+            run=t.get("run", 0), status=status, cost_usd=job["spent"], impact=t.get("impact"),
+            verdict=verdict, started_at=t.get("started_at"), ended_at=t.get("ended_at"))]
 
     def advance(self, c, t):
         n = t["number"]
@@ -1197,11 +1173,8 @@ class Engine:
         n = t["number"]
         status = result["status"]
         summary = safe(result.get("summary", ""))[:30000]
-        t.update(summary=summary,
-                 cost_usd=job["spent"],
-                 tested=result.get("tested", []),
-                 ended_at=now(),
-                 updated_at=now(),
+        t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []),
+                 ended_at=now(), updated_at=now(),
                  **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})
         if status == "pr" and t.get("prior_impact"):
             t["impact"] = max(t.get("impact") or "low", t["prior_impact"], key=("low", "medium", "high").index)

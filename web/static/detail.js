@@ -48,11 +48,11 @@ function buildStepItems(lines, live) {
   let group = null;
   const flush = () => {
     if (!group) return;
-    const g = group;
-    group = null;
-    if (g.lines.length === 1) out.push({ type: 'action', key: 'step-' + g.lines[0].seq, ...stepActionText(g.lines[0]) });
-    else out.push({ type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind,
-      label: g.kind === 'read' ? `Read ${g.lines.length} files` : `Ran ${g.lines.length} commands`, lines: g.lines });
+    const g = group; group = null;
+    out.push(g.lines.length === 1
+      ? { type: 'action', key: 'step-' + g.lines[0].seq, ...stepActionText(g.lines[0]) }
+      : { type: 'group', key: `grp-${g.kind}-${g.lines[0].seq}`, kind: g.kind,
+          label: g.kind === 'read' ? `Read ${g.lines.length} files` : `Ran ${g.lines.length} commands`, lines: g.lines });
   };
   for (const ln of nonraw) {
     const kind = String(ln.kind || '');
@@ -103,21 +103,13 @@ function renderStepList(box, t, run, lines, live) {
 }
 
 function syncLivePanel(panel, t, run, lines, initial) {
-  const out = S.output;
-  const r = Number(run);
-  const isCur = r === Number(t.run);
-  const stepsBox = $('.live-steps', panel);
-  const vp = $('.live-viewport', panel);
-  const oldTop = vp ? vp.scrollTop : 0;
-  const wasBottom = out.autoFollow;
-  renderStepList(stepsBox, t, r, lines, isActiveTicket(t) && isCur && t.status === 'running');
+  const out = S.output, r = Number(run), isCur = r === Number(t.run);
+  const vp = $('.live-viewport', panel), oldTop = vp ? vp.scrollTop : 0, wasBottom = out.autoFollow;
+  renderStepList($('.live-steps', panel), t, r, lines, isActiveTicket(t) && isCur && t.status === 'running');
   const newest = $('.live-new', panel);
   if (newest) newest.hidden = !(isCur && out.newSincePause && !out.autoFollow);
   setAttrIf(panel, 'data-stream-state', out.streamState);
-  if (!initial && vp) {
-    vp.scrollTop = (isCur && wasBottom) ? vp.scrollHeight : oldTop;
-    if (isCur) out.scrollTop = vp.scrollTop;
-  }
+  if (!initial && vp) { vp.scrollTop = (isCur && wasBottom) ? vp.scrollHeight : oldTop; if (isCur) out.scrollTop = vp.scrollTop; }
 }
 
 export function updateLivePanelDom() {
@@ -163,8 +155,7 @@ function runStats(t) {
   }
   if (curRun > 0) {
     const c = stats.get(curRun) || { start: 0, end: 0, steps: 0 };
-    const started = Number(t.started_at || 0);
-    const ended = Number(t.ended_at || 0);
+    const started = Number(t.started_at || 0), ended = Number(t.ended_at || 0);
     if (started && (!c.start || started < c.start)) c.start = started;
     if (ended && ended > c.end) c.end = ended;
     if (!c.start && c.end) c.start = c.end;
@@ -181,23 +172,18 @@ function runOutputLines(t, run) {
 
 function workLineLabel(t, run, isCur, steps, bounds) {
   const b = bounds || runStats(t).get(Number(run)) || { start: 0, end: Infinity };
-  const running = isCur && t.status === 'running';
-  const queued = isCur && t.status === 'queued';
+  const running = isCur && t.status === 'running', queued = isCur && t.status === 'queued';
   const end = running ? nowSec() : b.end;
   const secs = (b.start && end && Number.isFinite(end)) ? Math.max(0, end - b.start) : 0;
-  const dur = secs > 0 ? fmtDuration(secs) : '';
-  const tail = steps ? ` · ${steps} ${steps === 1 ? 'step' : 'steps'}` : '';
+  const dur = secs > 0 ? fmtDuration(secs) : '', tail = steps ? ` · ${steps} ${steps === 1 ? 'step' : 'steps'}` : '';
   if (running) return 'Working' + (dur ? ' for ' + dur : '') + tail;
   if (queued) return 'Queued' + (steps ? ` · ${steps} earlier ${steps === 1 ? 'step' : 'steps'}` : '');
   return 'Worked' + (dur ? ' for ' + dur : '') + tail;
 }
 
 function buildWorkLine(t, run) {
-  const r = Number(run);
-  const isCur = r === Number(t.run);
-  const st = runStats(t).get(r);
-  const open = S.workOpen[workKey(t.number, r)] === true;
-  const bodyId = `work-body-${t.number}-${run}`;
+  const r = Number(run), isCur = r === Number(t.run), st = runStats(t).get(r);
+  const open = S.workOpen[workKey(t.number, r)] === true, bodyId = `work-body-${t.number}-${run}`;
   let panel = null;
   if (S.output.ticket === t.number) {
     const runLines = runOutputLines(t, r);
@@ -520,14 +506,10 @@ function buildMergeButton(t, pending) {
 }
 
 function buildCloseButton(t) {
-  const n = t.number;
-  const pending = S.pending.has(n);
+  const n = t.number, pending = S.pending.has(n);
   const spec = { key: 'close-btn', cls: 'btn sm quiet close-btn', disabled: pending, focus: 'close-' + n };
-  if (!hasOpenPr(t)) {
-    return headerButton(t, { ...spec, action: 'close-ticket', title: 'Close' }, actionLabel('Close', 'Close'));
-  }
-  const hasField = Object.hasOwn(t, 'can_close') && t.can_close != null;
-  const canClose = t.can_close === true;
+  if (!hasOpenPr(t)) return headerButton(t, { ...spec, action: 'close-ticket', title: 'Close' }, actionLabel('Close', 'Close'));
+  const hasField = Object.hasOwn(t, 'can_close') && t.can_close != null, canClose = t.can_close === true;
   const title = !hasField ? 'Coming in a few minutes' : canClose ? 'Close the pull request' : 'Closing not available';
   return headerButton(t, { ...spec, action: 'close', disabled: pending || !canClose, title }, actionLabel('Close', 'Close'));
 }
@@ -668,22 +650,17 @@ export async function sendAnswer(n) {
   if (!text) return ta?.focus();
   let id = S.answerIds.get(n);
   if (!id) { id = crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; S.answerIds.set(n, id); }
-  S.pending.set(n, 'answer');
-  S.answerErrors.delete(n);
-  renderInbox({ preserve: true });
+  S.pending.set(n, 'answer'); S.answerErrors.delete(n); renderInbox({ preserve: true });
   const params = new URLSearchParams({ csrf: S.data.csrf || '', text, id });
   if (!isAnswer) params.set('number', String(n));
   const res = await postAction(isAnswer ? '/api/answer?t=' + n : '/api/message', params);
   S.pending.delete(n);
   if (res?.ok) {
-    S.answerIds.delete(n);
-    replaceTicket(n, res.ticket);
+    S.answerIds.delete(n); replaceTicket(n, res.ticket);
     Object.assign(S, { currentTab: 'chat', tabSelected: 'chat', tabTicket: n, chatForceBottom: true, focusAnswerPending: null });
-    storeSet(KEYS.tab, 'chat');
-    syncComposerDraft(n, text, { clear: true });
+    storeSet(KEYS.tab, 'chat'); syncComposerDraft(n, text, { clear: true });
     setSr(`${isAnswer ? 'Answer' : 'Message'} sent for #${n}.`);
-    refreshInbox();
-    composerInput(n)?.focus({ preventScroll: true });
+    refreshInbox(); composerInput(n)?.focus({ preventScroll: true });
     return;
   }
   S.answerErrors.set(n, res?.error || 'The server did not answer.');

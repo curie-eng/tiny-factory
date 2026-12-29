@@ -112,6 +112,11 @@ def safe_rel_path(repo: Path, rel: str, *, allow_excluded: bool = False) -> Path
             raise ValueError(f"Unsafe path component: {rel!r}")
     return cur
 
+def _strip_dot_slash(name: str) -> str:
+    while name.startswith("./"):
+        name = name[2:]
+    return name.rstrip("/")
+
 def unpack_source(archive_bytes: bytes, repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
     root = repo.resolve()
@@ -119,22 +124,13 @@ def unpack_source(archive_bytes: bytes, repo: Path) -> None:
         legacy_meta = (SOURCE_META_KEY not in tf.pax_headers
                        or tf.pax_headers.get(SOURCE_META_MEMBER_KEY) == "1")
         for m in tf.getmembers():
-            if not (m.isfile() or m.isdir()):
-                continue
-            rel = m.name
-            while rel.startswith("./"):
-                rel = rel[2:]
-            rel = rel.rstrip("/")
-            if not rel or rel == "." or (legacy_meta and rel == SOURCE_META):
-                continue
-            try:
-                dest = safe_rel_path(repo, rel, allow_excluded=True)
-            except ValueError:
-                continue
-            if not dest.resolve(strict=False).is_relative_to(root):
-                continue
-            if m.isdir():
-                dest.mkdir(parents=True, exist_ok=True)
+            if not (m.isfile() or m.isdir()): continue
+            rel = _strip_dot_slash(m.name)
+            if not rel or rel == "." or (legacy_meta and rel == SOURCE_META): continue
+            try: dest = safe_rel_path(repo, rel, allow_excluded=True)
+            except ValueError: continue
+            if not dest.resolve(strict=False).is_relative_to(root): continue
+            if m.isdir(): dest.mkdir(parents=True, exist_ok=True)
             elif (src := tf.extractfile(m)) is not None:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(src.read())
@@ -146,29 +142,16 @@ def read_source_meta(archive_bytes: bytes) -> dict:
             if SOURCE_META_KEY in tf.pax_headers:
                 raw = tf.pax_headers[SOURCE_META_KEY]
             else:
-                matches = []
-                for m in tf.getmembers():
-                    rel = m.name
-                    while rel.startswith("./"):
-                        rel = rel[2:]
-                    if rel.rstrip("/") == SOURCE_META and m.isfile():
-                        matches.append(m)
-                if not matches:
-                    return {}
-                if len(matches) != 1:
-                    raise ValueError("Ambiguous source metadata.")
+                matches = [m for m in tf.getmembers() if _strip_dot_slash(m.name) == SOURCE_META and m.isfile()]
+                if not matches: return {}
+                if len(matches) != 1: raise ValueError("Ambiguous source metadata.")
                 src = tf.extractfile(matches[0])
-                if src is None:
-                    raise ValueError("Invalid source metadata.")
+                if src is None: raise ValueError("Invalid source metadata.")
                 raw = src.read()
-    except (tarfile.TarError, OSError):
-        return {}
-    try:
-        data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-    except (TypeError, ValueError, UnicodeError):
-        raise ValueError("Invalid source metadata.") from None
-    if not isinstance(data, dict):
-        raise ValueError("Invalid source metadata.")
+    except (tarfile.TarError, OSError): return {}
+    try: data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (TypeError, ValueError, UnicodeError): raise ValueError("Invalid source metadata.") from None
+    if not isinstance(data, dict): raise ValueError("Invalid source metadata.")
     return data
 
 def scan_repo(repo: Path, modes: dict[str, int] | None = None) -> dict[str, bytes]:
@@ -207,25 +190,19 @@ def restore_repo(repo: Path, snapshot: dict[str, bytes], modes: dict[str, int] |
                 current.add(rel)
     for rel in sorted(current - snapshot.keys()):
         path = repo / rel
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink(missing_ok=True)
+        if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+        else: path.unlink(missing_ok=True)
     for rel, data in snapshot.items():
         path = safe_rel_path(repo, rel)
         if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-            elif path.is_dir():
-                shutil.rmtree(path)
+            if path.is_symlink() or path.is_file(): path.unlink()
+            elif path.is_dir(): shutil.rmtree(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        if modes and rel in modes:
-            os.chmod(path, modes[rel])
+        if modes and rel in modes: os.chmod(path, modes[rel])
     for rel in sorted(dirs, key=lambda r: r.count("/"), reverse=True):
         path = repo / rel
-        if path.is_dir() and not any(path.iterdir()):
-            path.rmdir()
+        if path.is_dir() and not any(path.iterdir()): path.rmdir()
 
 def diff_files(baseline: dict[str, bytes], current: dict[str, bytes], setup_before: dict[str, bytes] | None = None, setup_after: dict[str, bytes] | None = None) -> dict[str, str | None]:
     eff = dict(current)
@@ -313,17 +290,13 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
                 total += len(buf[-1])
 
     threads = [threading.Thread(target=drain, args=a, daemon=True) for a in ((proc.stdout, out_buf, on_line), (proc.stderr, err_buf))]
-    for t in threads:
-        t.start()
+    for t in threads: t.start()
     start, timed_out, finished = time.monotonic(), False, False
     try:
         while proc.poll() is None:
-            if _STOP:
-                raise InterruptedError(f"terminated by signal {_STOP}")
+            if _STOP: raise InterruptedError(f"terminated by signal {_STOP}")
             now = time.monotonic()
-            if now - start >= timeout_s:
-                timed_out = True
-                break
+            if now - start >= timeout_s: timed_out = True; break
             if should_finish and should_finish() and now - last_out[0] >= grace:
                 finished = True
                 client.log("run", f"{name} idle after stop; terminating")
@@ -338,21 +311,14 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
                     proc.wait(timeout=2)
-                except (ProcessLookupError, subprocess.TimeoutExpired):
-                    pass
+                except (ProcessLookupError, subprocess.TimeoutExpired): pass
             if finished or proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                if proc.poll() is None:
-                    proc.wait()
-        for t in threads:
-            t.join(timeout=5)
-    if finished:
-        return 0, "".join(out_buf), "".join(err_buf)
-    if timed_out:
-        raise TimeoutError(f"{name} timed out after {int(timeout_s)}s")
+                try: os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                if proc.poll() is None: proc.wait()
+        for t in threads: t.join(timeout=5)
+    if finished: return 0, "".join(out_buf), "".join(err_buf)
+    if timed_out: raise TimeoutError(f"{name} timed out after {int(timeout_s)}s")
     return proc.returncode, "".join(out_buf), "".join(err_buf)
 
 def write_opencode_config(home: Path, internal_url: str, grant: str, models: list[str]) -> Path:
@@ -500,20 +466,16 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
 
 def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str, str] | None:
     val = str(ans.get(key) or "").strip().lower().replace("-", "_")
-    if not val:
-        raise RuntimeError(f"{role} returned missing {key}.")
+    if not val: raise RuntimeError(f"{role} returned missing {key}.")
     if val == "question":
         q = str(ans.get("question") or "").strip()
-        if not q:
-            raise RuntimeError(f"{role} asked a question without a question.")
+        if not q: raise RuntimeError(f"{role} asked a question without a question.")
         return ("question", str(ans.get("summary") or ""), q)
     if val == "no_pr":
         reason = str(ans.get("reason") or ans.get("summary") or "").strip()
-        if not reason:
-            raise RuntimeError(f"{role} declined without a reason.")
+        if not reason: raise RuntimeError(f"{role} declined without a reason.")
         return ("no_pr", reason, "")
-    if val != ok_val:
-        raise RuntimeError(f"{role} returned unknown {key} {val!r}")
+    if val != ok_val: raise RuntimeError(f"{role} returned unknown {key} {val!r}")
     return None
 
 def execute_task(client: Client, work_dir: Path) -> int:
