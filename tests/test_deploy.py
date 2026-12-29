@@ -493,6 +493,10 @@ def test_tiny_factory_yaml():
     assert steps["PR Review"]["review"] is True
     assert steps["PR Review"]["read_only"] is True
     assert steps["Plan"]["read_only"] is True
+    assert "1-line verdict" in steps["Plan"]["do"]
+    assert "numbered options" in steps["Plan"]["do"]
+    assert "1-line verdict" in steps["Implement"]["do"]
+    assert "compact changed-files list" in steps["Implement"]["do"]
     for command in ("python3 deploy/check-size.py", "python3 deploy/check-boundaries.py",
                     'for f in web/static/*.js; do node --input-type=module --check < "$f" || exit 1; done',
                     "python3 -m pytest -q"):

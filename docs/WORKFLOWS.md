@@ -74,6 +74,39 @@ workflow: [
 
 Use `Triage` for bugs that are hard to reproduce locally and ask it to record the diagnosis in the same `plan` field. A read-only step that edits files has those edits reverted and logged, so investigation output belongs in the JSON response.
 
+## Recipe: scannable output contracts
+
+Long prose blocks slow down ticket triage, PR reviews, and `Needs You` decisions. Put short output contracts directly in each step's `do:` instruction so every human-facing response stays easy to scan.
+
+1. Start every summary with a 1-line verdict stating the outcome or plan before any supporting detail.
+2. Cap plan steps at 4 short numbered lines and keep implementation reports to the verdict, a compact changed-files list, and the check result.
+3. For `Needs You` questions, ask one concise question with numbered options and bold the recommended default so a reviewer can reply in one line.
+4. Keep review findings terse and anchored to `file:line`, and wrap verbose command output or stack traces in collapsible `<details>` blocks when sharing logs.
+
+```yaml
+workflow:
+  - {name: Plan, read_only: true,
+     do: "Read the ticket and repository without running pytest. Return a 1-line verdict plus up to 4 short numbered steps,
+     or ask one concise question with numbered options and a bold recommended default."}
+  - {name: Implement,
+     do: "Implement the approved request, run targeted pytest for changed files only (Check runs the broader suite),
+     and report a 1-line verdict, compact changed-files list, and check result without prose walls."}
+  - {name: PR Review, read_only: true, review: true,
+     do: "Review the ticket and final diff read-only without running pytest. Return strict JSON with terse, file:line-anchored findings."}
+```
+
+For noisy test or build failures pasted into a ticket comment or PR description, put the summary line first and collapse the raw log:
+
+```markdown
+Check failed in `tests/test_example.py::test_timeout`.
+
+<details>
+<summary>Failure trace</summary>
+
+AssertionError: expected 200, got 504
+</details>
+```
+
 ## Recipe: turn nightly CI failures into tickets
 
 Tiny Factory has no built-in cron. Run the repository's test suite from a nightly CI schedule. Each failure must reach Tiny Factory as a new issue because Tiny Factory starts work for new tickets and does not restart an existing ticket when the start label is already present or re-added; GitHub also emits no new labeled event for an already-applied label. Deduplicate open issues with a hidden marker so at most one nightly issue stays open for each failure stream. On a new failure, close the previous open issue with the marker, open a fresh issue with the failure details and marker, then apply the configured start label.
