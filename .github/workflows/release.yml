@@ -69,7 +69,9 @@ jobs:
           file: deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/${{ github.repository }}-engine:${{ github.ref_name }}
+          tags: |
+            ghcr.io/${{ github.repository }}-engine:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}-engine:latest
           build-args: TF_VERSION=${{ github.ref_name }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
@@ -81,7 +83,9 @@ jobs:
           file: deploy/agent/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/${{ github.repository }}-worker:${{ github.ref_name }}
+          tags: |
+            ghcr.io/${{ github.repository }}-worker:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}-worker:latest
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -134,7 +138,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          merge-multiple: true
+          name: binaries
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: .
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |

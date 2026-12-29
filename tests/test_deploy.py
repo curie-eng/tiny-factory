@@ -299,6 +299,16 @@ def test_release_workflow_publishes_multi_arch_engine_and_worker_images():
     assert by_id["worker"]["with"]["platforms"] == "linux/amd64,linux/arm64"
     assert by_id["engine"]["with"]["push"] is True
     assert by_id["worker"]["with"]["push"] is True
+    engine_tags = [line.strip() for line in by_id["engine"]["with"]["tags"].splitlines() if line.strip()]
+    worker_tags = [line.strip() for line in by_id["worker"]["with"]["tags"].splitlines() if line.strip()]
+    assert engine_tags == [
+        "ghcr.io/${{ github.repository }}-engine:${{ github.ref_name }}",
+        "ghcr.io/${{ github.repository }}-engine:latest",
+    ]
+    assert worker_tags == [
+        "ghcr.io/${{ github.repository }}-worker:${{ github.ref_name }}",
+        "ghcr.io/${{ github.repository }}-worker:latest",
+    ]
     assert by_id["self-test"]["with"]["platforms"] == "linux/amd64"
     assert "linux/arm64:aarch64" in text and "linux/amd64:x86_64" in text
     smoke = next(step["run"] for step in steps if isinstance(step, dict) and "linux/arm64:aarch64" in step.get("run", ""))
@@ -306,6 +316,14 @@ def test_release_workflow_publishes_multi_arch_engine_and_worker_images():
     assert "plat_digest" in smoke
     assert '"$worker_ref"' not in smoke.split("docker run", 1)[1]
     assert "Release blocked: no successful Check workflow run found" in text
+    downloads = [
+        step for step in data["jobs"]["publish"]["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    ]
+    assert len(downloads) == 2
+    assert all(step.get("with", {}).get("name") for step in downloads)
+    assert {step["with"]["name"] for step in downloads} == {"binaries", "images"}
+    assert all(step["with"].get("path") == "." for step in downloads)
 
 
 def test_docs_layout_and_local_markdown_links_resolve():
