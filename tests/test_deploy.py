@@ -844,7 +844,7 @@ def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
         assert not any(c.startswith("docker push") for c in calls)
         assert not any(c.startswith("docker compose") for c in calls)
         ctx_files = sorted(p.name for p in ctx_dir.iterdir())
-        expected_files = sorted(["Dockerfile", *(["requirements.txt"] if name == "python-toml" else manifests.keys())])
+        expected_files = sorted(["Dockerfile", *(["deps.py", "pyproject.toml"] if name == "python-toml" else manifests.keys())])
         assert ctx_files == expected_files
         dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
         assert dockerfile.startswith("FROM ghcr.io/curie-eng/tiny-factory-worker:v0.8.1\n")
@@ -919,53 +919,65 @@ def test_try_script_pyproject_deps_and_closing_message(tmp_path):
     repo.mkdir()
     (repo / "pyproject.toml").write_text(toml, encoding="utf-8")
     bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/py.git")
+    bad_py = bin_dir / "python3"
+    bad_py.write_text("#!/bin/sh\necho host-python-called >&2\nexit 127\n", encoding="utf-8")
+    bad_py.chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                LOG=str(tmp_path / "calls.log"), CTX_DIR=str(ctx_dir), ENV_FILE=str(tmp_path / ".env.try"))
     res = subprocess.run([str(script), "--no-up", str(repo)], env=env, check=True,
                          capture_output=True, text=True, timeout=10)
-    reqs = (ctx_dir / "requirements.txt").read_text(encoding="utf-8").splitlines()
-    assert reqs == ["click>=8", "requests; python_version >= '3.11'", "ruff", "pytest>=8", "pytest-cov", "hypothesis", "mypy"]
-    assert "sphinx" not in reqs and "flake8" not in reqs
+    assert "host-python-called" not in res.stderr
+    assert sorted(p.name for p in ctx_dir.iterdir()) == ["Dockerfile", "deps.py", "pyproject.toml"]
+    parser = ctx_dir / "deps.py"
     dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
+    assert "python3 /tmp/d/deps.py /tmp/d/pyproject.toml /tmp/d/requirements.txt" in dockerfile
     assert "pip install --no-cache-dir /tmp/d" not in dockerfile
     assert "pip install --no-cache-dir -r /tmp/d/requirements.txt" in dockerfile
     for phrase in ("/admin", "ticket source", "code host", "model", "labels", "People", "tiny-factory.yaml"):
         assert phrase in res.stdout
 
-    empty_repo = tmp_path / "empty"
-    empty_repo.mkdir()
-    (empty_repo / "pyproject.toml").write_text('[build-system]\nrequires = ["hatchling"]\n', encoding="utf-8")
-    empty_ctx = tmp_path / "empty-ctx"
-    empty_env = dict(env, CTX_DIR=str(empty_ctx), ENV_FILE=str(tmp_path / ".env.empty"))
-    subprocess.run([str(script), "--no-up", str(empty_repo)], env=empty_env, check=True,
-                   capture_output=True, text=True, timeout=10)
-    assert (empty_ctx / "requirements.txt").read_text(encoding="utf-8") == ""
+    def run_parser(content):
+        import sys
+        src = tmp_path / "in.toml"
+        out = tmp_path / "out.txt"
+        src.write_text(content, encoding="utf-8")
+        return subprocess.run([sys.executable, str(parser), str(src), str(out)],
+                              capture_output=True, text=True, timeout=10), out
 
-    for idx, bad_toml in enumerate([
+    r, out = run_parser(toml)
+    assert r.returncode == 0, r.stderr
+    reqs = out.read_text(encoding="utf-8").splitlines()
+    assert reqs == ["click>=8", "requests; python_version >= '3.11'", "ruff", "pytest>=8", "pytest-cov", "hypothesis", "mypy"]
+    assert "sphinx" not in reqs and "flake8" not in reqs
+
+    self_ref = (
+        '[project]\nname = "my-pkg"\ndependencies = ["click>=8"]\n'
+        '[project.optional-dependencies]\n'
+        'dev = ["my_pkg[Test,docs]", "my.pkg", "my-pkg>=1.0", "ruff"]\n'
+        'Test = ["pytest>=8"]\n'
+        'docs = ["sphinx"]\n'
+        'a = ["my-pkg[b]"]\n'
+        'b = ["my-pkg[a]"]\n'
+    )
+    r, out = run_parser(self_ref)
+    assert r.returncode == 0, r.stderr
+    assert out.read_text(encoding="utf-8").splitlines() == ["click>=8", "pytest>=8", "sphinx", "ruff"]
+
+    for empty_toml in ('[build-system]\nrequires = ["hatchling"]\n', '[project]\nname = "only"\n'):
+        r, out = run_parser(empty_toml)
+        assert r.returncode == 0, r.stderr
+        assert out.read_text(encoding="utf-8") == ""
+
+    for bad_toml in (
         '[project]\ndependencies = ["--index-url=https://evil.example"]\n',
         '[project]\ndependencies = ["pkg\\n--extra-index-url=https://evil.example"]\n',
         '[project]\ndependencies = ["pkg\\\\"]\n',
         '[project]\ndependencies = "pytest"\n',
         '[project]\ndependencies = [123]\n',
         '[dependency-groups]\ndev = [{other = "x"}]\n',
-    ]):
-        bad_repo = tmp_path / f"bad-{idx}"
-        bad_repo.mkdir()
-        (bad_repo / "pyproject.toml").write_text(bad_toml, encoding="utf-8")
-        bad_res = subprocess.run([str(script), "--no-up", str(bad_repo)],
-                                 env=dict(env, CTX_DIR=str(tmp_path / f"bad-ctx-{idx}"),
-                                          ENV_FILE=str(tmp_path / f".env.bad-{idx}")),
-                                 capture_output=True, text=True, timeout=10)
-        assert bad_res.returncode != 0, bad_toml
-
-    proj_only = tmp_path / "proj-only"
-    proj_only.mkdir()
-    (proj_only / "pyproject.toml").write_text('[project]\nname = "only"\n', encoding="utf-8")
-    po_ctx = tmp_path / "po-ctx"
-    subprocess.run([str(script), "--no-up", str(proj_only)],
-                   env=dict(env, CTX_DIR=str(po_ctx), ENV_FILE=str(tmp_path / ".env.po")),
-                   check=True, capture_output=True, text=True, timeout=10)
-    assert (po_ctx / "requirements.txt").read_text(encoding="utf-8") == ""
+    ):
+        r, _ = run_parser(bad_toml)
+        assert r.returncode != 0, bad_toml
 
     both_repo = tmp_path / "both"
     both_repo.mkdir()
@@ -975,6 +987,7 @@ def test_try_script_pyproject_deps_and_closing_message(tmp_path):
     subprocess.run([str(script), "--no-up", str(both_repo)],
                    env=dict(env, CTX_DIR=str(both_ctx), ENV_FILE=str(tmp_path / ".env.both")),
                    check=True, capture_output=True, text=True, timeout=10)
+    assert sorted(p.name for p in both_ctx.iterdir()) == ["Dockerfile", "requirements.txt"]
     assert (both_ctx / "requirements.txt").read_text(encoding="utf-8") == "from-req==1.0\n"
 
     doc = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
