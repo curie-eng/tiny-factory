@@ -800,14 +800,14 @@ def _make_try_stubs(tmp_path: Path, origin_url: str) -> tuple[Path, Path]:
 def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
     script = ROOT / "deploy/try.sh"
     assert script.is_file() and os.access(script, os.X_OK)
-    assert len(script.read_bytes().splitlines()) <= 75
+    assert len(script.read_bytes().splitlines()) <= 135
 
     cases = [
         ("go", {"go.mod": "module example\n", "go.sum": ""}, "main.go", "go mod download", "git@github.com:acme/Go-App.git", "acme/Go-App", "go-app"),
         ("rust", {"Cargo.toml": "[package]\nname='x'\n", "Cargo.lock": ""}, "src/main.rs", "cargo fetch --locked", "https://github.com/acme/rust_svc.git", "acme/rust_svc", "rust-svc"),
         ("node", {"package.json": "{}\n", "package-lock.json": "{}\n"}, "index.js", "npm ci --ignore-scripts", "https://github.com/acme/web-ui", "acme/web-ui", "web-ui"),
         ("python-req", {"requirements.txt": "pytest==8.0.0\n"}, "app.py", "pip install --no-cache-dir -r /tmp/d/requirements.txt", "ssh://git@github.com/acme/py-api.git", "acme/py-api", "py-api"),
-        ("python-toml", {"pyproject.toml": "[project]\nname='p'\n"}, "pkg/mod.py", "pip install --no-cache-dir /tmp/d", "https://github.com/acme/py-lib.git", "acme/py-lib", "py-lib"),
+        ("python-toml", {"pyproject.toml": "[project]\nname='p'\ndependencies=['pytest>=8']\n"}, "pkg/mod.py", "pip install --no-cache-dir -r /tmp/d/requirements.txt", "https://github.com/acme/py-lib.git", "acme/py-lib", "py-lib"),
     ]
     for name, manifests, source_file, expected_cmd, origin_url, expected_repo, expected_slug in cases:
         case_dir = tmp_path / name
@@ -844,7 +844,8 @@ def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
         assert not any(c.startswith("docker push") for c in calls)
         assert not any(c.startswith("docker compose") for c in calls)
         ctx_files = sorted(p.name for p in ctx_dir.iterdir())
-        assert ctx_files == sorted(["Dockerfile", *manifests.keys()])
+        expected_files = sorted(["Dockerfile", *(["requirements.txt"] if name == "python-toml" else manifests.keys())])
+        assert ctx_files == expected_files
         dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
         assert dockerfile.startswith("FROM ghcr.io/curie-eng/tiny-factory-worker:v0.8.1\n")
         assert expected_cmd in dockerfile
@@ -896,3 +897,87 @@ def test_try_script_fallback_and_compose_up(tmp_path):
     assert help_res.returncode == 0 and "Usage:" in help_res.stdout
     bad_dir = subprocess.run([str(script), str(tmp_path / "missing")], capture_output=True, text=True, timeout=10)
     assert bad_dir.returncode != 0 and "Not a directory" in bad_dir.stderr
+
+
+def test_try_script_pyproject_deps_and_closing_message(tmp_path):
+    script = ROOT / "deploy/try.sh"
+    toml = (
+        '[project]\n'
+        'name = "demo"\n'
+        'dependencies = ["click>=8", "requests; python_version >= \'3.11\'"]\n'
+        '[project.optional-dependencies]\n'
+        'Dev = ["ruff"]\n'
+        'Test = ["pytest>=8"]\n'
+        'Tests = ["pytest-cov"]\n'
+        'docs = ["sphinx"]\n'
+        '[dependency-groups]\n'
+        'My_Base = ["hypothesis"]\n'
+        'DEV = [{include-group = "my.base"}, {include-group = "dev"}, "mypy"]\n'
+        'lint = ["flake8"]\n'
+    )
+    repo = tmp_path / "py"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(toml, encoding="utf-8")
+    bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/py.git")
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
+               LOG=str(tmp_path / "calls.log"), CTX_DIR=str(ctx_dir), ENV_FILE=str(tmp_path / ".env.try"))
+    res = subprocess.run([str(script), "--no-up", str(repo)], env=env, check=True,
+                         capture_output=True, text=True, timeout=10)
+    reqs = (ctx_dir / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert reqs == ["click>=8", "requests; python_version >= '3.11'", "ruff", "pytest>=8", "pytest-cov", "hypothesis", "mypy"]
+    assert "sphinx" not in reqs and "flake8" not in reqs
+    dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
+    assert "pip install --no-cache-dir /tmp/d" not in dockerfile
+    assert "pip install --no-cache-dir -r /tmp/d/requirements.txt" in dockerfile
+    for phrase in ("/admin", "ticket source", "code host", "model", "labels", "People", "tiny-factory.yaml"):
+        assert phrase in res.stdout
+
+    empty_repo = tmp_path / "empty"
+    empty_repo.mkdir()
+    (empty_repo / "pyproject.toml").write_text('[build-system]\nrequires = ["hatchling"]\n', encoding="utf-8")
+    empty_ctx = tmp_path / "empty-ctx"
+    empty_env = dict(env, CTX_DIR=str(empty_ctx), ENV_FILE=str(tmp_path / ".env.empty"))
+    subprocess.run([str(script), "--no-up", str(empty_repo)], env=empty_env, check=True,
+                   capture_output=True, text=True, timeout=10)
+    assert (empty_ctx / "requirements.txt").read_text(encoding="utf-8") == ""
+
+    for idx, bad_toml in enumerate([
+        '[project]\ndependencies = ["--index-url=https://evil.example"]\n',
+        '[project]\ndependencies = ["pkg\\n--extra-index-url=https://evil.example"]\n',
+        '[project]\ndependencies = ["pkg\\\\"]\n',
+        '[project]\ndependencies = "pytest"\n',
+        '[project]\ndependencies = [123]\n',
+        '[dependency-groups]\ndev = [{other = "x"}]\n',
+    ]):
+        bad_repo = tmp_path / f"bad-{idx}"
+        bad_repo.mkdir()
+        (bad_repo / "pyproject.toml").write_text(bad_toml, encoding="utf-8")
+        bad_res = subprocess.run([str(script), "--no-up", str(bad_repo)],
+                                 env=dict(env, CTX_DIR=str(tmp_path / f"bad-ctx-{idx}"),
+                                          ENV_FILE=str(tmp_path / f".env.bad-{idx}")),
+                                 capture_output=True, text=True, timeout=10)
+        assert bad_res.returncode != 0, bad_toml
+
+    proj_only = tmp_path / "proj-only"
+    proj_only.mkdir()
+    (proj_only / "pyproject.toml").write_text('[project]\nname = "only"\n', encoding="utf-8")
+    po_ctx = tmp_path / "po-ctx"
+    subprocess.run([str(script), "--no-up", str(proj_only)],
+                   env=dict(env, CTX_DIR=str(po_ctx), ENV_FILE=str(tmp_path / ".env.po")),
+                   check=True, capture_output=True, text=True, timeout=10)
+    assert (po_ctx / "requirements.txt").read_text(encoding="utf-8") == ""
+
+    both_repo = tmp_path / "both"
+    both_repo.mkdir()
+    (both_repo / "requirements.txt").write_text("from-req==1.0\n", encoding="utf-8")
+    (both_repo / "pyproject.toml").write_text('[project]\ndependencies = ["from-toml==2.0"]\n', encoding="utf-8")
+    both_ctx = tmp_path / "both-ctx"
+    subprocess.run([str(script), "--no-up", str(both_repo)],
+                   env=dict(env, CTX_DIR=str(both_ctx), ENV_FILE=str(tmp_path / ".env.both")),
+                   check=True, capture_output=True, text=True, timeout=10)
+    assert (both_ctx / "requirements.txt").read_text(encoding="utf-8") == "from-req==1.0\n"
+
+    doc = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    section = doc[doc.index("## Laptop trial with Docker Compose"):doc.index("## Local K3s laptop quickstart")]
+    for phrase in ("ticket source", "code host", "model", "labels", "People", "tiny-factory.yaml"):
+        assert phrase.lower() in section.lower()

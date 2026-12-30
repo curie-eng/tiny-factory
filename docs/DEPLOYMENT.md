@@ -41,7 +41,7 @@ curl -fsS http://localhost:8080/ready
 
 `TF_LOCAL_HTTP=1` relaxes the `Secure` flag on session cookies only when the request host is `localhost` or `127.0.0.1`, so Safari and Chrome can sign in over plain HTTP during the trial. All other hosts and deployments keep `Secure` enabled.
 
-3. Sign in with `TF_ADMIN_USER` and `TF_ADMIN_PASSWORD`, open Admin, and connect Code (GitHub App) and Model. To run on your own repository, build a custom `AGENT_IMAGE` from `ghcr.io/curie-eng/tiny-factory-worker:<tag>` using the recipes in [WORKERS.md](WORKERS.md), verify it with `--network=none`, and restart Compose with `AGENT_IMAGE` pointing to that image tag.
+3. Sign in with `TF_ADMIN_USER` and `TF_ADMIN_PASSWORD`, open `/admin`, and finish setup: ticket source, code host, model, labels, your GitHub login under People (note `deploy/try.sh` defaults `TF_ALLOWED_LOGINS` to `admin`, which is not a GitHub login), and a `tiny-factory.yaml` on the default branch. To run on your own repository, build a custom `AGENT_IMAGE` from `ghcr.io/curie-eng/tiny-factory-worker:<tag>` using the recipes in [WORKERS.md](WORKERS.md), verify it with `--network=none`, and restart Compose with `AGENT_IMAGE` pointing to that image tag.
 
 4. Graduate to Kubernetes when ready. Use the [Local K3s laptop quickstart](#local-k3s-laptop-quickstart) below or deploy `deploy/ship.sh` on a single-node K3s EC2 instance with a durable database, Secret mounts, HTTPS ingress, and NetworkPolicy enforcement.
 

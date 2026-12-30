@@ -32,6 +32,59 @@ DOCKER_GID="${DOCKER_GID:-}"
 [ -n "$DOCKER_GID" ] || [ ! -S /var/run/docker.sock ] || DOCKER_GID=$(stat -c %g /var/run/docker.sock 2>/dev/null || true)
 AGENT_IMAGE="$BASE_WORKER"; ctx=""
 trap '[ -z "$ctx" ] || rm -rf -- "$ctx"' EXIT INT TERM
+extract_pyproject_deps() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+with open(sys.argv[1], "rb") as fh:
+    data = tomllib.load(fh)
+norm = lambda k: re.sub(r"[-_.]+", "-", k).lower()
+def table(val, name):
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        sys.exit(f"Invalid {name} in pyproject.toml: expected table")
+    return {norm(k): v for k, v in val.items()}
+proj = data.get("project")
+if proj is None:
+    proj = {}
+elif not isinstance(proj, dict):
+    sys.exit("Invalid [project] in pyproject.toml: expected table")
+opt = table(proj.get("optional-dependencies"), "project.optional-dependencies")
+groups = table(data.get("dependency-groups"), "dependency-groups")
+deps, seen = [], set()
+def add(items, name):
+    if items is None:
+        return
+    if not isinstance(items, list):
+        sys.exit(f"Invalid {name} in pyproject.toml: expected list")
+    for x in items:
+        if isinstance(x, dict) and isinstance(x.get("include-group"), str) and len(x) == 1:
+            g = norm(x["include-group"])
+            if g not in seen:
+                seen.add(g); add(groups.get(g), f"dependency-groups.{g}")
+        elif isinstance(x, str):
+            s = x.strip()
+            if not s:
+                continue
+            if "\n" in s or "\r" in s or s.startswith("-") or s.endswith("\\"):
+                sys.exit(f"Invalid dependency in pyproject.toml: {s!r}")
+            deps.append(s)
+        else:
+            sys.exit(f"Invalid entry in {name}: {x!r}")
+add(proj.get("dependencies"), "project.dependencies")
+for k in ("dev", "test", "tests"):
+    add(opt.get(k), f"project.optional-dependencies.{k}")
+for k in ("dev", "test", "tests"):
+    if k not in seen:
+        seen.add(k); add(groups.get(k), f"dependency-groups.{k}")
+with open(sys.argv[2], "w", encoding="utf-8") as out:
+    out.writelines(r + "\n" for r in dict.fromkeys(deps))
+PY
+}
 copy_opt() { [ ! -f "$TARGET/$1" ] || cp -- "$TARGET/$1" "$ctx/"; }
 apt='apt-get update && apt-get install -y --no-install-recommends'
 build_df() {
@@ -54,9 +107,11 @@ build_df() {
     printf 'ENV npm_config_cache=/home/agent/.npm\nCOPY package.json package-lock.json* /tmp/d/\n'
     printf 'RUN mkdir -p "$npm_config_cache" && cd /tmp/d && %s && chown -R agent:agent "$npm_config_cache" && rm -rf /tmp/d\n' "$nc"
   else
-    if [ -f "$TARGET/requirements.txt" ]; then f=requirements.txt; pa="-r /tmp/d/$f"; else f=pyproject.toml; pa="/tmp/d"; fi
-    copy_opt "$f"; printf 'COPY %s /tmp/d/\nRUN %s python3-pip python3-venv && rm -rf /var/lib/apt/lists/* && ' "$f" "$apt"
-    printf 'python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir %s && chmod -R a+rX /opt/venv && rm -rf /tmp/d\n' "$pa"
+    if [ -f "$TARGET/requirements.txt" ]; then copy_opt requirements.txt
+    else extract_pyproject_deps "$TARGET/pyproject.toml" "$ctx/requirements.txt"; fi
+    printf 'COPY requirements.txt /tmp/d/\nRUN %s python3-pip python3-venv && rm -rf /var/lib/apt/lists/* && ' "$apt"
+    printf 'python3 -m venv /opt/venv && { [ ! -s /tmp/d/requirements.txt ] || '
+    printf '/opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt; } && chmod -R a+rX /opt/venv && rm -rf /tmp/d\n'
     printf 'ENV PATH=/opt/venv/bin:$PATH\n'
   fi
   printf 'USER agent\nENTRYPOINT ["python3", "/app/factory/worker.py"]\n'
@@ -70,3 +125,5 @@ printf '%s=%s\n' TF_REPO "$TF_REPO" TF_ADMIN_USER "$TF_ADMIN_USER" TF_ADMIN_PASS
 chmod 600 "$ENV_FILE"
 [ "$NO_UP" -eq 1 ] || docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
 printf 'Open http://localhost:8080 as %s (env written to %s; credentials not printed).\n' "$TF_ADMIN_USER" "$ENV_FILE"
+printf 'Next at /admin: configure ticket source, code host, model, labels, your GitHub login under People,'
+printf ' and add tiny-factory.yaml on the default branch.\n'
