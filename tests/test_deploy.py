@@ -801,10 +801,127 @@ def _make_try_stubs(tmp_path: Path, origin_url: str) -> tuple[Path, Path]:
     return bin_dir, ctx_dir
 
 
+def _install_curl_stub(bin_dir: Path, log: Path) -> None:
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'printf "curl %s\\n" "$*" >> "$LOG"\n'
+        'out=""\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    -o) out="$2"; shift 2 ;;\n'
+        '    -*) shift ;;\n'
+        '    *) shift ;;\n'
+        '  esac\n'
+        'done\n'
+        'if [ "${CURL_STATUS:-0}" -ne 0 ]; then\n'
+        '  printf "partial\\n" > "$out"\n'
+        '  exit "$CURL_STATUS"\n'
+        'fi\n'
+        'printf "services:\\n  factory:\\n    image: test\\n" > "$out"\n',
+        encoding="utf-8",
+    )
+    curl.chmod(0o755)
+
+
+def test_try_script_standalone_curl_install(tmp_path):
+    script_text = (ROOT / "deploy/try.sh").read_text(encoding="utf-8")
+    cases = [
+        ("explicit", "TF_TRY_DIR", "state dir", "latest", "main"),
+        ("xdg", "XDG_STATE_HOME", "xdg state", "v1.2.3", "v1.2.3"),
+        ("home", "HOME", "home", "latest", "main"),
+    ]
+    for name, var, dirname, release_tag, expected_ref in cases:
+        case = tmp_path / name
+        repo = case / "repo"
+        repo.mkdir(parents=True)
+        (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+        (repo / "sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (repo / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        bin_dir, ctx_dir = _make_try_stubs(case, "https://github.com/acme/standalone.git")
+        log = case / "calls.log"
+        _install_curl_stub(bin_dir, log)
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            LOG=str(log),
+            CTX_DIR=str(ctx_dir),
+            RELEASE_TAG=release_tag,
+            CURL_STATUS="0",
+            TF_ADMIN_PASSWORD="test-password",
+            TF_WORKER_SECRET="s" * 32,
+        )
+        for key in ("TF_TRY_DIR", "XDG_STATE_HOME", "ENV_FILE"):
+            env.pop(key, None)
+        env[var] = str(case / dirname)
+        if var != "HOME":
+            env["HOME"] = str(case / "home-unused")
+        if var == "TF_TRY_DIR":
+            state = case / dirname
+        elif var == "XDG_STATE_HOME":
+            state = case / dirname / "tiny-factory"
+        else:
+            state = case / dirname / ".local/state/tiny-factory"
+        res = subprocess.run(["sh", "-s", "--", "--no-up", str(repo)], input=script_text,
+                             cwd=repo, env=env, capture_output=True, text=True, timeout=10)
+        assert res.returncode == 0, res.stderr
+        compose_file = state / "docker-compose.yml"
+        env_file = state / ".env.try"
+        assert (state.stat().st_mode & 0o777) == 0o700
+        assert compose_file.is_file()
+        assert (env_file.stat().st_mode & 0o777) == 0o600
+        assert sorted(p.name for p in repo.iterdir()) == ["README.md", "docker-compose.yml", "sh"]
+        assert (repo / "docker-compose.yml").read_text(encoding="utf-8") == "services: {}\n"
+        calls = log.read_text(encoding="utf-8").splitlines()
+        expected_url = f"https://raw.githubusercontent.com/curie-eng/tiny-factory/{expected_ref}/deploy/docker-compose.yml"
+        assert any(c.startswith(f"curl -fsSL {expected_url} -o ") for c in calls)
+        assert not any(c.startswith("docker compose") for c in calls)
+        teardown = f'docker compose --env-file "{env_file}" -f "{compose_file}" down -v'
+        assert teardown in res.stdout
+
+
+def test_try_script_standalone_compose_download_failure(tmp_path):
+    script_text = (ROOT / "deploy/try.sh").read_text(encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/standalone.git")
+    log = tmp_path / "calls.log"
+    _install_curl_stub(bin_dir, log)
+    state = tmp_path / "state"
+    env = dict(
+        os.environ,
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        LOG=str(log),
+        CTX_DIR=str(ctx_dir),
+        TF_TRY_DIR=str(state),
+        RELEASE_TAG="latest",
+        CURL_STATUS="22",
+        TF_ADMIN_PASSWORD="test-password",
+        TF_WORKER_SECRET="s" * 32,
+    )
+    env.pop("XDG_STATE_HOME", None)
+    env.pop("ENV_FILE", None)
+    res = subprocess.run(["sh", "-s", "--", str(repo)], input=script_text,
+                         cwd=repo, env=env, capture_output=True, text=True, timeout=10)
+    assert res.returncode != 0
+    assert "Failed to download docker-compose.yml" in res.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any(c.startswith("curl -fsSL ") for c in calls)
+    assert not any(c.startswith("docker compose") for c in calls)
+    assert not (state / "docker-compose.yml").exists()
+    assert not (state / ".env.try").exists()
+    assert list(state.iterdir()) == []
+    assert sorted(p.name for p in repo.iterdir()) == ["README.md"]
+
+
 def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
     script = ROOT / "deploy/try.sh"
     assert script.is_file() and os.access(script, os.X_OK)
-    assert len(script.read_bytes().splitlines()) <= 135
+    lines = script.read_text(encoding="utf-8").splitlines()
+    assert len(lines) <= 210
+    assert all(len(line) <= 120 for line in lines)
 
     cases = [
         ("go", {"go.mod": "module example\n", "go.sum": ""}, "main.go", "go mod download", "git@github.com:acme/Go-App.git", "acme/Go-App", "go-app"),
@@ -871,6 +988,9 @@ def test_try_script_fallback_and_compose_up(tmp_path):
     repo.mkdir()
     (repo / "README.md").write_text("# Hello\n", encoding="utf-8")
     bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/plain.git")
+    curl = bin_dir / "curl"
+    curl.write_text("#!/bin/sh\nprintf 'curl %s\\n' \"$*\" >> \"$LOG\"\nexit 99\n", encoding="utf-8")
+    curl.chmod(0o755)
     env_file = tmp_path / ".env.try"
     log = tmp_path / "calls.log"
     env = dict(
@@ -884,6 +1004,7 @@ def test_try_script_fallback_and_compose_up(tmp_path):
     subprocess.run([str(script), str(repo)], env=env, check=True,
                    capture_output=True, text=True, timeout=10)
     calls = log.read_text(encoding="utf-8").splitlines()
+    assert not any(c.startswith("curl ") for c in calls)
     assert not any(c.startswith("docker build") for c in calls)
     assert not any(c.startswith("docker push") for c in calls)
     assert any(

@@ -14,7 +14,6 @@ MARKER = re.compile(r"<!--[^>]{1,200}-->")
 class Linear:
     login = "factory[bot]"
     source = "linear"
-
     def __init__(self, key, team, users, client=None):
         if not team or not isinstance(users, dict) or not all(isinstance(u, str) and u for u in users.values()):
             raise ValueError("Configure a Linear team and a member ID to GitHub login mapping.")
@@ -32,7 +31,6 @@ class Linear:
             return data["data"]
         except (httpx.HTTPError, ValueError):
             raise RuntimeError("Linear request failed.") from None
-
     def pages(self, field, fields, **variables):
         cursor = None
         while True:
@@ -61,7 +59,6 @@ class Linear:
         uid = (user or {}).get("id")
         return member_user(self.users, uid, (user or {}).get("displayName") or "Linear",
                            bool(uid and uid == self.viewer), self.login)
-
     def _factory_comment(self, row, issue_id):
         uid = (row.get("user") or {}).get("id")
         if not uid or uid != self.viewer:
@@ -83,7 +80,6 @@ class Linear:
                 raise ValueError("Check the team key and member IDs.")
         finally:
             self.client.close()
-
     def _label_nodes(self, fields="name"):
         cursor = None
         while True:
@@ -108,7 +104,6 @@ class Linear:
                     title=row["title"], html_url=row["url"], body=row.get("description"),
                     user=self.user(row.get("creator")), created_at=row["createdAt"], updated_at=row["updatedAt"],
                     comments=True, labels=issue_labels, **extra)
-
     def issues(self, label):
         self._viewer()
         filters = dict(team={"key": {"eq": self.team}}, labels={"some": {"name": {"eq": label}}},

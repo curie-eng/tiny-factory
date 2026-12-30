@@ -31,7 +31,6 @@ class PublicationUnconfirmed(ValueError):
     def __init__(self, sha, number):
         super().__init__("Publication is unconfirmed: the commit was pushed, but GitHub did not confirm it in time.")
         self.sha, self.number = sha, number
-
 def _ci(path): return path.startswith(_CI_DIRS) or path in _CI_FILES
 def _check_markers(data, message):
     if _MARKER_RE.search(data): raise ValueError(message)
@@ -48,7 +47,6 @@ def _validate_meta(meta, branch, default, sha):
 def _lines(data):
     if b"\0" in data: raise ValueError("Cannot verify a binary conflict.")
     return re.findall(r"[^\n]*\n|[^\n]+$", data.decode())
-
 def _tree(git, ref):
     entries = {}
     for row in git("ls-tree", "-rz", ref).split(b"\0")[:-1]:
@@ -71,7 +69,6 @@ def _file_entries(entries): return {p: e for p, e in sorted(entries.items()) if 
 def _contents(git, entries):
     return {p: base64.b64encode(blobs.read(size)).decode("ascii")
             for p, _, size, blobs in _iter_blobs(git, _file_entries(entries))}
-
 def _tar_add(tar, path, mode, size, body):
     item = tarfile.TarInfo(path)
     item.mode, item.size = mode, size
@@ -91,7 +88,6 @@ def _archive(git, entries, extra=None):
 def _prior_impact(paths, added, deleted):
     protected = any(t.lower() in path.lower() for path in paths for t in _PROTECTED_PATHS)
     return "high" if protected or len(set(paths)) > 5 or added + deleted > 150 else "low"
-
 def _snapshot(git, meta):
     head, default = meta["base"], meta["default_sha"]
     original = _tree(git, head)

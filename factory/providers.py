@@ -30,7 +30,6 @@ def public_ip(value):
                                         ip.is_reserved, ip.is_multicast, ip.is_unspecified))
     except ValueError: return False
 
-
 def model_url(raw):
     _require(isinstance(raw, str) and raw and len(raw) <= 2048 and not any(c.isspace() for c in raw)
              and "\\" not in raw, "Enter an HTTPS base URL.")
@@ -56,7 +55,6 @@ def model_addresses(host, port):
     for ip in ips: _require(public_ip(ip), "The base URL must resolve only to public addresses.")
     _require(ips, "The base URL host could not be resolved.")
     return ips
-
 
 class Providers:
     invalid = InvalidSetup
@@ -85,7 +83,6 @@ class Providers:
                         data["signin"] = dict(json.loads(self.box.decrypt(row["signin_payload"])), version=row["signin_version"])
                         c.execute("UPDATE provider_settings SET version=version+1, payload=%s, signin_payload=NULL WHERE version=%s",
                                   (self.box.encrypt(json.dumps(data).encode()), row["version"]))
-
     def read(self, c=None):
         with (self.pool.connection() if c is None else nullcontext(c)) as conn:
             row = conn.execute("SELECT version, payload FROM provider_settings").fetchone()
@@ -109,7 +106,6 @@ class Providers:
         state = dict(mounted="Mounted", saved="Saved", disabled="Disabled", off="Not set up")[source]
         return dict(version=version, configured=enabled, mounted=source == "mounted", disabled=source == "disabled",
                     state=state, client_id=cid, secret=secret, public=public, callback=public + "/auth/github/callback" if public else "")
-
     def status(self):
         version, changes = self.read()
         data, sig = self.defaults | changes, self.signin()
@@ -145,7 +141,6 @@ class Providers:
     def model_target(self, raw):
         base, host, port = model_url(raw)
         return host, port, urlsplit(base).path.rstrip("/") + "/chat/completions"
-
     def _update_signin(self, c, form, action, version, changes):
         enabled = action in ("connect", "save", "enable", "rotate")
         _require(enabled or action in ("disable", "disconnect"), "Unknown provider action.")

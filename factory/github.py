@@ -26,7 +26,6 @@ def _issue_labels(issue):
     issue["labels"] = normalize_labels([x.get("name") if isinstance(x, dict) else x for x in issue.get("labels") or []])
     return issue
 
-
 class GitHub:
     can_reopen = True
 
@@ -42,7 +41,6 @@ class GitHub:
         now = int(time.time())
         try: return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": self._app_id}, self._pem, algorithm="RS256")
         except (jwt.PyJWTError, TypeError, ValueError): raise ValueError("Invalid GitHub App signing key.") from None
-
     def _api(self, method, path, **kwargs): return _json(self._request(method, path, **kwargs))
     def _is_bot(self, obj):
         user = obj.get("user") or {}
@@ -61,7 +59,6 @@ class GitHub:
         default = _field(self._api("GET", self._root), "default_branch")
         auth = "Basic " + base64.b64encode(f"x-access-token:{self._installation_token()}".encode()).decode()
         return f"https://github.com/{self.repo}.git", auth, default
-
     def verify(self):
         try:
             perms = self._api("GET", self._root + "/installation", token=self._jwt())["permissions"]
@@ -128,7 +125,6 @@ class GitHub:
             if "next" not in response.links or (max_pages and page >= max_pages) or (stop and any(stop(row) for row in data)):
                 return items
             page += 1
-
     def labels(self):
         return [row["name"] for row in self._pages("/labels")]
 
@@ -159,7 +155,6 @@ class GitHub:
         return (self._is_bot(pull)
                 and (head.get("repo") or {}).get("full_name", "").casefold() == self.repo.casefold()
                 and head.get("ref", "").startswith("teeny-tiny/"))
-
     def pulls(self):
         return [p for p in self._pages("/pulls", state="open") if self.owned_pull(p) and p.get("state", "open") == "open"]
     def find_pull(self, branch):

@@ -26,7 +26,6 @@ class _Session(Session):
         if resp.status_code == 429: resp.raise_for_status()
         return resp
 
-
 class JiraTracker:
     login, source = "factory[bot]", "jira"
     _fields = ("summary", "description", "labels", "creator", "created", "updated")
@@ -41,7 +40,6 @@ class JiraTracker:
         self.client = client if client is not None else Jira(
             url=self.url, username=email, password=token, cloud=True, api_version="2",
             timeout=20, retry_with_header=False, session=_Session())
-
     def _call(self, fn, *args, **kwargs):
         try:
             return fn(*args, **kwargs)
@@ -64,7 +62,6 @@ class JiraTracker:
             start += len(rows)
             if page.get("isLast", start >= int(page.get("total", start)) if total else True):
                 return
-
     def _jql(self, jql, expand=None):
         token, extra = None, {"expand": expand} if expand else {}
         while True:
@@ -90,7 +87,6 @@ class JiraTracker:
                 raise ValueError("Check the Jira project key and access.")
         finally:
             self.client.close()
-
     def _number(self, uid): return (1 << 52) | int(hashlib.sha256(f"jira:{uid}".encode()).hexdigest()[:13], 16)
     def _user(self, user):
         aid = (user or {}).get("accountId")
@@ -123,7 +119,6 @@ class JiraTracker:
             return histories
         return [item for rows in self._paged(self.client.get, f"rest/api/3/issue/{row['id']}/changelog", total=True)
                 for item in rows]
-
     def labels(self):
         return sorted({v for rows in self._paged(self.client.get, "rest/api/3/label")
                        for v in rows if isinstance(v, str) and v})
