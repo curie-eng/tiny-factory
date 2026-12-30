@@ -21,6 +21,8 @@ workflow:
      or ask one concise question with numbered options and a bold recommended default."}
   - {name: Implement,
      do: "Implement the approved request, run targeted pytest for changed files only (Check runs the broader suite),
-     and report a 1-line verdict, compact changed-files list, and check result without prose walls."}
+     and report a 1-line verdict, compact changed-files list, and check result without prose walls.
+     Test documented commands/YAML via execution or production parsers, not prose substrings; put exact acceptance test names in ticket-named files so -k runs real behavior tests; verify UI calls against backend route shapes/params and read DOM geometry only after loading placeholders clear."}
   - {name: PR Review, read_only: true, review: true,
-     do: "Review the ticket and final diff read-only without running pytest. Return strict JSON with terse, file:line-anchored findings."}
+     do: "Review the ticket and final diff read-only without running pytest. Return strict JSON with terse, file:line-anchored findings.
+     Flag prose-substring tests of docs/YAML (require parser/execution), -k acceptance names missing from ticket-named files, and UI route-shape or pre-placeholder DOM geometry checks."}
