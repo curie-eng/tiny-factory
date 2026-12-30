@@ -1230,15 +1230,26 @@ def test_impact_badges_render_accessible_three_bar_svg(system, tmp_path, browser
 def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path, browser):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
+    node.sync()
+    node.create_lesson({"text": "Keep tests focused"}, "alex")
+    node.create_lesson({"text": "Dismiss this rule"}, "alex")
     errors = []
     with serve(node, pool, tmp_path) as origin:
         page = login(browser, origin, "alex", 1280, errors)
         page.goto(origin + "/admin")
+        wait_admin_loaded(page)
         settings = page.get_by_role("tab", name="Settings")
+        lessons_tab = page.get_by_role("tab", name="Lessons")
         analytics = page.get_by_role("tab", name="Analytics")
+        badge = page.locator("[data-lessons-badge]")
         expect(settings).to_have_attribute("aria-selected", "true")
         expect(page.locator("#admin-panel-settings")).to_be_visible()
+        expect(page.locator("#admin-panel-lessons")).to_be_hidden()
         expect(page.locator("#admin-panel-analytics")).to_be_hidden()
+        expect(page.locator("#admin-panel-settings [data-lessons]")).to_have_count(0)
+        expect(page.locator("#admin-panel-lessons [data-lessons]")).to_have_count(1)
+        expect(badge).to_be_visible()
+        expect(badge).to_have_text("2")
         expect(page.get_by_role("tab", name="Evals")).to_have_count(0)
         expect(page.locator("[data-evals-panel]")).to_have_count(0)
         assert page.request.get(origin + "/static/evals.json").status == 404
@@ -1268,9 +1279,10 @@ def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path, browser):
         expect(settings).to_be_focused()
         expect(page.locator("#admin-panel-settings")).to_be_visible()
         page.keyboard.press("ArrowDown")
-        expect(analytics).to_be_focused()
-        expect(analytics).to_have_attribute("aria-selected", "true")
-        expect(page.locator("#admin-panel-analytics")).to_be_visible()
+        expect(lessons_tab).to_be_focused()
+        expect(lessons_tab).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#admin-panel-lessons")).to_be_visible()
+        expect(page.locator("[data-lessons]")).to_be_visible()
         page.keyboard.press("ArrowUp")
         expect(settings).to_be_focused()
         expect(page.locator("#f-spend_limit_usd")).to_have_value("7.5")
@@ -1278,6 +1290,9 @@ def test_admin_tabs_keyboard_and_draft_across_tabs(system, tmp_path, browser):
 
         page.set_viewport_size({"width": 360, "height": 700})
         fits(page)
+        page.get_by_role("tab", name="Lessons").click()
+        fits(page)
+        expect(page.locator("[data-lessons]")).to_be_visible()
         page.get_by_role("tab", name="Analytics").click()
         fits(page)
         expect(page.locator("[data-analytics-panel]")).to_be_visible()
@@ -1580,6 +1595,7 @@ def test_admin_connections_order_required_layout_and_github_label_refresh(system
         page.route("**/api/providers", providers_route)
         page.route("**/api/labels", labels_route)
         page.goto(origin + "/admin")
+        wait_admin_loaded(page)
         expect(page.locator(".providers [data-provider-row]")).to_have_count(5)
         order = page.locator(".providers [data-provider-row]").evaluate_all(
             "els => els.map(el => el.dataset.providerRow)")
@@ -1596,6 +1612,12 @@ def test_admin_connections_order_required_layout_and_github_label_refresh(system
         code = page.locator("[data-provider-row=code]")
         expect(code.locator("[data-repo-list] [data-repo-row]").first).to_contain_text("Primary")
         expect(code.locator(".label-picker")).to_be_visible()
+        hint_box = code.locator("[data-repo-secondary] p.hint").bounding_box()
+        add_box = code.get_by_role("button", name="+ Add repository", exact=True).bounding_box()
+        model_box = page.locator("[data-provider-row=model]").bounding_box()
+        assert hint_box and add_box and model_box
+        assert hint_box["y"] + hint_box["height"] < add_box["y"]
+        assert add_box["y"] + add_box["height"] < model_box["y"]
         admin = page.locator(".admin-wrap").bounding_box()
         assert 900 < admin["width"] <= 920
         expect(page.locator(".label-picker-value")).to_have_text("old-label")
@@ -1603,7 +1625,6 @@ def test_admin_connections_order_required_layout_and_github_label_refresh(system
         code.get_by_role("button", name="Connect", exact=True).click()
         expect(page.locator(".providers > .hint")).to_contain_text("settings saved")
         expect(page.locator(".label-picker-value")).to_have_text("fresh-label")
-        wait_admin_loaded(page)
         fits(page)
 
         phone = login(browser, origin, "alex", 360, errors)
@@ -1614,6 +1635,9 @@ def test_admin_connections_order_required_layout_and_github_label_refresh(system
         fits(phone)
         phone_code = phone.locator("[data-provider-row=code]")
         expect(phone_code.locator(".label-picker")).to_be_visible()
+        phone_add = phone_code.get_by_role("button", name="+ Add repository", exact=True).bounding_box()
+        phone_model = phone.locator("[data-provider-row=model]").bounding_box()
+        assert phone_add and phone_model and phone_add["y"] + phone_add["height"] < phone_model["y"]
         assert phone.locator(".label-picker-toggle").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
         assert not errors
 
@@ -2442,6 +2466,19 @@ def test_admin_repos_desktop_and_phone(system, tmp_path, browser):
             expect(primary_row.locator(".label-picker")).to_be_visible()
             expect(primary_row.locator("[data-repo-remove]")).to_have_count(0)
             expect(section.get_by_label("Repository", exact=True)).to_be_hidden()
+            primary_name = primary_row.locator(".provider-name")
+            before_box = primary_name.bounding_box()
+            primary_row.locator(".label-picker-toggle").click()
+            expect(primary_row.locator(".label-picker-panel")).to_be_visible()
+            after_box = primary_name.bounding_box()
+            assert before_box and after_box
+            assert after_box["y"] <= before_box["y"] + 1
+            primary_row.locator(".label-picker-toggle").click()
+            expect(primary_row.locator(".label-picker-panel")).to_be_hidden()
+            hint_box = section.locator("[data-repo-secondary] p.hint").bounding_box()
+            add_box = section.get_by_role("button", name="+ Add repository", exact=True).bounding_box()
+            assert hint_box and add_box
+            assert hint_box["y"] + hint_box["height"] < add_box["y"]
             fits(page)
             slug = f"acme/secondary-{width}"
             section.get_by_role("button", name="+ Add repository", exact=True).click()
@@ -2747,7 +2784,13 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
         page = login(browser, origin, "alex", 1280, errors)
         page.goto(origin + "/admin")
         wait_admin_loaded(page)
+        badge = page.locator("[data-lessons-badge]")
+        expect(badge).to_be_visible()
+        expect(badge).to_have_text("3")
+        expect(page.locator("#admin-panel-settings [data-lessons]")).to_have_count(0)
+        page.get_by_role("tab", name="Lessons").click()
         lessons = page.locator("[data-lessons]")
+        expect(lessons).to_be_visible()
         long_row = lessons.locator("[data-lesson-row]").filter(has_text="wide screens")
         long_text = long_row.locator(".lesson-text")
         expect(long_text).to_have_text(long_lesson)
@@ -2762,6 +2805,9 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
         expect(row.get_by_label("Target step")).to_have_value("PR Review")
         expect(row.get_by_role("button", name="Promote", exact=True)).to_be_disabled()
         expect(row.get_by_role("button", name="Dismiss", exact=True)).to_be_disabled()
+        expect(long_row.get_by_role("button", name="Edit", exact=True)).to_be_disabled()
+        expect(long_row.get_by_role("button", name="Promote", exact=True)).to_be_disabled()
+        expect(long_row.get_by_role("checkbox")).to_be_disabled()
         for width in (1280, 360):
             page.set_viewport_size(dict(width=width, height=800))
             expect(lessons.locator("[data-lesson-row]")).to_have_count(3)
@@ -2775,6 +2821,8 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
         row.get_by_label("Target step").fill("Other step")
         row.get_by_role("button", name="Cancel", exact=True).click()
         expect(row.locator(".lesson-edit")).to_be_hidden()
+        expect(long_row.get_by_role("button", name="Edit", exact=True)).to_be_enabled()
+        expect(long_row.get_by_role("button", name="Promote", exact=True)).to_be_enabled()
         row.get_by_role("button", name="Edit", exact=True).click()
         expect(row.get_by_label("Lesson text")).to_have_value("Keep tests focused")
         expect(row.get_by_label("Target step")).to_have_value("PR Review")
@@ -2789,10 +2837,15 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
         link = lessons.locator('[data-lesson-issue="%s"]' % first["id"])
         expect(link).to_have_attribute("href", "https://test/55")
         assert node.lessons()[0]["status"] == "promoted" and len(calls) == 1
+        expect(badge).to_have_text("2")
         dismiss_row = lessons.locator("[data-lesson-row]").filter(has_text="Dismiss this rule")
         dismiss_row.get_by_role("button", name="Dismiss", exact=True).click()
         expect(lessons.locator("[data-lesson-row]")).to_have_count(2)
+        expect(badge).to_have_text("1")
         assert node.lessons()[1]["status"] == "dismissed"
+        long_row.get_by_role("button", name="Dismiss", exact=True).click()
+        expect(lessons.locator("[data-lesson-row]")).to_have_count(1)
+        expect(badge).to_be_hidden()
         page.goto(origin + "/t/7")
         page.get_by_label("Lesson text").fill("Use explicit errors")
         page.get_by_role("button", name="Save lesson").click()
@@ -2822,6 +2875,10 @@ def test_workflow_lessons_grouped_batch_and_repo_labels(system, tmp_path, browse
         page = login(browser, origin, "alex", 1280, errors)
         page.goto(origin + "/admin")
         wait_admin_loaded(page)
+        badge = page.locator("[data-lessons-badge]")
+        expect(badge).to_be_visible()
+        expect(badge).to_have_text("2")
+        page.get_by_role("tab", name="Lessons").click()
         lessons = page.locator("[data-lessons]")
         grouped = lessons.locator("[data-lesson-row]").filter(has_text="YAML")
         expect(grouped.locator(".lesson-count")).to_have_text(" · ×2")
@@ -2835,12 +2892,21 @@ def test_workflow_lessons_grouped_batch_and_repo_labels(system, tmp_path, browse
         for width in (1280, 360):
             page.set_viewport_size(dict(width=width, height=800))
             expect(grouped.locator(".lesson-text")).to_be_visible()
+            label_box, promote_box = label.bounding_box(), promote.bounding_box()
+            assert label_box and promote_box
+            assert abs((label_box["y"] + label_box["height"] / 2) - (promote_box["y"] + promote_box["height"] / 2)) <= 6
+            assert label_box["width"] < 220
+            assert label_box["x"] + label_box["width"] <= promote_box["x"]
+            caret = label.evaluate("""el => { const s = getComputedStyle(el);
+                return { appearance: s.appearance, image: s.backgroundImage, paddingRight: parseFloat(s.paddingRight) }; }""")
+            assert caret["appearance"] == "none" and caret["image"] != "none" and caret["paddingRight"] >= 30
             fits(page)
         promote.click()
         expect(page.locator(".toast")).to_contain_text("Lessons promoted")
         assert len(calls) == 1 and calls[0][2] == ["teeny-tiny"]
         assert "Always parse YAML" in calls[0][1] and "Write concise commit messages" in calls[0][1]
         assert len([x for x in node.lessons() if x["status"] == "promoted"]) == 2
+        expect(badge).to_be_hidden()
     node.upsert_repo("org/secondary", labels=["sec-label"])
     node._append_lessons(["Keep secondary lessons tidy"], 9, "manual", repo="org/secondary")
     sec_calls = []
@@ -2855,6 +2921,7 @@ def test_workflow_lessons_grouped_batch_and_repo_labels(system, tmp_path, browse
         page.route("**/api/repos", lambda route: route.fulfill(status=500, body="{}"))
         page.goto(origin + "/admin")
         wait_admin_loaded(page)
+        page.get_by_role("tab", name="Lessons").click()
         lessons = page.locator("[data-lessons]")
         secondary = lessons.locator("[data-lesson-row]").filter(has_text="secondary lessons")
         secondary.get_by_role("checkbox").check()

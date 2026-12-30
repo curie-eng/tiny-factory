@@ -162,10 +162,12 @@ function workflowEditUrl(set) {
 }
 function buildWorkflowSection(set) {
   const editUrl = workflowEditUrl(set), codeName = S.data?.code === 'bitbucket' ? 'Bitbucket' : 'GitHub';
-  const section = adminSection('Workflow', '', [
+  return adminSection('Workflow', '', [
     h('p.hint.wf-help', { text: 'Steps come from tiny-factory.yaml in the repository. Setup, Check and timeout stay there too.' }),
     ...wfBody(set)], 'wf-sec', {},
     editUrl && extLink(editUrl, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: `Edit on ${codeName}` })));
+}
+function buildLessonsSection() {
   const lessonList = h('div.lessons-list', { 'data-lesson-list': '' }, 'Loading lessons…');
   const labelSelect = h('select.in', { 'data-lesson-label': '', 'aria-label': 'Label' });
   const labelStatus = h('p.hint', { role: 'status', 'data-lesson-label-status': '', hidden: true });
@@ -179,7 +181,8 @@ function buildWorkflowSection(set) {
     return row && Array.isArray(row.labels) && row.labels.length ? row.labels : row ? configuredLabels() : [];
   };
   const syncSelection = () => {
-    const selected = $$('[data-lesson-select]:checked', lessonList).map((el) => lessons.find((l) => l.id === Number(el.dataset.lessonSelect))).filter(Boolean);
+    const selected = $$('[data-lesson-select]:checked', lessonList)
+      .map((el) => lessons.find((l) => l.id === Number(el.dataset.lessonSelect))).filter(Boolean);
     promoteSelected.disabled = !selected.length; const labels = labelsFor(selected[0]?.repo || primaryRepo), prev = labelSelect.value;
     labelSelect.replaceChildren(...labels.map((name) => h('option', { value: name, text: name })));
     labelSelect.value = labels.includes(prev) ? prev : (labels.find((x) => String(x).toLowerCase() !== 'bug') || labels[0] || '');
@@ -187,6 +190,11 @@ function buildWorkflowSection(set) {
   };
   const renderLessons = (rows) => {
     lessons = rows.filter((x) => x.status === 'pending' || x.status === 'promoted');
+    const pending = lessons.filter((x) => x.status === 'pending').length, badge = $('[data-lessons-badge]');
+    if (badge) {
+      badge.textContent = String(pending);
+      badge.hidden = !pending;
+    }
     return lessons.map((l) => {
       if (l.status === 'promoted') return h('div.lesson-row', { 'data-lesson-row': l.id }, h('p.lesson-text', { text: l.text }),
         l.issue_url && extLink(l.issue_url, 'a.text-link', { 'data-lesson-issue': l.id },
@@ -221,7 +229,8 @@ function buildWorkflowSection(set) {
     const id = Number(el.dataset.lessonEdit || el.dataset.lessonSave || el.dataset.lessonCancel || el.dataset.lessonPromote || el.dataset.lessonDismiss);
     if (edit || cancel) {
       row.classList.toggle('is-editing', edit); $('.lesson-edit', row).hidden = !edit;
-      for (const b of $$('[data-lesson-promote],[data-lesson-dismiss],[data-lesson-select]', row)) b.disabled = edit;
+      const actions = $$('[data-lesson-edit],[data-lesson-promote],[data-lesson-dismiss],[data-lesson-select]', lessonList);
+      for (const b of actions) b.disabled = edit;
       if (edit) $('[data-lesson-text]', row).focus(); else { $('[data-lesson-text]', row).value = row.dataset.text || ''; $('[data-lesson-step]', row).value = row.dataset.step || ''; }
       return;
     }
@@ -238,12 +247,10 @@ function buildWorkflowSection(set) {
     runAndReload('/api/lessons/promote', params, 'POST', 'Lessons promoted.', 'Could not promote lessons.', loadLessons);
   };
   loadLessons();
-  section.append(h('div.lessons-sec', { 'data-lessons': '' }, h('h3.sec-label', { text: 'Workflow lessons' }),
+  return h('div.lessons-sec', { 'data-lessons': '' }, h('h3.sec-label', { text: 'Workflow lessons' }),
     h('p.hint', { text: 'Promote opens a labeled issue to update tiny-factory.yaml, which starts a run.' }),
-    h('div.provider-actions', labelSelect, promoteSelected), labelStatus, lessonList));
-  return section;
+    h('div.provider-actions', labelSelect, promoteSelected), labelStatus, lessonList);
 }
-
 function providerSetup() {
   const repo = S.settings.repo;
   const manifest = JSON.stringify({ display_information: { name: 'Tiny Factory' },
@@ -452,7 +459,7 @@ function buildAnalyticsSection() {
 }
 
 export function selectAdminTab(name, focus) {
-  if (!['settings', 'analytics'].includes(name)) return; if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
+  if (!['settings', 'lessons', 'analytics'].includes(name)) return; if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
   S.adminTab = name; syncTabSet($$('[data-admin-tab]'), $$('[data-admin-panel]'), name, ADMIN_TABS, focus);
   if (name === 'analytics') updateAnalytics();
 }
@@ -569,7 +576,8 @@ export function renderAdmin() {
   updateChrome(); updateNav();
   renderInbox({ preserve: true }); $('.main-pane')?.classList.add('is-admin');
   $('#app')?.classList.remove('detail-open'); $('#app')?.classList.add('view-admin');
-  const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics']];
+  const badge = h('span.tab-count', { 'data-lessons-badge': '', hidden: true });
+  const tabDefs = [['settings', 'Settings'], ['lessons', 'Lessons', badge], ['analytics', 'Analytics']];
   const panel = (key, ...body) => tabPanel(key, S.adminTab, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
     adminHeader('Admin', S.data?.repo || S.settings.repo, 'Changes apply to new runs.',
@@ -577,12 +585,12 @@ export function renderAdmin() {
         h('button.btn.primary.admin-save', { type: 'submit', form: 'settings-form', 'data-focus': 'save-btn', hidden: true },
           icon('check'), h('span.js-save-label', { text: 'Save changes' }))), 'admin-back'),
     h('div.admin-tabs-wrap', h('div.tab-bar.admin-tabbar', { role: 'tablist', 'aria-label': 'Admin sections' },
-      ...tabDefs.map(([key, label]) => tabButton({ key, label }, S.adminTab, ADMIN_TABS)))),
+      ...tabDefs.map(([key, label, mark]) => tabButton({ key, label, mark }, S.adminTab, ADMIN_TABS)))),
     h('div.discard-bar', { role: 'alertdialog', 'aria-label': 'Discard changes', hidden: true },
       h('span.discard-text', { text: 'Discard changes?' }), btn('button.btn.sm.danger', { 'data-discard-confirm': 'true' }, h('span', { text: 'Discard' })),
       btn('button.btn.sm', { 'data-discard-cancel': 'true' }, h('span', { text: 'Keep editing' }))),
     h('div.admin-wrap', panel('settings', providerSetup(), buildAdminView()),
-      panel('analytics', buildAnalyticsSection())))
+      panel('lessons', buildLessonsSection()), panel('analytics', buildAnalyticsSection())))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
   const old = $('#view'); const scroll = $('.admin-wrap', old)?.scrollTop || 0;
   if (old?.parentNode) old.replaceWith(view); if (scroll && S.settings) $('.admin-wrap', view).scrollTop = scroll;
