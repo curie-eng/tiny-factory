@@ -32,6 +32,50 @@ DOCKER_GID="${DOCKER_GID:-}"
 [ -n "$DOCKER_GID" ] || [ ! -S /var/run/docker.sock ] || DOCKER_GID=$(stat -c %g /var/run/docker.sock 2>/dev/null || true)
 AGENT_IMAGE="$BASE_WORKER"; ctx=""
 trap '[ -z "$ctx" ] || rm -rf -- "$ctx"' EXIT INT TERM
+write_pyproject_parser() {
+  cat <<'PY'
+import re, sys
+try: import tomllib
+except ModuleNotFoundError: import tomli as tomllib
+with open(sys.argv[1], "rb") as fh: data = tomllib.load(fh)
+norm = lambda k: re.sub(r"[-_.]+", "-", k).lower()
+def table(val, name):
+    if val is None: return {}
+    if not isinstance(val, dict): sys.exit(f"Invalid {name} in pyproject.toml: expected table")
+    return {norm(k): v for k, v in val.items()}
+proj = table(data.get("project"), "[project]")
+opt = table(proj.get("optional-dependencies"), "project.optional-dependencies")
+groups = table(data.get("dependency-groups"), "dependency-groups")
+self_name = norm(proj["name"]) if isinstance(proj.get("name"), str) else None
+self_re = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?(.*)$")
+deps, seen_g, seen_o = [], set(), set()
+def add(items, name):
+    if items is None: return
+    if not isinstance(items, list): sys.exit(f"Invalid {name} in pyproject.toml: expected list")
+    for x in items:
+        if isinstance(x, dict) and isinstance(x.get("include-group"), str) and len(x) == 1:
+            g = norm(x["include-group"])
+            if g not in seen_g: seen_g.add(g); add(groups.get(g), f"dependency-groups.{g}")
+            continue
+        if not isinstance(x, str): sys.exit(f"Invalid entry in {name}: {x!r}")
+        s = x.strip()
+        if not s: continue
+        if "\n" in s or "\r" in s or s.startswith("-") or s.endswith("\\"): sys.exit(f"Invalid dependency: {s!r}")
+        m = self_name and self_re.match(s)
+        if m and norm(m.group(1)) == self_name:
+            for e in (m.group(2) or "").split(","):
+                k = norm(e.strip())
+                if k and k not in seen_o: seen_o.add(k); add(opt.get(k), f"project.optional-dependencies.{k}")
+            continue
+        deps.append(s)
+add(proj.get("dependencies"), "project.dependencies")
+for k in ("dev", "test", "tests"):
+    if k not in seen_o: seen_o.add(k); add(opt.get(k), f"project.optional-dependencies.{k}")
+for k in ("dev", "test", "tests"):
+    if k not in seen_g: seen_g.add(k); add(groups.get(k), f"dependency-groups.{k}")
+with open(sys.argv[2], "w", encoding="utf-8") as out: out.writelines(r + "\n" for r in dict.fromkeys(deps))
+PY
+}
 copy_opt() { [ ! -f "$TARGET/$1" ] || cp -- "$TARGET/$1" "$ctx/"; }
 apt='apt-get update && apt-get install -y --no-install-recommends'
 build_df() {
@@ -54,10 +98,16 @@ build_df() {
     printf 'ENV npm_config_cache=/home/agent/.npm\nCOPY package.json package-lock.json* /tmp/d/\n'
     printf 'RUN mkdir -p "$npm_config_cache" && cd /tmp/d && %s && chown -R agent:agent "$npm_config_cache" && rm -rf /tmp/d\n' "$nc"
   else
-    if [ -f "$TARGET/requirements.txt" ]; then f=requirements.txt; pa="-r /tmp/d/$f"; else f=pyproject.toml; pa="/tmp/d"; fi
-    copy_opt "$f"; printf 'COPY %s /tmp/d/\nRUN %s python3-pip python3-venv && rm -rf /var/lib/apt/lists/* && ' "$f" "$apt"
-    printf 'python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir %s && chmod -R a+rX /opt/venv && rm -rf /tmp/d\n' "$pa"
-    printf 'ENV PATH=/opt/venv/bin:$PATH\n'
+    if [ -f "$TARGET/requirements.txt" ]; then
+      copy_opt requirements.txt; printf 'COPY requirements.txt /tmp/d/\nRUN %s python3-pip python3-venv && rm -rf /var/lib/apt/lists/* && ' "$apt"
+      printf 'python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt && '
+    else
+      copy_opt pyproject.toml; write_pyproject_parser > "$ctx/deps.py"
+      printf 'COPY pyproject.toml deps.py /tmp/d/\nRUN %s python3-pip python3-venv && rm -rf /var/lib/apt/lists/* && ' "$apt"
+      printf 'python3 /tmp/d/deps.py /tmp/d/pyproject.toml /tmp/d/requirements.txt && python3 -m venv /opt/venv && '
+      printf '{ [ ! -s /tmp/d/requirements.txt ] || /opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt; } && '
+    fi
+    printf 'chmod -R a+rX /opt/venv && rm -rf /tmp/d\nENV PATH=/opt/venv/bin:$PATH\n'
   fi
   printf 'USER agent\nENTRYPOINT ["python3", "/app/factory/worker.py"]\n'
 }
@@ -70,3 +120,5 @@ printf '%s=%s\n' TF_REPO "$TF_REPO" TF_ADMIN_USER "$TF_ADMIN_USER" TF_ADMIN_PASS
 chmod 600 "$ENV_FILE"
 [ "$NO_UP" -eq 1 ] || docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
 printf 'Open http://localhost:8080 as %s (env written to %s; credentials not printed).\n' "$TF_ADMIN_USER" "$ENV_FILE"
+printf 'Next at /admin: configure ticket source, code host, model, labels, your GitHub login under People,'
+printf ' and add tiny-factory.yaml on the default branch.\n'
