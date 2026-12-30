@@ -576,14 +576,13 @@ class Engine:
         for x in lessons:
             if x is skip or x.get("status") not in statuses or (x.get("repo") or self.repo).lower() != key:
                 continue
-            theirs = self._lesson_tokens(other := self._lesson_text(x.get("text")))
-            if other.casefold() == norm or (tokens and theirs and len(tokens & theirs) / len(tokens | theirs) >= 0.5):
+            other = self._lesson_text(x.get("text"))
+            if other.casefold() == norm or (tokens and (t := self._lesson_tokens(other)) and len(tokens & t) / len(tokens | t) >= 0.5):
                 return x
         return None
     def _lesson_new(self, lessons, text, ticket, source, target_step="", repo=None):
         return dict(id=self._next_id(lessons), ticket=ticket, repo=repo or self.repo, source=source, text=text,
-                    target_step=self._lesson_text(target_step, 120), status="pending",
-                    count=1, tickets=[ticket] if ticket is not None else [],
+                    target_step=self._lesson_text(target_step, 120), status="pending", count=1, tickets=[ticket] if ticket is not None else [],
                     issue_number=None, issue_url=None, created_at=(at := now()), updated_at=at)
     def lessons(self):
         with self.store.lock(-6) as c: return self.store.get("workflow_lessons", [], c=c)
@@ -649,12 +648,14 @@ class Engine:
             labels = self._lesson_labels(repo, c, label)
             creator = self._source_tracker() if repo.lower() == self.repo.lower() else self._for_repo(repo)[1]
             _check(creator and hasattr(creator, "create_issue"), "The configured ticket source cannot create tickets.")
-            many = len(selected) > 1
-            parts = [f"Lesson: {safe(x['text'])}\nTarget step: {safe(x.get('target_step') or 'any')}" for x in selected]
-            body = (("Add these workflow lessons" if many else "Add this workflow lesson") + " to tiny-factory.yaml so future runs follow "
-                    + ("them" if many else "it") + ".\n\n" + "\n\n".join(parts) + "\n\nUpdate tiny-factory.yaml and open a PR.")
-            title = (("Add workflow lessons: " if many else "Add workflow lesson: ") + "; ".join(x["text"] for x in selected))[:180]
-            issue = creator.create_issue(title, body, labels, "<!-- tf:lesson:" + ",".join(str(i) for i in ids) + " -->")
+        parts = [f"Lesson: {safe(x['text'])}\nTarget step: {safe(x.get('target_step') or 'any')}" for x in selected]
+        body = "Add workflow lessons to tiny-factory.yaml.\n\n" + "\n\n".join(parts) + "\n\nUpdate tiny-factory.yaml and open a PR."
+        title = (("Add workflow lessons: " if len(ids) > 1 else "Add workflow lesson: ") + "; ".join(x["text"] for x in selected))[:180]
+        issue = creator.create_issue(title, body, labels, "<!-- tf:lesson:" + ",".join(str(i) for i in ids) + " -->")
+        with self.store.lock(-6) as c:
+            by_id = {x.get("id"): x for x in self.store.get("workflow_lessons", [], c=c)}
+            _check(self._repo_registered(c, repo), "Repository is no longer registered.")
+            _check(all(by_id.get(i) and by_id[i].get("status") == "pending" for i in ids), "Some lessons are already promoted.")
             for i in ids:
                 by_id[i].update(status="promoted", issue_number=issue.get("number"),
                                 issue_url=issue.get("html_url") or issue.get("url") or "", updated_at=now())

@@ -595,7 +595,7 @@ def create_app(engine, db, config, providers=None):
             audit("create_token", [0], "ok")
             return jsonify(ok=True, id=digest(token), token=token, name=name, role=role)
         with db.connection() as conn:
-            rows = conn.execute( "SELECT token_hash,token_hash AS id,name,role,created FROM web_tokens ORDER BY created,name").fetchall()
+            rows = conn.execute("SELECT token_hash,token_hash AS id,name,role,created FROM web_tokens ORDER BY created,name").fetchall()
         mounted = [dict(id=h, token_hash=h, name=n, role=r, created=None, mounted=True) for h, (n, r) in api_tokens.items()]
         return jsonify(ok=True, tokens=[dict(r, mounted=False) for r in rows] + mounted)
 

@@ -2927,8 +2927,12 @@ def test_lesson_grouping_batch_promotion_and_labels(system):
     assert grouped["count"] == 2 and grouped["tickets"] == [7, 8]
     assert len([x for x in a.lessons() if x["status"] == "pending"]) == 2
     calls = []
-    repo.create_issue = lambda title, body, labels, marker: calls.append((title, body, labels, marker)) or dict(
-        number=77, html_url="https://test/77", title=title, body=body, labels=labels)
+    def create_issue(title, body, labels, marker):
+        with a.store.lock(-6):
+            pass
+        calls.append((title, body, labels, marker))
+        return dict(number=77, html_url="https://test/77", title=title, body=body, labels=labels)
+    repo.create_issue = create_issue
     other = a.create_lesson({"text": "Write concise commit messages"}, "alex")
     promoted = a.promote_lessons([grouped["id"], other["id"]], "alex")
     assert len(promoted) == 2 and len(calls) == 1
