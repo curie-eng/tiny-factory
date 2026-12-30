@@ -15,7 +15,6 @@ DEFAULT_STEPS = [
 ]
 DEFAULT_REVIEW = {"name": "PR Review", "do": "Review the ticket and final diff read-only and return strict JSON.", "read_only": True, "review": True}
 
-
 def extract_answer_lesson(text):
     raw = str(text or "").strip()
     match = LESSON_PREFIX_RE.match(raw)
@@ -27,11 +26,9 @@ def extract_answer_lesson(text):
         return ""
     return f"{lead.capitalize()}: {rest}" if lead.lower() in ("always", "never") else rest
 
-
 def valid_model(value):
     return isinstance(value, str) and len(value) <= 160 and bool(
         re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value))
-
 
 def parse_pos_int(raw, default=None):
     if isinstance(raw, int) and not isinstance(raw, bool) and 0 < raw < 2**63:
@@ -41,13 +38,11 @@ def parse_pos_int(raw, default=None):
         return int(value)
     return default
 
-
 def missing_setup(status):
     ok = lambda name: bool((status.get(name) or {}).get("configured"))
     tickets = status.get("tickets", "github")
     tickets = ok("github") and (ok("linear") or ok("jira")) if tickets == "both" else ok(tickets)
     return [k for k, r in (("tickets", tickets), ("code", ok(status.get("code", "github"))), ("model", ok("model"))) if not r]
-
 
 def safe_path(path):
     if (not isinstance(path, str) or path.startswith(":") or re.search(r"[\x00-\x1f\\\x7f]", path)
