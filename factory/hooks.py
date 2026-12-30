@@ -13,7 +13,6 @@ def hooks(store, repo, github=b"", linear=b"", jira=b"", bitbucket=b""):
         "github": (github, "X-Hub-Signature-256", "sha256="), "linear": (linear, "Linear-Signature", ""),
         "jira": (jira, "X-Hub-Signature", "sha256="), "bitbucket": (bitbucket, "X-Hub-Signature", "sha256="),
     }
-
     @app.post("/hooks/<provider>")
     def receive(provider):
         spec = specs.get(provider)
@@ -39,5 +38,4 @@ def hooks(store, repo, github=b"", linear=b"", jira=b"", bitbucket=b""):
             if store.delivered(c, delivery):
                 store.put(c, "dirty", time.time())
         return "", 202
-
     return app

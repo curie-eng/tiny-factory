@@ -24,7 +24,6 @@ class _Session(Session):
             resp.raise_for_status()
         return resp
 
-
 class Bitbucket:
     can_reopen = False
 
@@ -55,7 +54,6 @@ class Bitbucket:
             raise ValueError(f"Bitbucket refused the request (HTTP {code}).") from None
         except (RequestException, KeyError, TypeError):
             raise RuntimeError("Bitbucket request failed.") from None
-
     def _repo_path(self, suffix): return f"repositories/{self._ws}/{self._slug}/{suffix}"
     def _repository(self): return self._call(self._call(self._cloud.workspaces.get, self._ws).repositories.get, self._slug)
     def _mainbranch(self, repo=None): return (((repo or self._repository()).data or {}).get("mainbranch") or {}).get("name")
@@ -74,7 +72,6 @@ class Bitbucket:
     def login(self): return self._identity()[1]
     @property
     def author_email(self): return self.login + "@users.noreply.bitbucket.org"
-
     def git_remote(self):
         default = self._mainbranch()
         if not default: raise RuntimeError("Bitbucket did not report a main branch.")
@@ -103,7 +100,6 @@ class Bitbucket:
         if self._owned_author(user):
             return dict(type="Bot", login=self.login, uuid=auuid)
         return member_user(self.users, auuid, fallback, extra=dict(uuid=auuid))
-
     def _norm_pr(self, pr, repo=None, *, full=False, resolve_sha=False):
         data = _data(pr)
         src, dst = data.get("source") or {}, data.get("destination") or {}
@@ -154,7 +150,6 @@ class Bitbucket:
             if (parsed.scheme, parsed.netloc) != (origin.scheme, origin.netloc):
                 raise RuntimeError("Bitbucket returned an unexpected pagination URL.")
             target, query, absolute = nxt, None, True
-
     def _list_prs(self, query):
         rows = self._pages(self._repo_path("pullrequests"), params=dict(q=query, state=STATES, pagelen=50))
         return [self._norm_pr(r) for r in rows]

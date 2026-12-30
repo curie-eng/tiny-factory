@@ -49,7 +49,6 @@ class Snapshot:
     shared: dict
     tickets: str
     checksum: str
-
 MD_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "a", "code", "pre", "em", "strong", "blockquote", "hr", "br"}
 STALE_CONFLICT = re.compile(r"The conflict merge state is no longer available\.?", re.I)
 markdown = mistune.create_markdown(escape=False)
@@ -151,7 +150,6 @@ def create_app(engine, db, config, providers=None):
     secret_path = directory / "github-client-secret"
     mounted_secret = secret_path.read_text().strip() if secret_path.exists() else ""
     trace_secrets = sorted({mounted_secret, *(pw for _, pw in users.values()), *raw_tokens} - {""}, key=len, reverse=True)
-
     def signin(c=None):
         if providers is not None and hasattr(providers, "signin"):
             return providers.signin(c)
@@ -262,7 +260,6 @@ def create_app(engine, db, config, providers=None):
     @app.get("/t/<n>")
     def page(n=None):
         return Response((STATIC / "app.html").read_bytes(), mimetype="text/html")
-
     def login_page(message="", status=200):
         link = '<a class="btn" href="/auth/github">Continue with GitHub</a>' if signin()["configured"] else ""
         return ((STATIC / "login.html").read_text().replace("{{github}}", link).replace("{{hidden}}", "").replace("{{error}}", message)), status
@@ -375,7 +372,6 @@ def create_app(engine, db, config, providers=None):
         with db.connection() as conn:
             return [r["login"] for r in conn.execute(
                 "SELECT DISTINCT login FROM web_sessions WHERE expires>now() AND last_seen>now()-interval '30 seconds' ORDER BY login")]
-
     # Only the shared projection is cached. Session, presence and CSRF stay per request.
     snapshot_lock = Lock()
     cached = None

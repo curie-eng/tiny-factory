@@ -25,7 +25,6 @@ def extract_answer_lesson(text):
     if not rest:
         return ""
     return f"{lead.capitalize()}: {rest}" if lead.lower() in ("always", "never") else rest
-
 def valid_model(value):
     return isinstance(value, str) and len(value) <= 160 and bool(
         re.fullmatch(r"[a-zA-Z0-9_.:-]+(?:/[a-zA-Z0-9_.:-]+)*", value))
@@ -43,24 +42,20 @@ def missing_setup(status):
     tickets = status.get("tickets", "github")
     tickets = ok("github") and (ok("linear") or ok("jira")) if tickets == "both" else ok(tickets)
     return [k for k, r in (("tickets", tickets), ("code", ok(status.get("code", "github"))), ("model", ok("model"))) if not r]
-
 def safe_path(path):
     if (not isinstance(path, str) or path.startswith(":") or re.search(r"[\x00-\x1f\\\x7f]", path)
             or any(p.lower() in ("", ".", "..", ".git") for p in path.split("/"))):
         raise ValueError("Unsafe repository path.")
     return path
 
-
 def generated_path(path):
     parts = path.split("/")
     return (any(p in GENERATED_DIRS or p.endswith(".egg-info") for p in parts)
             or path.endswith((".pyc", ".pyo")) or parts[-1] in (".coverage", ".DS_Store"))
 
-
 def _redact(match):
     token = (match.group(1) or "").rstrip(".")
     return "[redacted]" if not token or len(token) >= 12 or re.search(r"\d|[_.\-:/+=]", token) else match.group(0)
-
 
 def scrub_secrets(value, secrets, *, reject_null=False):
     if isinstance(value, str):
@@ -74,8 +69,6 @@ def scrub_secrets(value, secrets, *, reject_null=False):
         return {scrub_secrets(k, secrets, reject_null=reject_null): scrub_secrets(v, secrets, reject_null=reject_null)
                 for k, v in value.items()}
     return value
-
-
 def validate_settings(fields, repo=None):
     if repo is not None and str(fields.get("repo", repo)).strip() != repo:
         return "repo", "The repository cannot be changed here."
@@ -91,7 +84,6 @@ def validate_settings(fields, repo=None):
         except (TypeError, ValueError): return "spend_limit_usd", "Enter an amount above zero."
     return None
 
-
 def normalize_labels(values, *, required=False):
     if (not isinstance(values, list) or (required and not values)
             or not all(isinstance(v, str) and v.strip() for v in values)):
@@ -105,7 +97,6 @@ def normalize_labels(values, *, required=False):
             seen.add(clean.casefold())
             labels.append(clean)
     return labels
-
 
 def select_steps(steps, ticket_labels):
     wanted = {label.casefold() for label in normalize_labels(ticket_labels)}
@@ -163,7 +154,6 @@ def workflow(text, defaults=None):
     except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise ValueError("Check tiny-factory.yaml models, step names, commands and timeout (1s to 24h).") from None
 
-
 def epoch(text):
     return int(datetime.fromisoformat(text).timestamp()) if text else 0
 
@@ -175,7 +165,6 @@ def _clip(text, limit):
 def normalize_review(row):
     return dict(id=row.get("id") or 0, user=row.get("user") or {}, state=str(row.get("state") or "").upper(),
                 body=_clip(row.get("body"), 4000), created_at=row.get("submitted_at") or row.get("created_at") or "")
-
 
 def normalize_review_comment(row):
     line = row.get("line") or row.get("original_line") or 0

@@ -6,7 +6,13 @@
 
 Label a GitHub, Linear or Jira issue, describe a change in Slack, or use the MCP endpoint. GitHub and Bitbucket host code. The factory plans the work, edits the code and runs your checks. If it needs a decision, it asks in Slack or the shared inbox. Run telemetry, including steps, tool counts, spend, logs and audit history, is stored in PostgreSQL.
 
-**[Get started with one ticket](docs/DEPLOYMENT.md#try-one-ticket)** · **[Local K3s laptop quickstart](docs/DEPLOYMENT.md#local-k3s-laptop-quickstart)**
+**[Get started with one ticket](docs/DEPLOYMENT.md#try-one-ticket)** · **[Local K3s laptop quickstart](docs/DEPLOYMENT.md#local-k3s-laptop-quickstart)** · **[Laptop trial with Docker Compose](docs/DEPLOYMENT.md#laptop-trial-with-docker-compose)**
+
+Try Tiny Factory on your laptop without cloning it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/curie-eng/tiny-factory/main/deploy/try.sh | sh -s -- .
+```
 
 ![GitHub, Linear or Slack starts a run. An isolated worker plans, codes and tests. Review the PR or answer a question to resume.](docs/architecture.svg)
 

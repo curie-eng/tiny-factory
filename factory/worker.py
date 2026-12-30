@@ -54,7 +54,6 @@ def _classify_impact(diff_paths, added, deleted, executed_checks_passed, kind=""
     if passed < 1: reasons.append("No executed check passed.")
     if reasons: return "high", reasons
     return "low", [f"{files} changed files and {total} changed lines within limits; {passed} check(s) passed."]
-
 def _validate_review(data):
     if (not isinstance(data, dict) or data.get("verdict") not in REVIEW_VERDICTS or data.get("impact") not in IMPACT_ORDER
             or not isinstance(data.get("findings"), list) or not all(isinstance(item, str) for item in data["findings"])):
@@ -127,7 +126,6 @@ def check_command(raw: str) -> str:
     if cmd.startswith(("```", "~~~", "`")) or _PROSE_COMMAND.match(cmd):
         raise RuntimeError(f"Planner test_command must be executable shell only, not prose: {cut(cmd, 120)!r}")
     return cmd
-
 def is_excluded(rel: str) -> bool:
     parts = rel.split("/")
     return any(p in EXCLUDED_DIRS or p.endswith(".egg-info") for p in parts) or parts[-1] in EXCLUDED_NAMES or parts[-1].endswith(EXCLUDED_SUFFIXES)
@@ -273,7 +271,6 @@ class Client:
         if cleaned := cut(text, 240, self.grant):
             try: self.req("POST", "/log", {"text": cleaned, "kind": kind})
             except Exception: pass
-
     def checkpoint(self, index: int, summary: str, files: dict[str, str | None], plan: str = "",
                    test_command: str = "", partial: bool = False, active: int | None = None,
                    cost_key: str | None = None, review_dirty: bool = False) -> None:
@@ -395,7 +392,6 @@ def _step_prose(text: str) -> str:
                  if isinstance(d := extract_json(text, k), dict) and k in d), {})
     return next((v.strip() for f in ("question", "reason", "summary", "verdict", "outcome", "decision")
                  if isinstance(v := data.get(f), str) and v.strip()), "")
-
 def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | None:
     typ, part = str(ev.get("type") or ""), ev.get("part") if isinstance(ev.get("part"), dict) else ev
     if typ == "step_finish" and part.get("reason") == "stop":

@@ -50,7 +50,6 @@ class Store:
             for old, new in (("linear_synced", "external_synced:linear"), ("linear_delayed", "external_delayed:linear")):
                 c.execute("INSERT INTO meta SELECT %s, value FROM meta WHERE key=%s ON CONFLICT(key) DO NOTHING", (new, old))
                 c.execute("DELETE FROM meta WHERE key=%s", (old,))
-
     @contextmanager
     def _conn(self, c=None):
         with (self.pool.connection() if c is None else nullcontext(c)) as conn:
@@ -78,7 +77,6 @@ class Store:
 
     def put(self, c, key, value):
         c.execute("INSERT INTO meta VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, Jsonb(value)))
-
     def ticket(self, c, n):
         row = c.execute("SELECT data FROM inbox WHERE number=%s", (n,)).fetchone()
         return row["data"] if row else {}
@@ -114,7 +112,6 @@ class Store:
     def repos(self, c=None):
         with self._conn(c) as c:
             return [dict(r) for r in c.execute("SELECT repo,agent_image,labels,created_at FROM repos ORDER BY lower(repo)")]
-
     def repo_config(self, repo, c=None):
         with self._conn(c) as c:
             row = c.execute("SELECT repo,agent_image,labels,created_at FROM repos WHERE lower(repo)=lower(%s)", (repo,)).fetchone()
@@ -184,7 +181,6 @@ class Store:
             "cost_usd": data["cost_usd"] if data.get("cost_usd") is not None else row["spent"],
             "spend": row["spent"], "status": res.get("status") or data.get("status"),
         }
-
     def dismiss(self, c, numbers, dismissed):
         for n in sorted(numbers):
             if not c.execute("SELECT pg_try_advisory_xact_lock(%s) AS ok", (n,)).fetchone()["ok"]:

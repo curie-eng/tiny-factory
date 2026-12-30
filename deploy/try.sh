@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"; NO_UP=0; TARGET=""
+NO_UP=0
+TARGET=""
 for arg in "$@"; do
   case "$arg" in
     --no-up) NO_UP=1 ;;
@@ -11,9 +12,28 @@ for arg in "$@"; do
   esac
 done
 TARGET="${TARGET:-.}"; [ -d "$TARGET" ] || { printf 'Not a directory: %s\n' "$TARGET" >&2; exit 1; }
-TARGET=$(CDPATH= cd -- "$TARGET" && pwd)
-[ -f "$COMPOSE_FILE" ] || { printf 'Missing compose file: %s\n' "$COMPOSE_FILE" >&2; exit 1; }
-RELEASE_TAG="${RELEASE_TAG:-latest}"; ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/.env.try}"
+TARGET=$(CDPATH= cd -- "$TARGET" && pwd) && RELEASE_TAG="${RELEASE_TAG:-latest}"
+COMPOSE_FILE=""
+case "$0" in
+  */*) [ ! -f "$SCRIPT_DIR/docker-compose.yml" ] || COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml" ;;
+esac
+if [ -z "$COMPOSE_FILE" ]; then
+  STATE_DIR="${TF_TRY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tiny-factory}"
+  (umask 077 && mkdir -p -- "$STATE_DIR")
+  COMPOSE_FILE="$STATE_DIR/docker-compose.yml"
+  REF="$RELEASE_TAG"
+  [ "$RELEASE_TAG" != latest ] || REF=main
+  url="${TF_TRY_COMPOSE_URL:-https://raw.githubusercontent.com/curie-eng/tiny-factory/${REF}/deploy/docker-compose.yml}"
+  tmp=$(mktemp "$STATE_DIR/.compose.XXXXXX")
+  if ! curl -fsSL "$url" -o "$tmp" || [ ! -s "$tmp" ]; then
+    rm -f -- "$tmp" 2>/dev/null || true
+    printf 'Failed to download docker-compose.yml from %s\n' "$url" >&2
+    exit 1
+  fi
+  mv -f -- "$tmp" "$COMPOSE_FILE"
+fi
+ENV_FILE="${ENV_FILE:-$(dirname -- "$COMPOSE_FILE")/.env.try}"
+[ -s "$COMPOSE_FILE" ] || { printf 'Missing compose file: %s\n' "$COMPOSE_FILE" >&2; exit 1; }
 BASE_WORKER="ghcr.io/curie-eng/tiny-factory-worker:$RELEASE_TAG"
 IMAGE="${IMAGE:-ghcr.io/curie-eng/tiny-factory-engine:$RELEASE_TAG}"
 if [ -z "${TF_REPO:-}" ]; then
@@ -30,9 +50,16 @@ TF_ADMIN_PASSWORD="${TF_ADMIN_PASSWORD:-$(openssl rand -hex 16)}"
 TF_WORKER_SECRET="${TF_WORKER_SECRET:-$(openssl rand -hex 32)}"
 DOCKER_GID="${DOCKER_GID:-}"
 if [ -z "$DOCKER_GID" ]; then
-  DOCKER_GID=$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock --entrypoint stat "$IMAGE" -c %g /var/run/docker.sock 2>/dev/null || true)
+  DOCKER_GID=$(docker run --rm \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    --entrypoint stat "$IMAGE" -c %g /var/run/docker.sock 2>/dev/null || true)
   case "$DOCKER_GID" in
-    ''|*[!0-9]*) printf 'Could not determine DOCKER_GID from the Docker socket. Set DOCKER_GID to the socket group, for example: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock --entrypoint stat <image> -c %%g /var/run/docker.sock\n' >&2; exit 1 ;;
+    ''|*[!0-9]*)
+      printf '%s' 'Could not determine DOCKER_GID from the Docker socket. ' >&2
+      printf '%s' 'Set DOCKER_GID to the socket group, for example: ' >&2
+      printf '%s' 'docker run --rm -v /var/run/docker.sock:/var/run/docker.sock ' >&2
+      printf '%s\n' '--entrypoint stat <image> -c %g /var/run/docker.sock' >&2
+      exit 1 ;;
   esac
 fi
 AGENT_IMAGE="$BASE_WORKER"; ctx=""
@@ -81,49 +108,100 @@ for k in ("dev", "test", "tests"):
 with open(sys.argv[2], "w", encoding="utf-8") as out: out.writelines(r + "\n" for r in dict.fromkeys(deps))
 PY
 }
-copy_opt() { [ ! -f "$TARGET/$1" ] || cp -- "$TARGET/$1" "$ctx/"; }
+copy_opt() {
+  [ ! -f "$TARGET/$1" ] || cp -- "$TARGET/$1" "$ctx/"
+}
 apt='apt-get update && apt-get install -y --no-install-recommends'
 build_df() {
   printf 'FROM %s\nUSER root\n' "$BASE_WORKER"
   if [ -f "$TARGET/go.mod" ]; then
-    copy_opt go.mod; copy_opt go.sum
-    printf 'ARG GO_VERSION=1.24.6\nCOPY go.mod go.sum* /tmp/d/\n'
-    printf 'ENV GOPATH=/home/agent/go GOMODCACHE=/home/agent/go/pkg/mod GOCACHE=/home/agent/.cache/go-build PATH=/usr/local/go/bin:$PATH\n'
-    printf 'RUN %s build-essential && rm -rf /var/lib/apt/lists/* && a=$(uname -m | sed '\''s/x86_64/amd64/;s/aarch64/arm64/'\'') && ' "$apt"
-    printf 'curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${a}.tar.gz" | tar -C /usr/local -xzf - && '
-    printf 'mkdir -p "$GOMODCACHE" "$GOCACHE" && cd /tmp/d && go mod download && chown -R agent:agent /home/agent/go /home/agent/.cache && rm -rf /tmp/d\n'
+    copy_opt go.mod
+    copy_opt go.sum
+    printf '%s\n' 'ARG GO_VERSION=1.24.6' 'COPY go.mod go.sum* /tmp/d/' \
+      'ENV GOPATH=/home/agent/go GOMODCACHE=/home/agent/go/pkg/mod' \
+      'ENV GOCACHE=/home/agent/.cache/go-build PATH=/usr/local/go/bin:$PATH'
+    printf 'RUN %s build-essential && rm -rf /var/lib/apt/lists/* && \\\n' "$apt"
+    printf '    a=$(uname -m | sed '\''s/x86_64/amd64/;s/aarch64/arm64/'\'') && \\\n'
+    printf '    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${a}.tar.gz" | \\\n'
+    printf '    tar -C /usr/local -xzf - && \\\n'
+    printf '    mkdir -p "$GOMODCACHE" "$GOCACHE" && \\\n'
+    printf '    cd /tmp/d && go mod download && \\\n'
+    printf '    chown -R agent:agent /home/agent/go /home/agent/.cache && \\\n'
+    printf '    rm -rf /tmp/d\n'
   elif [ -f "$TARGET/Cargo.toml" ]; then
-    copy_opt Cargo.toml; copy_opt Cargo.lock; cf="cargo fetch"; [ -f "$TARGET/Cargo.lock" ] && cf="cargo fetch --locked"
-    printf 'ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH\nCOPY Cargo.toml Cargo.lock* /tmp/d/\n'
-    printf 'RUN %s build-essential && rm -rf /var/lib/apt/lists/* && curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | ' "$apt"
-    printf 'sh -s -- -y --no-modify-path --profile minimal && cd /tmp/d && %s && chown -R agent:agent "$RUSTUP_HOME" "$CARGO_HOME" && rm -rf /tmp/d\n' "$cf"
+    copy_opt Cargo.toml
+    copy_opt Cargo.lock
+    cf="cargo fetch"
+    if [ -f "$TARGET/Cargo.lock" ]; then
+      cf="cargo fetch --locked"
+    fi
+    printf '%s\n' \
+      'ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH' \
+      'COPY Cargo.toml Cargo.lock* /tmp/d/'
+    printf 'RUN %s build-essential && rm -rf /var/lib/apt/lists/* && \\\n' "$apt"
+    printf '    curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | \\\n'
+    printf '    sh -s -- -y --no-modify-path --profile minimal && \\\n'
+    printf '    cd /tmp/d && %s && \\\n' "$cf"
+    printf '    chown -R agent:agent "$RUSTUP_HOME" "$CARGO_HOME" && \\\n'
+    printf '    rm -rf /tmp/d\n'
   elif [ -f "$TARGET/package.json" ]; then
-    copy_opt package.json; copy_opt package-lock.json
-    nc="npm install --ignore-scripts"; [ -f "$TARGET/package-lock.json" ] && nc="npm ci --ignore-scripts"
-    printf 'ENV npm_config_cache=/home/agent/.npm\nCOPY package.json package-lock.json* /tmp/d/\n'
-    printf 'RUN mkdir -p "$npm_config_cache" && cd /tmp/d && %s && chown -R agent:agent "$npm_config_cache" && rm -rf /tmp/d\n' "$nc"
+    copy_opt package.json
+    copy_opt package-lock.json
+    nc="npm install --ignore-scripts"
+    if [ -f "$TARGET/package-lock.json" ]; then
+      nc="npm ci --ignore-scripts"
+    fi
+    printf '%s\n' 'ENV npm_config_cache=/home/agent/.npm' \
+      'COPY package.json package-lock.json* /tmp/d/'
+    printf 'RUN mkdir -p "$npm_config_cache" && cd /tmp/d && %s && \\\n' "$nc"
+    printf '    chown -R agent:agent "$npm_config_cache" && rm -rf /tmp/d\n'
   else
     if [ -f "$TARGET/requirements.txt" ]; then
-      copy_opt requirements.txt; printf 'COPY requirements.txt /tmp/d/\nRUN %s python3-pip python3-venv && rm -rf /var/lib/apt/lists/* && ' "$apt"
-      printf 'python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt && '
+      copy_opt requirements.txt
+      printf 'COPY requirements.txt /tmp/d/\n'
+      printf 'RUN %s python3-pip python3-venv && \\\n' "$apt"
+      printf '    rm -rf /var/lib/apt/lists/* && \\\n'
+      printf '    python3 -m venv /opt/venv && \\\n'
+      printf '    /opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt && \\\n'
     else
-      copy_opt pyproject.toml; write_pyproject_parser > "$ctx/deps.py"
-      printf 'COPY pyproject.toml deps.py /tmp/d/\nRUN %s python3-pip python3-venv && rm -rf /var/lib/apt/lists/* && ' "$apt"
-      printf 'python3 /tmp/d/deps.py /tmp/d/pyproject.toml /tmp/d/requirements.txt && python3 -m venv /opt/venv && '
-      printf '{ [ ! -s /tmp/d/requirements.txt ] || /opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt; } && '
+      copy_opt pyproject.toml
+      write_pyproject_parser > "$ctx/deps.py"
+      printf 'COPY pyproject.toml deps.py /tmp/d/\n'
+      printf 'RUN %s python3-pip python3-venv && \\\n' "$apt"
+      printf '    rm -rf /var/lib/apt/lists/* && \\\n'
+      printf '    python3 /tmp/d/deps.py /tmp/d/pyproject.toml /tmp/d/requirements.txt && \\\n'
+      printf '    python3 -m venv /opt/venv && \\\n'
+      printf '    { [ ! -s /tmp/d/requirements.txt ] || \\\n'
+      printf '      /opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt; } && \\\n'
     fi
-    printf 'chmod -R a+rX /opt/venv && rm -rf /tmp/d\nENV PATH=/opt/venv/bin:$PATH\n'
+    printf '    chmod -R a+rX /opt/venv && rm -rf /tmp/d\n'
+    printf 'ENV PATH=/opt/venv/bin:$PATH\n'
   fi
   printf 'USER agent\nENTRYPOINT ["python3", "/app/factory/worker.py"]\n'
 }
-for m in go.mod Cargo.toml package.json requirements.txt pyproject.toml; do [ -f "$TARGET/$m" ] && { ctx=$(mktemp -d); build_df > "$ctx/Dockerfile"; break; }; done
-if [ -n "$ctx" ]; then AGENT_IMAGE="tiny-factory-worker-${slug:-repo}:local"; docker build -t "$AGENT_IMAGE" "$ctx"; fi
+for m in go.mod Cargo.toml package.json requirements.txt pyproject.toml; do
+  if [ -f "$TARGET/$m" ]; then
+    ctx=$(mktemp -d)
+    build_df > "$ctx/Dockerfile"
+    break
+  fi
+done
+if [ -n "$ctx" ]; then
+  AGENT_IMAGE="tiny-factory-worker-${slug:-repo}:local"
+  docker build -t "$AGENT_IMAGE" "$ctx"
+fi
 umask 077
-printf '%s=%s\n' TF_REPO "$TF_REPO" TF_ADMIN_USER "$TF_ADMIN_USER" TF_ADMIN_PASSWORD "$TF_ADMIN_PASSWORD" \
-  TF_ALLOWED_LOGINS "$TF_ALLOWED_LOGINS" TF_WORKER_SECRET "$TF_WORKER_SECRET" \
-  IMAGE "$IMAGE" AGENT_IMAGE "$AGENT_IMAGE" DOCKER_GID "$DOCKER_GID" > "$ENV_FILE"
+printf '%s=%s\n' TF_REPO "$TF_REPO" TF_ADMIN_USER "$TF_ADMIN_USER" \
+  TF_ADMIN_PASSWORD "$TF_ADMIN_PASSWORD" TF_ALLOWED_LOGINS "$TF_ALLOWED_LOGINS" \
+  TF_WORKER_SECRET "$TF_WORKER_SECRET" IMAGE "$IMAGE" \
+  AGENT_IMAGE "$AGENT_IMAGE" DOCKER_GID "$DOCKER_GID" > "$ENV_FILE"
 chmod 600 "$ENV_FILE"
-[ "$NO_UP" -eq 1 ] || docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
-printf 'Open http://localhost:8080 as %s (env written to %s; credentials not printed).\n' "$TF_ADMIN_USER" "$ENV_FILE"
-printf 'Next at /admin: configure ticket source, code host, model, labels, your GitHub login under People,'
-printf ' and add tiny-factory.yaml on the default branch.\n'
+if [ "$NO_UP" -ne 1 ]; then
+  docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
+fi
+printf 'Open http://localhost:8080 as %s (env written to %s; credentials not printed).\n' \
+  "$TF_ADMIN_USER" "$ENV_FILE"
+printf 'Next at /admin: configure ticket source, code host, model, labels, your GitHub login under People,\n'
+printf 'and add tiny-factory.yaml on the default branch.\n'
+printf 'Teardown: docker compose --env-file "%s" -f "%s" down -v\n' \
+  "$ENV_FILE" "$COMPOSE_FILE"

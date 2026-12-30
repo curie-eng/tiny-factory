@@ -22,7 +22,6 @@ CHAT_FIELDS = ("model", "messages", "temperature", "tools", "tool_choice", "resp
 class SpendLimit(HTTPException):
     code = 402
 
-
 def _rate(value):
     if value is None or isinstance(value, bool): return None
     try: number = float(value)
@@ -45,7 +44,6 @@ def usage_cost(usage, prices, reserve):
         inp, cached, out = prices
         return ((prompt - hits) * inp + hits * cached + completion * out) / 1e6
     return reserve
-
 
 def scrub(value):
     try: return scrub_secrets(value, g.secrets, reject_null=True)
@@ -70,7 +68,6 @@ def create_gate(db, config, providers=None):
               for name, default in (("INPUT", 1), ("CACHED_INPUT", 0.1), ("OUTPUT", 2))]
     if not all(math.isfinite(p) and p >= 0 for p in prices) or ceiling <= 0:
         raise ValueError("Invalid model pricing or token ceiling")
-
     @app.errorhandler(SpendLimit)
     def budget_blocked(exc):
         write(""", task=jsonb_set(task,'{budget_blocked}','true')""")
@@ -104,7 +101,6 @@ def create_gate(db, config, providers=None):
         g.provider = (providers.route(g.job["model_route"]) if providers else {}) or None if g.job.get("model_route") else current
         g.secrets = sorted(filter(None, {key, token, current["key"] if current else "",
                                          g.provider["key"] if g.provider else ""}), key=len, reverse=True)
-
     def write(change, params=(), condition="", extra=(), conflict=409, log=None):
         with db.connection() as conn, conn.transaction():
             # Check wall time after acquiring the lock, even if the holder made no changes.
@@ -125,7 +121,6 @@ def create_gate(db, config, providers=None):
 
     @app.get("/source")
     def source(): return Response(g.job["source"], mimetype="application/gzip")
-
     @app.post("/heartbeat")
     def heartbeat():
         with db.connection() as conn:

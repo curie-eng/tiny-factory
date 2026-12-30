@@ -6,7 +6,6 @@ import time
 from .domain import (ACTIVE, epoch, extract_answer_lesson, generated_path, missing_setup, normalize_labels, normalize_review,
                      normalize_review_comment, project_pr, restore, review_comment_text, safe_path, select_steps,
                      thread as thread_messages, valid_model, validate_settings, view, workflow)
-
 def now():
     return int(time.time())
 
@@ -169,7 +168,6 @@ class Engine:
         tracker = tracker or self._for_repo(t.get("repo"))[1]
         _check(tracker, "Ticket tracker is disconnected.")
         return tracker.comment(target, body, marker, token)
-
     def _issue_ticket(self, issue, repo=None, number=None):
         ticket = dict(number=number if number is not None else issue["number"], title=issue["title"],
                       body=issue.get("body") or "", created_at=epoch(issue["created_at"]),
@@ -373,7 +371,6 @@ class Engine:
                     missing_setup=missing, north_star=self._north_star(tickets),
                     tickets=[view(t, t.get("status") == "running" and not contacts.get(t["number"], True), can_reopen)
                              for t in tickets])
-
     def _log(self, c, kind, key, n, interface="engine", actor="factory", data=None):
         return self.store.record_decision(c, kind, key, n, interface, actor, data, now())
 
@@ -548,7 +545,6 @@ class Engine:
                 r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?", content) is not None,
                 f"Invalid base64 content for held-out path: {path}")
         return dict(value)
-
     def _eval_fields(self, t, result, status, cost):
         expected = (t.get("eval") or {}).get("expected_outcome") or "pr"
         ended = now()
@@ -794,7 +790,6 @@ class Engine:
                     self.store.save(c, dict(t, sync_error_count=int(t.get("sync_error_count") or 0) + 1))
         except BlockingIOError:
             pass
-
     def sync(self):
         started = time.time()
         with self.store.lock(-1) as sync:

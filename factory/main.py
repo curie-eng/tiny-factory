@@ -34,7 +34,6 @@ def loop(step, delay):
             print(f"{step.__name__} failed: {type(exc).__name__}", flush=True)
         sleep(delay)
 
-
 def provider_store(pool, config, secret):
     app_id = config.get("TF_GITHUB_APP_ID") or json.loads(secret("app.json") or "{}").get("id")
     pem, lkey, jtok, bbtok = secret("app.pem"), secret("linear-key"), secret("jira-token"), secret("bitbucket-token")
@@ -68,7 +67,6 @@ def provider_store(pool, config, secret):
 
     def linear(v):
         return Linear(v["key"], v["team"], json.loads(v["users"]))
-
     def jira(v):
         return JiraTracker(v["base_url"], v["email"], v["token"], v["project"], json.loads(v["users"]))
 
@@ -90,7 +88,6 @@ def provider_store(pool, config, secret):
             return False
 
     return Providers(pool, key, defaults, github, linear, local_admin, jira, bitbucket, env_model=env_model)
-
 
 class Disconnected:
     can_reopen = False
@@ -133,7 +130,6 @@ def refresh_providers(engine, providers, public_url=""):
         key = repo.lower()
         if key not in engine._hosts: engine._hosts[key] = make(repo)
         return engine._hosts[key]
-
     def verify_repo(repo):
         if code == "bitbucket":
             if values.get("bitbucket"): return providers.bitbucket(values["bitbucket"], repo).verify()
@@ -161,7 +157,6 @@ def main():
     def secret(name):
         path = secrets / name
         return path.read_text().strip() if path.exists() else ""
-
     for name in ("worker-secret", "model-key", "database-url"):
         if value := secret(name):
             config["TF_" + name.upper().replace("-", "_")] = value

@@ -22,14 +22,12 @@ class SlackRateLimit(RuntimeError):
     def __init__(self, retry_after):
         super().__init__("Slack rate limit reached.")
         self.retry_after = max(1, int(retry_after))
-
 def _esc(text):
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 def _trim(text, limit):
     text = str(text or "").strip()
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
-
 class SlackBot:
     def __init__(self, bot_token, app_token, channel, users, public_url="",
                  api="https://slack.com/api", web_client=None, socket_client=None):
@@ -71,7 +69,6 @@ class SlackBot:
             if not self._bot_user_id:
                 raise RuntimeError("Slack auth.test did not return user_id.")
         return self._bot_user_id
-
     def resolve_channel(self):
         if self._channel_id:
             return self._channel_id
@@ -105,7 +102,6 @@ class SlackBot:
             author = self.users.get(uid) or item.get("username") or uid or "user"
             out.append(f"{author}: {_trim(text, 500)}")
         return out[-max(1, int(limit)):]
-
     def parse_event(self, envelope):
         event = (envelope.get("payload") or {}).get("event") or {} if (
             isinstance(envelope, dict) and envelope.get("type") == "events_api") else {}
