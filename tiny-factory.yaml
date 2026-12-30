@@ -20,13 +20,9 @@ workflow:
      do: "Read the ticket and repository without running pytest. Return a 1-line verdict plus up to 4 short numbered steps,
      or ask one concise question with numbered options and a bold recommended default."}
   - {name: Implement,
-     do: "Implement the approved request, run targeted pytest for changed files only (Check runs the broader suite),
-     and report a 1-line verdict, compact changed-files list, and check result without prose walls.
-     Test documented commands/YAML via execution or production parsers, not prose substrings; put exact acceptance test names in ticket-named files so -k runs real behavior tests; verify UI calls against backend route shapes/params and read DOM geometry only after loading placeholders clear.
-     Hide or disable competing mutating actions while a row is in inline edit mode to prevent silent loss of unsaved edits;
-     run viewport layout assertions on the page and state being changed, since navigating away first leaves the target untested;
-     never silently swallow fetch failures when populating controls, and instead surface or preserve error state rather than guessing labels;
-     never perform external tracker or network I/O while holding store.lock: release, call, reacquire, and revalidate state before persisting."}
+     do: "Implement the approved request, run targeted pytest for changed files only (Check runs the broader suite), and report a 1-line verdict, compact changed-files list, and check result without prose walls.
+     Test documented commands/YAML via execution or production parsers, not prose substrings; put exact acceptance test names in ticket-named files so -k runs real behavior tests; verify UI calls against backend route shapes/params and read DOM geometry only after loading placeholders clear. Hide or disable competing mutating actions while a row is in inline edit mode to prevent silent loss of unsaved edits;
+     run viewport layout assertions on the page and state being changed, since navigating away first leaves the target untested; never silently swallow fetch failures when populating controls, and instead surface or preserve error state rather than guessing labels; never perform external tracker or network I/O while holding store.lock: release, call, reacquire, and revalidate state before persisting."}
   - {name: PR Review, read_only: true, review: true,
      do: "Review the ticket and final diff read-only without running pytest. Return strict JSON with terse, file:line-anchored findings.
      Flag prose-substring tests of docs/YAML (require parser/execution), -k acceptance names missing from ticket-named files, and UI route-shape or pre-placeholder DOM geometry checks."}
