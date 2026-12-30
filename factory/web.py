@@ -540,6 +540,16 @@ def create_app(engine, db, config, providers=None):
                 except (ValueError, RecursionError): pass
         return data
 
+    def lesson_ids(data):
+        raw = data.get("ids", data.get("lesson_ids"))
+        if isinstance(raw, str):
+            try: parsed = json.loads(raw)
+            except (ValueError, RecursionError): parsed = raw.split(",")
+            raw = parsed if isinstance(parsed, list) else [raw]
+        ids = [number(x) for x in raw if str(x).strip()] if isinstance(raw, list) else []
+        if not ids or None in ids: raise ValueError("Choose at least one lesson.")
+        return list(dict.fromkeys(ids))
+
     def eval_ok(fn, status=400):
         try: return jsonify(ok=True, **fn())
         except ValueError as exc: return error(status, str(exc))
@@ -554,7 +564,9 @@ def create_app(engine, db, config, providers=None):
         ("/api/lessons/<int:lesson_id>", ["PATCH"],
          lambda lesson_id: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])}, {}),
         ("/api/lessons/<int:lesson_id>/promote", ["POST"],
-         lambda lesson_id: {"lesson": engine.promote_lesson(lesson_id, g.user["login"])}, {}),
+         lambda lesson_id: {"lesson": engine.promote_lesson(lesson_id, g.user["login"], eval_body().get("label", ""))}, {}),
+        ("/api/lessons/promote", ["POST"],
+         lambda: {"lessons": engine.promote_lessons(lesson_ids(eval_body()), g.user["login"], eval_body().get("label", ""))}, {}),
     ):
         app.add_url_rule(route, endpoint=route, methods=methods,
                          view_func=lambda _fn=fn, _ex=extra, **kw: eval_ok(lambda: _fn(**kw), **_ex))
@@ -579,15 +591,12 @@ def create_app(engine, db, config, providers=None):
                 return error(400, "Enter a token name and choose a valid role.")
             token = "tf_" + secrets.token_urlsafe(24)
             with db.connection() as conn:
-                conn.execute("INSERT INTO web_tokens(token_hash,name,role) VALUES (%s,%s,%s)",
-                             (digest(token), name, role))
+                conn.execute("INSERT INTO web_tokens(token_hash,name,role) VALUES (%s,%s,%s)", (digest(token), name, role))
             audit("create_token", [0], "ok")
             return jsonify(ok=True, id=digest(token), token=token, name=name, role=role)
         with db.connection() as conn:
-            rows = conn.execute(
-                "SELECT token_hash,token_hash AS id,name,role,created FROM web_tokens ORDER BY created,name").fetchall()
-        mounted = [dict(id=h, token_hash=h, name=n, role=r, created=None, mounted=True)
-                   for h, (n, r) in api_tokens.items()]
+            rows = conn.execute("SELECT token_hash,token_hash AS id,name,role,created FROM web_tokens ORDER BY created,name").fetchall()
+        mounted = [dict(id=h, token_hash=h, name=n, role=r, created=None, mounted=True) for h, (n, r) in api_tokens.items()]
         return jsonify(ok=True, tokens=[dict(r, mounted=False) for r in rows] + mounted)
 
     @app.post("/api/tokens/revoke")
@@ -728,7 +737,7 @@ def create_app(engine, db, config, providers=None):
                 "list": ("viewer", lambda: {"lessons": engine.lessons()}),
                 "create": ("member", lambda: {"lesson": engine.create_lesson(args, login)}),
                 "dismiss": ("member", lambda: {"lesson": engine.update_lesson(key_id, dict(args, status="dismissed"), login)}),
-                "promote": ("member", lambda: {"lesson": engine.promote_lesson(key_id, login)}),
+                "promote": ("member", lambda: {"lesson": engine.promote_lesson(key_id, login, args.get("label", ""))}),
             })
             if cmd not in ops: raise ValueError(f"Invalid {name.split('_')[0]} action.")
             _require_role(role, ops[cmd][0])
