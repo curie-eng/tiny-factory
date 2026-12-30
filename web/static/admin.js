@@ -72,7 +72,6 @@ const ADMIN_FIELDS = [
   { name: 'step_timeout_s', label: 'Step timeout (seconds)', inputmode: 'numeric', hint: 'Each model step stops after this many seconds (1-86400).', num: true }
 ];
 const ADMIN_SECS = [
-  ['Repository', 'Where work starts and where results land.', [], true],
   ['Limits', 'Spending, concurrency and timeout caps.', ['spend_limit_usd', 'max_concurrent', 'check_timeout_s', 'step_timeout_s']]
 ];
 const ADMIN_ICONS = { Connections: 'link', Repository: 'repo', Repositories: 'repo', Limits: 'cost', 'Pull requests': 'prOpen', People: 'users', Analytics: 'steps' };
@@ -121,6 +120,7 @@ function buildLabelPicker() {
     more.textContent = more.hidden ? '' : `+${selected.length - 2}`;
   };
   const refresh = async () => {
+    const oldSource = box.dataset.source, prior = new Map($$('input[name="labels"]', box).map((el) => [el.value, [el.checked, el.dataset.saved === 'true']]));
     delete box.dataset.source; picker.open = false; picker.dataset.state = 'loading';
     box.replaceChildren(); sync();
     try {
@@ -128,17 +128,20 @@ function buildLabelPicker() {
       if (!data?.labels) throw Error();
       box.dataset.source = data.source;
       box.replaceChildren(...data.labels.map((name) => {
-        const checked = data.selected.includes(name);
+        const saved = data.selected.includes(name), keep = oldSource === data.source && prior.get(name);
+        const checked = keep && keep[0] !== keep[1] ? keep[0] : saved;
         return h('label.wf-check.label-option',
-          h('input', { type: 'checkbox', name: 'labels', value: name, checked, 'data-saved': String(checked) }),
-          h('span', { text: name }));
+          h('input', { type: 'checkbox', name: 'labels', value: name, checked, form: 'settings-form', 'data-saved': String(saved) }), h('span', { text: name }));
       }));
       picker.dataset.state = data.labels.length ? 'ready' : 'empty';
     } catch { picker.dataset.state = 'error'; }
     sync();
   };
-  box.addEventListener('change', (e) => { if (e.target.matches('input[name="labels"]')) sync(); });
-  labelPickerApi = { reload: refresh };
+  box.addEventListener('change', (e) => {
+    if (!e.target.matches('input[name="labels"]')) return; sync(); defaultModelDraft = false;
+    const form = $('#settings-form'); if (form) clearSettingsErrors(form); setAdminDirty(true);
+  });
+  labelPickerApi = { reload: refresh }; refresh();
   return picker;
 }
 const refreshStartLabels = () => labelPickerApi?.reload?.();
@@ -180,23 +183,36 @@ function buildWorkflowSection(set) {
   const lessonList = h('div.lessons-list', { 'data-lesson-list': '' }, 'Loading lessons…');
   const loadLessons = () => loadRows('/api/lessons', 'lessons', lessonList, 'No pending lessons.',
     'Lessons unavailable. Reload to retry.', (rows) => rows.filter((x) => x.status === 'pending' || x.status === 'promoted').map((l) =>
-      l.status === 'promoted' ? h('div.lesson-row', { 'data-lesson-row': l.id },
-        h('span.wf-step-name.lesson-text', { text: l.text }),
+      l.status === 'promoted' ? h('div.lesson-row', { 'data-lesson-row': l.id }, h('p.lesson-text', { text: l.text }),
         l.issue_url && extLink(l.issue_url, 'a.text-link', { 'data-lesson-issue': l.id },
           h('span', { text: 'Issue' + (l.issue_number ? ' #' + l.issue_number : '') }), icon('external', 12)))
-      : h('div.lesson-row', { 'data-lesson-row': l.id },
-        fieldInput({ value: l.text || '', 'aria-label': 'Lesson text', 'data-lesson-text': l.id }),
-        fieldInput({ value: l.target_step || '', placeholder: 'Target step (optional)', 'aria-label': 'Target step', 'data-lesson-step': l.id }),
-        h('div.provider-actions',
-          btn('button.btn.sm', { 'data-lesson-save': l.id }, h('span', { text: 'Save' })),
-          btn('button.btn.sm.primary', { 'data-lesson-promote': l.id }, h('span', { text: 'Promote' })),
-          btn('button.btn.sm.quiet', { 'data-lesson-dismiss': l.id }, h('span', { text: 'Dismiss' }))))));
-  lessonList.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+      : h('div.lesson-row', { 'data-lesson-row': l.id, 'data-text': l.text || '', 'data-step': l.target_step || '' },
+        h('div.lesson-view', h('p.lesson-text', { text: l.text }),
+          (l.ticket || l.source) && h('p.lesson-meta', { text: [l.ticket && 'Ticket #' + l.ticket, l.source].filter(Boolean).join(' · ') }),
+          h('div.provider-actions', btn('button.btn.sm', { 'data-lesson-edit': l.id }, h('span', { text: 'Edit' })),
+            btn('button.btn.sm.primary', { 'data-lesson-promote': l.id }, h('span', { text: 'Promote' })),
+            btn('button.btn.sm.quiet', { 'data-lesson-dismiss': l.id }, h('span', { text: 'Dismiss' })))),
+        h('div.lesson-edit', { hidden: true },
+          h('div.field', h('label', { for: 'lesson-text-' + l.id, text: 'Lesson text' }),
+            h('textarea.in', { id: 'lesson-text-' + l.id, rows: '3', 'aria-label': 'Lesson text', 'data-lesson-text': l.id }, l.text || '')),
+          h('div.field', h('label', { for: 'lesson-step-' + l.id, text: 'Target step' }),
+            fieldInput({ id: 'lesson-step-' + l.id, value: l.target_step || '', placeholder: 'Target step (optional)', 'aria-label': 'Target step', 'data-lesson-step': l.id })),
+          h('div.provider-actions', btn('button.btn.sm.primary', { 'data-lesson-save': l.id }, h('span', { text: 'Save' })),
+            btn('button.btn.sm', { 'data-lesson-cancel': l.id }, h('span', { text: 'Cancel' })))))));
   lessonList.addEventListener('click', (e) => {
-    const el = e.target.closest('[data-lesson-save],[data-lesson-promote],[data-lesson-dismiss]');
+    const el = e.target.closest('[data-lesson-edit],[data-lesson-save],[data-lesson-cancel],[data-lesson-promote],[data-lesson-dismiss]');
     if (!el) return;
-    const id = Number(el.dataset.lessonSave || el.dataset.lessonPromote || el.dataset.lessonDismiss);
-    const row = el.closest('[data-lesson-row]'), promote = !!el.dataset.lessonPromote, dismiss = !!el.dataset.lessonDismiss;
+    const row = el.closest('[data-lesson-row]');
+    const id = Number(el.dataset.lessonEdit || el.dataset.lessonSave || el.dataset.lessonCancel || el.dataset.lessonPromote || el.dataset.lessonDismiss);
+    const edit = !!el.dataset.lessonEdit, cancel = !!el.dataset.lessonCancel;
+    if (edit || cancel) {
+      row.classList.toggle('is-editing', edit); $('.lesson-edit', row).hidden = !edit;
+      for (const b of $$('[data-lesson-promote],[data-lesson-dismiss]', row)) b.disabled = edit;
+      if (edit) $('[data-lesson-text]', row).focus(); else { $('[data-lesson-text]', row).value = row.dataset.text || ''; $('[data-lesson-step]', row).value = row.dataset.step || ''; }
+      return;
+    }
+    if (row.classList.contains('is-editing') && !el.dataset.lessonSave) return;
+    const promote = !!el.dataset.lessonPromote, dismiss = !!el.dataset.lessonDismiss;
     const params = el.dataset.lessonSave ? { text: $('[data-lesson-text]', row).value, target_step: $('[data-lesson-step]', row).value }
       : dismiss ? { status: 'dismissed' } : {};
     runAndReload('/api/lessons/' + id + (promote ? '/promote' : ''), params, promote ? 'POST' : 'PATCH',
@@ -204,7 +220,7 @@ function buildWorkflowSection(set) {
   });
   loadLessons();
   section.append(h('div.lessons-sec', { 'data-lessons': '' }, h('h3.sec-label', { text: 'Workflow lessons' }),
-    h('p.hint', { text: 'Promote a lesson to open a tiny-factory.yaml update issue.' }), lessonList));
+    h('p.hint', { text: 'Promote opens a labeled issue to update tiny-factory.yaml, which starts a run.' }), lessonList));
   return section;
 }
 
@@ -223,6 +239,7 @@ function providerSetup() {
   });
   const root = h('section.form-sec.providers', adminSecHead('Connections', 'Changes here save separately.'));
   const rows = h('div', 'Loading connections…'), notice = h('p.hint', { role: 'status' });
+  let reposBlock = null;
   root.append(rows, notice);
   const button = (title, onclick, primary = false, attrs = {}) =>
     Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title), { onclick });
@@ -237,7 +254,7 @@ function providerSetup() {
     h('div.input-wrap', dmInput), h('p.hint', { id: 'f-default_model-hint', text: 'Used for steps that leave their model blank.' }));
   const specs = {
     github: ['Code · GitHub', [
-      h('p', 'Create a private GitHub App (webhooks off) installed on ' + repo + ' only. Enter its App ID and .pem key; leave the key blank to reuse a saved one.'),
+      h('p', 'Create a private GitHub App (webhooks off) and install it on the repositories this factory uses. Enter its App ID and .pem key; leave the key blank to reuse a saved one.'),
       actionBar(link('Create GitHub App', github), link('Manage apps', 'https://github.com/settings/apps'), copy('Copy repo', repo))
     ], [['app_id', 'App ID', '123456'], ['pem', 'Private key (.pem)', '', true]]],
     bitbucket: ['Code · Bitbucket', [
@@ -322,7 +339,7 @@ function providerSetup() {
       const card = h('div.provider-card', { 'data-provider-row': kind }, row);
       for (const name of options) {
         const state = stateOf(name), status = h('p.hint', { role: 'status' }), shared = name === 'github' && kind === 'tickets' && state.configured;
-        const intro = shared ? [h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Repository, or switch by connecting Linear or Jira and applying above.')]
+        const intro = shared ? [h('p', 'GitHub Issues uses the GitHub App under Code. Test here, set labels under Code, or switch by connecting Linear or Jira and applying above.')]
           : isSignin ? [...specs[name][1], actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', state.callback || ''))]
           : specs[name][1];
         const form = Object.assign(h('form.provider-form.field', ...intro), { onsubmit: (e) => e.preventDefault(), hidden: true });
@@ -388,6 +405,7 @@ function providerSetup() {
       };
       picker?.addEventListener('change', () => { open = null; sync(); });
       sync(); card.append(...Object.values(forms));
+      if (kind === 'code') card.append(reposBlock || (reposBlock = buildReposBlock()));
       return card;
     });
     rows.replaceChildren(...cards);
@@ -396,7 +414,8 @@ function providerSetup() {
     else if (data.tickets !== 'github' && data.tickets !== 'both' && !data[data.tickets]?.configured)
       notice.textContent = 'Set up the selected ticket source or switch tickets to GitHub Issues.';
   }
-  fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => { rows.textContent = 'Connections unavailable. Reload to retry.'; });
+  fetchJson('/api/providers').then(({ data }) => render(data)).catch(() => { rows.replaceChildren(
+    h('div.provider-card', { 'data-provider-row': 'code' }, reposBlock || (reposBlock = buildReposBlock())), h('p.hint', { text: 'Connections unavailable. Reload to retry.' })); });
   return root;
 }
 
@@ -448,10 +467,7 @@ function buildAdminView() {
   const set = S.settings, byName = Object.fromEntries(ADMIN_FIELDS.map((f) => [f.name, f]));
   const form = h('form', { id: 'settings-form', novalidate: true },
     h('p.form-summary', { id: 'form-summary', role: 'alert', hidden: true }),
-    ...ADMIN_SECS.map(([title, desc, names, showRepo]) => adminSection(title, desc, h('div.form-grid',
-      showRepo && fixedField('Repo', set.repo, { 'data-admin-repo': '' }, 'Set at install.'),
-      showRepo && h('div.field', h('span.col-label', 'Labels that start work'),
-        buildLabelPicker(), h('p.hint', 'Any selected label can start work, including on existing tickets.')),
+    ...ADMIN_SECS.map(([title, desc, names]) => adminSection(title, desc, h('div.form-grid',
       ...names.map((n) => adminField(byName[n], set[n]))), title === 'Limits' ? 'limits-sec' : '')),
     adminSection('Pull requests', 'One automatic repair per factory PR, within a new run’s limits.',
       h('div.form-grid',
@@ -471,66 +487,69 @@ function buildAdminView() {
   form.addEventListener('submit', onSaveSettings);
   form.addEventListener('input', () => { defaultModelDraft = false; });
   form.addEventListener('click', (e) => { if (e.target.closest('[data-add-person],[data-remove-person]')) defaultModelDraft = false; });
-  return h('div', form, buildWorkflowSection(set), buildReposSection(), buildTokensSection(), h('div.form-foot',
+  return h('div', form, buildWorkflowSection(set), buildTokensSection(), h('div.form-foot',
     h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
     h('a.btn', { href: '/', 'data-go': 'inbox' }, h('span', { text: 'Back to inbox' }))));
 }
-function buildReposSection() {
+function buildReposBlock() {
   const repo = fieldInput({ id: 'repo-name', name: 'repo', placeholder: 'owner/repo', 'data-repo-name': '' });
   const image = fieldInput({ id: 'repo-image', name: 'agent_image', placeholder: 'Inherit default AGENT_IMAGE', 'data-repo-image': '' });
   const labels = fieldInput({ id: 'repo-labels', name: 'labels', placeholder: 'Comma-separated labels', 'data-repo-labels': '' });
   const add = btn('button.btn.sm.primary', { 'data-repo-add': '' }, h('span', { text: 'Add repository' }));
-  const list = h('div.tokens-list', { 'data-repo-list': '' }, 'Loading repositories…');
+  const toggle = btn('button.btn.sm', { 'data-repo-toggle': '', 'aria-expanded': 'false' }, h('span', { text: '+ Add repository' }));
+  const form = h('div.repo-add-form', { hidden: true }, h('div.form-grid',
+    h('div.field', h('label', { for: 'repo-name', text: 'Repository' }), repo),
+    h('div.field', h('label', { for: 'repo-image', text: 'Worker image (optional)' }), image),
+    h('div.field', h('label', { for: 'repo-labels', text: 'Labels (optional)' }), labels)), h('div.provider-actions', add));
+  toggle.onclick = () => { form.hidden = !form.hidden; toggle.setAttribute('aria-expanded', String(!form.hidden)); };
+  const primaryName = String(S.settings?.repo || S.data?.repo || ''), primary = primaryName.toLowerCase();
+  const list = h('div.tokens-list', { 'data-repo-list': '' },
+    h('div.provider-row.token-row.repo-row.is-primary', { 'data-repo-row': primaryName },
+      h('strong.provider-name', h('span', { text: primaryName }), h('span.provider-tag', { text: 'Primary' })),
+      h('div.field.repo-labels', h('span.col-label', { text: 'Labels that start work' }), buildLabelPicker(),
+        h('p.hint', { text: 'Any selected label can start work, including on existing tickets.' }))),
+    h('div.repo-secondary', { 'data-repo-secondary': '' }, h('p.hint', { text: 'Loading repositories…' })));
+  const secondary = $('[data-repo-secondary]', list);
   const load = async () => {
     try {
       const { data } = await fetchJson('/api/repos');
-      const primaryName = String(data?.primary || '');
-      const primary = primaryName.toLowerCase();
-      const rows = data?.repos || [];
-      const all = primaryName && !rows.some((r) => String(r.repo || '').toLowerCase() === primary) ? [{ repo: primaryName }, ...rows] : rows;
-      list.replaceChildren(...(all.length ? all.map((r) => {
-        const isPrimary = String(r.repo || '').toLowerCase() === primary;
-        const meta = isPrimary ? 'Primary' : [r.agent_image || 'Default image', ...(r.labels || [])].join(' · ');
-        return h('div.provider-row.token-row.repo-row', { 'data-repo-row': r.repo },
-          h('strong.provider-name', h('span', { text: r.repo })), h('span', { text: meta }),
-          !isPrimary && btn('button.btn.sm.danger', { 'data-repo-remove': r.repo, 'aria-label': `Remove repository ${r.repo}` },
-            h('span', { text: 'Remove' })));
-      }) : [h('p.hint', { text: 'No repositories.' })]));
-    } catch { list.textContent = 'Repositories unavailable. Reload to retry.'; }
+      const rows = (data?.repos || []).filter((r) => String(r.repo || '').toLowerCase() !== primary);
+      secondary.replaceChildren(...(rows.length ? rows.map((r) => h('div.provider-row.token-row.repo-row', { 'data-repo-row': r.repo },
+        h('strong.provider-name', h('span', { text: r.repo })), h('span', { text: [r.agent_image || 'Default image', ...(r.labels || [])].join(' · ') }),
+        btn('button.btn.sm.danger', { 'data-repo-remove': r.repo, 'aria-label': `Remove repository ${r.repo}` }, h('span', { text: 'Remove' }))))
+        : [h('p.hint', { text: 'No secondary repositories.' })]));
+    } catch { secondary.textContent = 'Repositories unavailable. Reload to retry.'; }
   };
   add.onclick = async () => {
     const labelList = labels.value.split(',').map((v) => v.trim()).filter(Boolean);
-    const res = await runAndReload('/api/repos',
-      { repo: repo.value.trim(), agent_image: image.value.trim(), labels: JSON.stringify(labelList) }, 'POST',
-      'Repository saved.', 'Could not save repository.', load);
+    const res = await runAndReload('/api/repos', { repo: repo.value.trim(), agent_image: image.value.trim(), labels: JSON.stringify(labelList) },
+      'POST', 'Repository saved.', 'Could not save repository.', load);
     if (res?.ok) { repo.value = ''; image.value = ''; labels.value = ''; }
   };
   list.addEventListener('click', (e) => {
     const button = e.target.closest('[data-repo-remove]');
-    if (button) runAndReload('/api/repos/delete', { repo: button.dataset.repoRemove }, 'POST',
-      'Repository removed.', 'Could not remove repository.', load);
+    if (button) runAndReload('/api/repos/delete', { repo: button.dataset.repoRemove }, 'POST', 'Repository removed.', 'Could not remove repository.', load);
   });
-  const section = adminSection('Repositories', 'Register secondary repositories for this factory.',
-    [h('div.form-grid', h('div.field', h('label', { for: 'repo-name', text: 'Repository' }), repo),
-      h('div.field', h('label', { for: 'repo-image', text: 'Worker image (optional)' }), image),
-      h('div.field', h('label', { for: 'repo-labels', text: 'Labels (optional)' }), labels)),
-      h('div.provider-actions', add), list], 'repos-sec', { 'data-repos-section': '' });
   load();
-  return section;
+  return h('div.repos-block', { 'data-repos-block': '' }, list, h('div.provider-actions', toggle), form);
 }
 function buildTokensSection() {
   const name = fieldInput({ id: 'token-name', name: 'name', placeholder: 'ci-agent', autocomplete: 'off', 'data-token-name': '' });
   const role = h('select.in', { id: 'token-role', name: 'role', 'data-token-role': '' }, ...['viewer', 'member', 'admin', 'intake'].map((value) => h('option', { value, selected: value === 'member', text: value })));
   const create = btn('button.btn.sm.primary', { 'data-token-create': '' }, h('span', { text: 'Create token' }));
+  const toggle = btn('button.btn.sm', { 'data-token-toggle': '', 'aria-expanded': 'false' }, h('span', { text: '+ Create token' }));
   const secret = h('div.field.wide.token-reveal', { 'data-token-secret': '', hidden: true });
   const list = h('div.tokens-list', { 'data-token-list': '' }, 'Loading tokens…');
   const load = () => loadRows('/api/tokens', 'tokens', list, '', 'Tokens unavailable. Reload to retry.',
     (rows) => rows.map((t) => h('div.provider-row.token-row', { 'data-token-row': t.id },
       h('strong.provider-name', h('span', { text: t.name })), h('span.token-role', { text: t.role }),
       btn('button.btn.sm.danger', { 'data-token-revoke': t.id, 'aria-label': `Revoke token ${t.name}` }, h('span', { text: 'Revoke' })))));
+  const form = h('div.token-create', { hidden: true },
+    h('div.form-grid', h('div.field', h('label', { for: 'token-name', text: 'Token name' }), name),
+      h('div.field', h('label', { for: 'token-role', text: 'Role' }), role)), h('div.provider-actions', create), secret);
+  toggle.onclick = () => { form.hidden = !form.hidden; toggle.setAttribute('aria-expanded', String(!form.hidden)); };
   create.onclick = async () => {
-    const res = await runAndReload('/api/tokens', { name: name.value.trim(), role: role.value }, 'POST',
-      'Token created.', 'Could not create token.', load);
+    const res = await runAndReload('/api/tokens', { name: name.value.trim(), role: role.value }, 'POST', 'Token created.', 'Could not create token.', load);
     if (!res?.token) return;
     name.value = '';
     const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
@@ -541,12 +560,10 @@ function buildTokensSection() {
   };
   list.addEventListener('click', (e) => {
     const button = e.target.closest('[data-token-revoke]');
-    if (button) runAndReload('/api/tokens/revoke', { id: button.dataset.tokenRevoke }, 'POST',
-      'Token revoked.', 'Could not revoke token.', load);
+    if (button) runAndReload('/api/tokens/revoke', { id: button.dataset.tokenRevoke }, 'POST', 'Token revoked.', 'Could not revoke token.', load);
   });
   const section = adminSection('API tokens', 'Create an API token for scripts and the MCP endpoint. Copy it when shown; it is never shown again.',
-    [h('div.form-grid', h('div.field', h('label', { for: 'token-name', text: 'Token name' }), name), h('div.field', h('label', { for: 'token-role', text: 'Role' }), role)),
-      h('div.provider-actions', create), secret, list], 'tokens-sec', { 'data-tokens-section': '' });
+    [list, h('div.provider-actions', toggle), form], 'tokens-sec', { 'data-tokens-section': '' });
   load();
   return section;
 }
@@ -620,7 +637,7 @@ function serializeSettings(form) {
     people: people.map((p) => `${p.github}, ${p.chat}`).join('\n')
   });
   for (const f of ADMIN_FIELDS) params.set(f.name, val(f.name));
-  const box = $('.label-options', form);
+  const box = $('.label-options', form) || $('.label-options');
   if (box?.dataset.source && box.querySelector('input:checked[data-saved=false], input[data-saved=true]:not(:checked)')) {
     params.set('labels', JSON.stringify(fd.getAll('labels')));
     params.set('label_source', box.dataset.source);
