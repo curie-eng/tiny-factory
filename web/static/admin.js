@@ -6,12 +6,10 @@ import { renderInbox } from './inbox.js';
 
 const loadJson = async (url, key) => {
   try {
-    const { status, data } = await fetchJson(url);
-    return status === 401 || status === 304 ? false : !!(S[key] = data);
+    const { status, data } = await fetchJson(url); return status === 401 || status === 304 ? false : !!(S[key] = data);
   } catch { return false; }
 };
-export const loadSettings = () => loadJson('/api/settings', 'settings');
-export const loadConfig = () => loadJson('/api/config', 'config');
+export const loadSettings = () => loadJson('/api/settings', 'settings'); export const loadConfig = () => loadJson('/api/config', 'config');
 
 const AUTO_MERGE_OPTS = [['off', 'Off'], ['shadow', 'Shadow only'], ['low', 'Low impact'], ['low_medium', 'Low and medium']];
 const AUTO_MERGE_LABELS = Object.fromEntries(AUTO_MERGE_OPTS);
@@ -25,8 +23,7 @@ const adminHeader = (title, repo, note, actions = null, backFocus = null) =>
         h('span.sep', { text: '·' }), h('span', { text: note }))), actions));
 
 export function renderConfig() {
-  const cfg = S.config, old = $('#view');
-  if (!old?.parentNode) return;
+  const cfg = S.config, old = $('#view'); if (!old?.parentNode) return;
   const grid = (pairs) => h('div.form-grid', pairs.map(([l, v, a]) => fixedField(l, v, a)));
   const view = cfg ? h('div.view.admin-view.config-view', { id: 'view', 'data-config-view': '' },
     adminHeader('Config', S.data?.repo || cfg.repo, 'Read-only view'),
@@ -45,8 +42,7 @@ export function renderConfig() {
         ['Resolve merge conflicts', onOff(cfg.repair_conflicts)]])),
       adminSection('Workflow', 'Steps loaded from tiny-factory.yaml in the repository.', wfBody(cfg), 'wf-sec')))
     : errorView('Config', 'Loading configuration…', 'Fetching read-only factory settings.', 'reload');
-  old.replaceWith(view);
-  $('.main-pane')?.classList.add('is-admin'); $('#app')?.classList.add('view-admin'); updateDocTitle();
+  old.replaceWith(view); $('.main-pane')?.classList.add('is-admin'); $('#app')?.classList.add('view-admin'); updateDocTitle();
 }
 
 function wfBody(set) {
@@ -85,33 +81,27 @@ const adminSection = (title, desc, body, cls = '', attrs = {}, extra = null) =>
 const copyText = (value) => navigator.clipboard.writeText(value)
   .then(() => showToast('Copied.'), () => window.prompt('Copy this value', value));
 async function runAndReload(url, params, method, okMsg, errMsg, reload) {
-  const res = await postAction(url, new URLSearchParams(params), method);
-  if (!res?.ok) return showToast(res?.error || errMsg, 'error');
-  showToast(okMsg);
-  await reload();
+  const res = await postAction(url, new URLSearchParams(params), method); if (!res?.ok) return showToast(res?.error || errMsg, 'error');
+  showToast(okMsg); await reload();
   return res;
 }
 async function loadRows(url, key, listEl, emptyMsg, errMsg, renderRow) {
   try {
-    const rows = (await fetchJson(url)).data?.[key] || [];
-    const nodes = renderRow(rows);
+    const rows = (await fetchJson(url)).data?.[key] || []; const nodes = renderRow(rows);
     listEl.replaceChildren(...(nodes.length ? nodes : emptyMsg ? [h('p.hint', { text: emptyMsg })] : []));
   } catch { listEl.textContent = errMsg; }
 }
-export let labelPickerApi = null;
-let defaultModelDraft = false;
+export let labelPickerApi = null; let defaultModelDraft = false;
 
 function buildLabelPicker() {
   const box = h('div.label-options', { role: 'group', 'aria-label': 'Labels that start work' });
   const empty = h('p.label-picker-empty', { role: 'status', hidden: true });
-  const value = h('span.label-picker-value', { text: 'Loading labels…' });
-  const more = h('span.label-picker-more', { hidden: true });
+  const value = h('span.label-picker-value', { text: 'Loading labels…' }); const more = h('span.label-picker-more', { hidden: true });
   const toggle = h('summary.in.label-picker-toggle', h('span.sr-only', { text: 'Labels that start work' }), value, more, icon('chevronRight', 12));
   const panel = h('div.label-picker-panel', box, empty);
   const picker = h('details.label-picker', { 'data-label-picker': '', 'data-state': 'loading' }, toggle, panel);
   const sync = () => {
-    const state = picker.dataset.state || 'loading';
-    empty.hidden = state !== 'empty' && state !== 'error';
+    const state = picker.dataset.state || 'loading'; empty.hidden = state !== 'empty' && state !== 'error';
     empty.textContent = { error: 'Labels unavailable. Reload to retry.', empty: 'No labels available.' }[state] || '';
     const selected = state === 'ready' ? $$('input[name="labels"]:checked', box).map((el) => el.value) : [];
     const label = { loading: 'Loading labels…', empty: 'No labels available', error: 'Labels unavailable' }[state];
@@ -121,11 +111,9 @@ function buildLabelPicker() {
   };
   const refresh = async () => {
     const oldSource = box.dataset.source, prior = new Map($$('input[name="labels"]', box).map((el) => [el.value, [el.checked, el.dataset.saved === 'true']]));
-    delete box.dataset.source; picker.open = false; picker.dataset.state = 'loading';
-    box.replaceChildren(); sync();
+    delete box.dataset.source; picker.open = false; picker.dataset.state = 'loading'; box.replaceChildren(); sync();
     try {
-      const { data } = await fetchJson('/api/labels');
-      if (!data?.labels) throw Error();
+      const { data } = await fetchJson('/api/labels'); if (!data?.labels) throw Error();
       box.dataset.source = data.source;
       box.replaceChildren(...data.labels.map((name) => {
         const saved = data.selected.includes(name), keep = oldSource === data.source && prior.get(name);
@@ -141,8 +129,7 @@ function buildLabelPicker() {
     if (!e.target.matches('input[name="labels"]')) return; sync(); defaultModelDraft = false;
     const form = $('#settings-form'); if (form) clearSettingsErrors(form); setAdminDirty(true);
   });
-  labelPickerApi = { reload: refresh }; refresh();
-  return picker;
+  labelPickerApi = { reload: refresh }; refresh(); return picker;
 }
 const refreshStartLabels = () => labelPickerApi?.reload?.();
 
@@ -167,8 +154,7 @@ export const personRow = (p, i) => h('div.person',
   btn('button.icon-btn.danger', { 'data-remove-person': '', 'aria-label': `Remove person ${i + 1}` }, icon('x')));
 
 function workflowEditUrl(set) {
-  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, '');
-  if (!repo) return '';
+  const repo = String(set.repo || S.data?.repo || '').replace(/^\/+|\/+$/g, ''); if (!repo) return '';
   const path = repo.split('/').map(encodeURIComponent).join('/');
   const branch = encodeURIComponent(String(set.base_branch || baseBranch() || 'main').trim() || 'main');
   return S.data?.code === 'bitbucket' ? `https://bitbucket.org/${path}/src/${branch}/tiny-factory.yaml?mode=edit`
@@ -181,46 +167,80 @@ function buildWorkflowSection(set) {
     ...wfBody(set)], 'wf-sec', {},
     editUrl && extLink(editUrl, 'a.btn.sm.wf-edit-btn', icon('external', 14), h('span', { text: `Edit on ${codeName}` })));
   const lessonList = h('div.lessons-list', { 'data-lesson-list': '' }, 'Loading lessons…');
-  const loadLessons = () => loadRows('/api/lessons', 'lessons', lessonList, 'No pending lessons.',
-    'Lessons unavailable. Reload to retry.', (rows) => rows.filter((x) => x.status === 'pending' || x.status === 'promoted').map((l) =>
-      l.status === 'promoted' ? h('div.lesson-row', { 'data-lesson-row': l.id }, h('p.lesson-text', { text: l.text }),
+  const labelSelect = h('select.in', { 'data-lesson-label': '', 'aria-label': 'Label' });
+  const labelStatus = h('p.hint', { role: 'status', 'data-lesson-label-status': '', hidden: true });
+  const promoteSelected = btn('button.btn.sm.primary', { 'data-lesson-promote-selected': '' }, h('span', { text: 'Promote selected' }));
+  promoteSelected.disabled = true; let lessons = [], repoRows = null;
+  const primaryRepo = String(S.settings?.repo || S.data?.repo || '');
+  const configuredLabels = () => (Array.isArray(S.settings?.labels) ? S.settings.labels : []);
+  const labelsFor = (repo) => {
+    if (!repo || repo.toLowerCase() === primaryRepo.toLowerCase()) return configuredLabels();
+    const row = repoRows?.find((r) => String(r.repo || '').toLowerCase() === repo.toLowerCase());
+    return row && Array.isArray(row.labels) && row.labels.length ? row.labels : row ? configuredLabels() : [];
+  };
+  const syncSelection = () => {
+    const selected = $$('[data-lesson-select]:checked', lessonList).map((el) => lessons.find((l) => l.id === Number(el.dataset.lessonSelect))).filter(Boolean);
+    promoteSelected.disabled = !selected.length; const labels = labelsFor(selected[0]?.repo || primaryRepo), prev = labelSelect.value;
+    labelSelect.replaceChildren(...labels.map((name) => h('option', { value: name, text: name })));
+    labelSelect.value = labels.includes(prev) ? prev : (labels.find((x) => String(x).toLowerCase() !== 'bug') || labels[0] || '');
+    labelSelect.hidden = !labels.length;
+  };
+  const renderLessons = (rows) => {
+    lessons = rows.filter((x) => x.status === 'pending' || x.status === 'promoted');
+    return lessons.map((l) => {
+      if (l.status === 'promoted') return h('div.lesson-row', { 'data-lesson-row': l.id }, h('p.lesson-text', { text: l.text }),
         l.issue_url && extLink(l.issue_url, 'a.text-link', { 'data-lesson-issue': l.id },
-          h('span', { text: 'Issue' + (l.issue_number ? ' #' + l.issue_number : '') }), icon('external', 12)))
-      : h('div.lesson-row', { 'data-lesson-row': l.id, 'data-text': l.text || '', 'data-step': l.target_step || '' },
-        h('div.lesson-view', h('p.lesson-text', { text: l.text }),
-          (l.ticket || l.source) && h('p.lesson-meta', { text: [l.ticket && 'Ticket #' + l.ticket, l.source].filter(Boolean).join(' · ') }),
-          h('div.provider-actions', btn('button.btn.sm', { 'data-lesson-edit': l.id }, h('span', { text: 'Edit' })),
-            btn('button.btn.sm.primary', { 'data-lesson-promote': l.id }, h('span', { text: 'Promote' })),
-            btn('button.btn.sm.quiet', { 'data-lesson-dismiss': l.id }, h('span', { text: 'Dismiss' })))),
-        h('div.lesson-edit', { hidden: true },
-          h('div.field', h('label', { for: 'lesson-text-' + l.id, text: 'Lesson text' }),
-            h('textarea.in', { id: 'lesson-text-' + l.id, rows: '3', 'aria-label': 'Lesson text', 'data-lesson-text': l.id }, l.text || '')),
-          h('div.field', h('label', { for: 'lesson-step-' + l.id, text: 'Target step' }),
-            fieldInput({ id: 'lesson-step-' + l.id, value: l.target_step || '', placeholder: 'Target step (optional)', 'aria-label': 'Target step', 'data-lesson-step': l.id })),
-          h('div.provider-actions', btn('button.btn.sm.primary', { 'data-lesson-save': l.id }, h('span', { text: 'Save' })),
-            btn('button.btn.sm', { 'data-lesson-cancel': l.id }, h('span', { text: 'Cancel' })))))));
+          h('span', { text: 'Issue' + (l.issue_number ? ' #' + l.issue_number : '') }), icon('external', 12)));
+      const meta = [l.ticket && 'Ticket #' + l.ticket, l.source].filter(Boolean).join(' · ');
+      const count = l.count > 1 && h('span.lesson-count', { text: (meta ? ' · ' : '') + '×' + l.count });
+      const edit = h('div.lesson-edit', { hidden: true },
+        h('div.field', h('label', { for: 'lesson-text-' + l.id, text: 'Lesson text' }),
+          h('textarea.in', { id: 'lesson-text-' + l.id, rows: '3', 'aria-label': 'Lesson text', 'data-lesson-text': l.id }, l.text || '')),
+        h('div.field', h('label', { for: 'lesson-step-' + l.id, text: 'Target step' }),
+          fieldInput({ id: 'lesson-step-' + l.id, value: l.target_step || '', placeholder: 'Target step (optional)', 'aria-label': 'Target step', 'data-lesson-step': l.id })),
+        h('div.provider-actions', btn('button.btn.sm.primary', { 'data-lesson-save': l.id }, h('span', { text: 'Save' })),
+          btn('button.btn.sm', { 'data-lesson-cancel': l.id }, h('span', { text: 'Cancel' }))));
+      const view = h('div.lesson-view', h('p.lesson-text', { text: l.text }), (meta || count) && h('p.lesson-meta', meta && h('span', { text: meta }), count),
+        h('div.provider-actions', h('label.wf-check', h('input', { type: 'checkbox', 'data-lesson-select': l.id, 'aria-label': 'Select lesson' }), h('span', { text: 'Select' })),
+          btn('button.btn.sm', { 'data-lesson-edit': l.id }, h('span', { text: 'Edit' })), btn('button.btn.sm.primary', { 'data-lesson-promote': l.id }, h('span', { text: 'Promote' })),
+          btn('button.btn.sm.quiet', { 'data-lesson-dismiss': l.id }, h('span', { text: 'Dismiss' }))));
+      return h('div.lesson-row', { 'data-lesson-row': l.id, 'data-text': l.text || '', 'data-step': l.target_step || '' }, view, edit);
+    });
+  };
+  const loadLessons = async () => {
+    try { const { data } = await fetchJson('/api/repos'); repoRows = Array.isArray(data?.repos) ? data.repos : null; }
+    catch { repoRows = null; }
+    labelStatus.textContent = repoRows ? '' : 'Could not load repository labels. Promotions will use the repository default label.';
+    labelStatus.hidden = Boolean(repoRows);
+    await loadRows('/api/lessons', 'lessons', lessonList, 'No pending lessons.', 'Lessons unavailable. Reload to retry.', renderLessons);
+    syncSelection();
+  };
   lessonList.addEventListener('click', (e) => {
     const el = e.target.closest('[data-lesson-edit],[data-lesson-save],[data-lesson-cancel],[data-lesson-promote],[data-lesson-dismiss]');
-    if (!el) return;
-    const row = el.closest('[data-lesson-row]');
+    if (!el) return; const row = el.closest('[data-lesson-row]'), edit = !!el.dataset.lessonEdit, cancel = !!el.dataset.lessonCancel;
     const id = Number(el.dataset.lessonEdit || el.dataset.lessonSave || el.dataset.lessonCancel || el.dataset.lessonPromote || el.dataset.lessonDismiss);
-    const edit = !!el.dataset.lessonEdit, cancel = !!el.dataset.lessonCancel;
     if (edit || cancel) {
       row.classList.toggle('is-editing', edit); $('.lesson-edit', row).hidden = !edit;
-      for (const b of $$('[data-lesson-promote],[data-lesson-dismiss]', row)) b.disabled = edit;
+      for (const b of $$('[data-lesson-promote],[data-lesson-dismiss],[data-lesson-select]', row)) b.disabled = edit;
       if (edit) $('[data-lesson-text]', row).focus(); else { $('[data-lesson-text]', row).value = row.dataset.text || ''; $('[data-lesson-step]', row).value = row.dataset.step || ''; }
       return;
     }
     if (row.classList.contains('is-editing') && !el.dataset.lessonSave) return;
     const promote = !!el.dataset.lessonPromote, dismiss = !!el.dataset.lessonDismiss;
-    const params = el.dataset.lessonSave ? { text: $('[data-lesson-text]', row).value, target_step: $('[data-lesson-step]', row).value }
-      : dismiss ? { status: 'dismissed' } : {};
+    const params = el.dataset.lessonSave ? { text: $('[data-lesson-text]', row).value, target_step: $('[data-lesson-step]', row).value } : dismiss ? { status: 'dismissed' } : {};
     runAndReload('/api/lessons/' + id + (promote ? '/promote' : ''), params, promote ? 'POST' : 'PATCH',
       promote ? 'Lesson promoted.' : dismiss ? 'Lesson dismissed.' : 'Lesson saved.', 'Could not update lesson.', loadLessons);
   });
+  lessonList.addEventListener('change', (e) => { if (e.target.matches('[data-lesson-select]')) syncSelection(); });
+  promoteSelected.onclick = () => {
+    const ids = $$('[data-lesson-select]:checked', lessonList).map((el) => Number(el.dataset.lessonSelect)); if (!ids.length) return;
+    const params = { ids: ids.join(',') }; if (labelSelect.value) params.label = labelSelect.value;
+    runAndReload('/api/lessons/promote', params, 'POST', 'Lessons promoted.', 'Could not promote lessons.', loadLessons);
+  };
   loadLessons();
   section.append(h('div.lessons-sec', { 'data-lessons': '' }, h('h3.sec-label', { text: 'Workflow lessons' }),
-    h('p.hint', { text: 'Promote opens a labeled issue to update tiny-factory.yaml, which starts a run.' }), lessonList));
+    h('p.hint', { text: 'Promote opens a labeled issue to update tiny-factory.yaml, which starts a run.' }),
+    h('div.provider-actions', labelSelect, promoteSelected), labelStatus, lessonList));
   return section;
 }
 
@@ -238,14 +258,12 @@ function providerSetup() {
     contents: 'write', issues: 'write', pull_requests: 'write', actions: 'write', checks: 'read'
   });
   const root = h('section.form-sec.providers', adminSecHead('Connections', 'Changes here save separately.'));
-  const rows = h('div', 'Loading connections…'), notice = h('p.hint', { role: 'status' });
-  let reposBlock = null;
+  const rows = h('div', 'Loading connections…'), notice = h('p.hint', { role: 'status' }); let reposBlock = null;
   root.append(rows, notice);
   const button = (title, onclick, primary = false, attrs = {}) =>
     Object.assign(btn('button.btn.sm' + (primary ? '.primary' : ''), attrs, title), { onclick });
   const link = (title, url) => extLink(url, 'a.btn.sm', title, icon('external'));
-  const copy = (title, value) => button(title, () => copyText(value));
-  const actionBar = (...kids) => h('div.provider-actions', ...kids);
+  const copy = (title, value) => button(title, () => copyText(value)); const actionBar = (...kids) => h('div.provider-actions', ...kids);
   const providerTag = (tag) => h('span.provider-tag' + (tag === 'Required' ? '.is-required' : ''), { text: tag });
   const dmInput = fieldInput({ id: 'f-default_model', name: 'default_model', form: 'settings-form',
     value: S.settings.default_model ?? '', placeholder: 'provider/model', 'aria-describedby': 'f-default_model-hint' });
@@ -284,8 +302,7 @@ function providerSetup() {
     ['tickets', 'Tickets', ['github', 'linear', 'jira'], 'Ticket source'],
     ['code', 'Code', ['github', 'bitbucket'], 'Code provider'], ['model', 'Model', ['model'], 'Model provider'],
     ['chat', 'Chat', ['slack'], 'Chat provider'], ['signin', 'GitHub sign-in', ['signin'], '']
-  ];
-  const pName = (name) => specs[name][0].split(' · ').pop();
+  ]; const pName = (name) => specs[name][0].split(' · ').pop();
   const labelOf = (kind, name) => (kind === 'tickets' && name === 'github' ? 'GitHub Issues' : pName(name));
   function render(data, picked = {}) {
     const stateOf = (name) => data[name] || { configured: false, mounted: false, fields: {} };
@@ -293,8 +310,7 @@ function providerSetup() {
       const msg = provider === 'signin' && action === 'disable'
         ? 'Disable GitHub sign-in? Existing GitHub sessions will be signed out; local accounts remain.'
         : action === 'disconnect' ? 'Disconnect ' + specs[provider][0] + '? This stops access here and clears saved credentials. Revoke tokens at the provider separately.' : '';
-      if (msg && !confirm(msg)) return;
-      const controls = $$('button', rows);
+      if (msg && !confirm(msg)) return; const controls = $$('button', rows);
       const selection = $('select[aria-label="Ticket source"]', rows)?.value, codeSel = $('select[aria-label="Code provider"]', rows)?.value;
       controls.forEach((b) => { b.disabled = true; });
       status.textContent = { disconnect: 'Disconnecting…', disable: 'Disabling…' }[action]
@@ -302,8 +318,7 @@ function providerSetup() {
       try {
         const version = provider === 'signin' ? data.signin.version : data.version;
         const res = await fetch('/api/providers', { method: 'POST', body: new URLSearchParams({ ...fields, provider, action, version, csrf: S.data.csrf }) });
-        const next = await res.json();
-        if (!res.ok) return void (status.textContent = next.error || 'Check your settings.');
+        const next = await res.json(); if (!res.ok) return void (status.textContent = next.error || 'Check your settings.');
         if (action === 'test') return void (status.textContent = 'Access verified. Nothing saved.');
         render(next, { tickets: selection, code: codeSel });
         if (provider === 'signin') {
@@ -331,8 +346,7 @@ function providerSetup() {
         h('option', { value: name, selected: name === initial, text: labelOf(kind, name) })));
       if (kind === 'tickets' && data.tickets === 'both') picker.prepend(h('option', { selected: true, disabled: true }, 'Both (deployment)'));
       const headIcon = h('strong.provider-name', brandIcon(isSignin ? 'github' : initial), h('span', { text: label }), providerTag(tag));
-      const rowStatus = h('span', { 'data-provider-status': '' }), forms = {};
-      let open = null, apply = null;
+      const rowStatus = h('span', { 'data-provider-status': '' }), forms = {}; let open = null, apply = null;
       const current = () => (picker ? picker.value : options[0]);
       const toggle = button('Configure', () => { open = open === current() ? null : current(); sync(); }, false, { 'aria-expanded': 'false' });
       const row = h('div.provider-row', headIcon, picker || h('span', { text: 'OAuth login' }), rowStatus, toggle);
@@ -343,8 +357,7 @@ function providerSetup() {
           : isSignin ? [...specs[name][1], actionBar(link('GitHub OAuth settings', 'https://github.com/settings/developers'), copy('Copy callback', state.callback || ''))]
           : specs[name][1];
         const form = Object.assign(h('form.provider-form.field', ...intro), { onsubmit: (e) => e.preventDefault(), hidden: true });
-        const inputs = {};
-        let pem = '';
+        const inputs = {}; let pem = '';
         if (!shared) for (const [key, fieldLabel, placeholder, secret, ro] of specs[name][2]) {
           if (key === 'pem') {
             const file = h('input.in', { type: 'file', accept: '.pem', 'aria-label': fieldLabel });
@@ -353,8 +366,7 @@ function providerSetup() {
               try { if (file.files[0]) { pem = await file.files[0].text(); status.textContent = 'Key loaded. Test connection before saving.'; } }
               catch { status.textContent = 'Could not read the key file.'; }
             };
-            form.append(h('label', fieldLabel, file));
-            continue;
+            form.append(h('label', fieldLabel, file)); continue;
           }
           const input = key === 'users'
             ? h('textarea.in', { rows: '3', placeholder: 'member_id=github_login', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none',
@@ -369,8 +381,7 @@ function providerSetup() {
         if (name === 'model') form.append(defaultModel);
         const send = (action) => {
           const fields = Object.fromEntries(Object.entries(inputs).map(([k, input]) => [k, input.value]));
-          if (name === 'github') fields.pem = pem;
-          if (name === 'model') fields.model = dmInput.value.trim();
+          if (name === 'github') fields.pem = pem; if (name === 'model') fields.model = dmInput.value.trim();
           if (inputs.users) {
             const pairs = inputs.users.value.split('\n').map((line) => line.trim()).filter(Boolean)
               .map((line) => line.split('=').map((part) => part.trim()));
@@ -384,8 +395,7 @@ function providerSetup() {
         const actions = name === 'model' || isSignin ? [] : [button('Test connection', () => send('test'))];
         if (!shared) actions.push(button(name === 'model' || isSignin ? 'Save' : state.configured ? 'Save changes' : 'Connect', () => send(isSignin ? 'save' : 'connect'), true));
         if (state.configured && !shared && name !== 'model') actions.push(button(isSignin ? 'Disable' : 'Disconnect', () => submit(name, isSignin ? 'disable' : 'disconnect', {}, status)));
-        form.append(actionBar(...actions), status);
-        forms[name] = form;
+        form.append(actionBar(...actions), status); forms[name] = form;
       }
       if (kind === 'tickets' || kind === 'code') row.append(apply = button('Apply', () => submit(kind, 'select', { choice: picker.value }, notice)));
       const sync = () => {
@@ -403,13 +413,10 @@ function providerSetup() {
           apply.textContent = `Use ${labelOf(kind, choice)} for ${kind}`;
         }
       };
-      picker?.addEventListener('change', () => { open = null; sync(); });
-      sync(); card.append(...Object.values(forms));
-      if (kind === 'code') card.append(reposBlock || (reposBlock = buildReposBlock()));
-      return card;
+      picker?.addEventListener('change', () => { open = null; sync(); }); sync(); card.append(...Object.values(forms));
+      if (kind === 'code') card.append(reposBlock || (reposBlock = buildReposBlock())); return card;
     });
-    rows.replaceChildren(...cards);
-    const code = data.code || 'github';
+    rows.replaceChildren(...cards); const code = data.code || 'github';
     if (!data[code]?.configured) notice.textContent = 'Set up a code host before starting work.';
     else if (data.tickets !== 'github' && data.tickets !== 'both' && !data[data.tickets]?.configured)
       notice.textContent = 'Set up the selected ticket source or switch tickets to GitHub Issues.';
@@ -420,8 +427,7 @@ function providerSetup() {
 }
 
 function analyticsMetrics() {
-  const ns = S.data?.north_star || {};
-  const pct = (v) => ((Number(v) || 0) * 100).toFixed(1) + '%';
+  const ns = S.data?.north_star || {}; const pct = (v) => ((Number(v) || 0) * 100).toFixed(1) + '%';
   return { decisions_per_merged_pr: (Number(ns.decisions_per_merged_pr) || 0).toFixed(1), stopped_declined: String(ns.stopped_declined ?? 0),
     shadow_agreement_streak: String(ns.shadow_agreement_streak ?? 0), circuit_breaker: ns.circuit_breaker || 'clear',
     first_try_ci_pass_rate: pct(ns.first_try_ci_pass_rate), auto_repair_count: String(ns.auto_repair_count ?? 0),
@@ -446,17 +452,13 @@ function buildAnalyticsSection() {
 }
 
 export function selectAdminTab(name, focus) {
-  if (!['settings', 'analytics'].includes(name)) return;
-  if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
-  S.adminTab = name;
-  syncTabSet($$('[data-admin-tab]'), $$('[data-admin-panel]'), name, ADMIN_TABS, focus);
+  if (!['settings', 'analytics'].includes(name)) return; if (name !== S.adminTab) $('.admin-wrap').scrollTop = 0;
+  S.adminTab = name; syncTabSet($$('[data-admin-tab]'), $$('[data-admin-panel]'), name, ADMIN_TABS, focus);
   if (name === 'analytics') updateAnalytics();
 }
 export function updateAnalytics() {
-  const panel = $('[data-analytics-panel]');
-  if (!panel || S.adminTab !== 'analytics') return;
-  const m = analyticsMetrics();
-  for (const el of $$('[data-metric]', panel)) el.textContent = m[el.dataset.metric];
+  const panel = $('[data-analytics-panel]'); if (!panel || S.adminTab !== 'analytics') return;
+  const m = analyticsMetrics(); for (const el of $$('[data-metric]', panel)) el.textContent = m[el.dataset.metric];
 }
 const rules = [
   ['auto_ci', 'Request CI on publication', 'Leave off if CI can access secrets. Workflow changes skip CI.'],
@@ -484,8 +486,7 @@ function buildAdminView() {
       h('div.people-foot', btn('button.btn.sm', { 'data-add-person': '' }, icon('plus'), h('span', { text: 'Add person' })),
         h('span.hint', { text: 'One GitHub login per person.' })),
       h('p.field-error', { id: 'err-people', 'data-err': 'people', hidden: true })]));
-  form.addEventListener('submit', onSaveSettings);
-  form.addEventListener('input', () => { defaultModelDraft = false; });
+  form.addEventListener('submit', onSaveSettings); form.addEventListener('input', () => { defaultModelDraft = false; });
   form.addEventListener('click', (e) => { if (e.target.closest('[data-add-person],[data-remove-person]')) defaultModelDraft = false; });
   return h('div', form, buildWorkflowSection(set), buildTokensSection(), h('div.form-foot',
     h('span.save-state', { text: 'No unsaved changes' }), h('span.spacer'),
@@ -530,8 +531,7 @@ function buildReposBlock() {
     const button = e.target.closest('[data-repo-remove]');
     if (button) runAndReload('/api/repos/delete', { repo: button.dataset.repoRemove }, 'POST', 'Repository removed.', 'Could not remove repository.', load);
   });
-  load();
-  return h('div.repos-block', { 'data-repos-block': '' }, list, h('div.provider-actions', toggle), form);
+  load(); return h('div.repos-block', { 'data-repos-block': '' }, list, h('div.provider-actions', toggle), form);
 }
 function buildTokensSection() {
   const name = fieldInput({ id: 'token-name', name: 'name', placeholder: 'ci-agent', autocomplete: 'off', 'data-token-name': '' });
@@ -550,10 +550,8 @@ function buildTokensSection() {
   toggle.onclick = () => { form.hidden = !form.hidden; toggle.setAttribute('aria-expanded', String(!form.hidden)); };
   create.onclick = async () => {
     const res = await runAndReload('/api/tokens', { name: name.value.trim(), role: role.value }, 'POST', 'Token created.', 'Could not create token.', load);
-    if (!res?.token) return;
-    name.value = '';
-    const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' }));
-    copy.onclick = () => copyText(res.token);
+    if (!res?.token) return; name.value = '';
+    const copy = btn('button.btn.sm', { 'data-token-copy': '' }, h('span', { text: 'Copy' })); copy.onclick = () => copyText(res.token);
     secret.replaceChildren(h('label', { for: 'new-token', text: 'New token (shown once)' }), h('div.provider-actions.token-reveal-row',
       fieldInput({ id: 'new-token', value: res.token, readOnly: true, 'aria-label': 'New API token' }), copy));
     secret.hidden = false;
@@ -564,18 +562,13 @@ function buildTokensSection() {
   });
   const section = adminSection('API tokens', 'Create an API token for scripts and the MCP endpoint. Copy it when shown; it is never shown again.',
     [list, h('div.provider-actions', toggle), form], 'tokens-sec', { 'data-tokens-section': '' });
-  load();
-  return section;
+  load(); return section;
 }
 export function renderAdmin() {
-  S.route = 'admin';
-  syncLive();
-  updateChrome();
-  updateNav();
-  renderInbox({ preserve: true });
-  $('.main-pane')?.classList.add('is-admin');
-  $('#app')?.classList.remove('detail-open');
-  $('#app')?.classList.add('view-admin');
+  S.route = 'admin'; syncLive();
+  updateChrome(); updateNav();
+  renderInbox({ preserve: true }); $('.main-pane')?.classList.add('is-admin');
+  $('#app')?.classList.remove('detail-open'); $('#app')?.classList.add('view-admin');
   const tabDefs = [['settings', 'Settings'], ['analytics', 'Analytics']];
   const panel = (key, ...body) => tabPanel(key, S.adminTab, ADMIN_TABS, 'admin-panel', body);
   const view = S.settings ? h('div.view.admin-view', { id: 'view' },
@@ -591,25 +584,18 @@ export function renderAdmin() {
     h('div.admin-wrap', panel('settings', providerSetup(), buildAdminView()),
       panel('analytics', buildAnalyticsSection())))
     : errorView('Settings', 'Could not load settings.', 'The server did not answer. Nothing here has been changed.', 'reload-settings');
-  const old = $('#view');
-  const scroll = $('.admin-wrap', old)?.scrollTop || 0;
-  if (old?.parentNode) old.replaceWith(view);
-  if (scroll && S.settings) $('.admin-wrap', view).scrollTop = scroll;
+  const old = $('#view'); const scroll = $('.admin-wrap', old)?.scrollTop || 0;
+  if (old?.parentNode) old.replaceWith(view); if (scroll && S.settings) $('.admin-wrap', view).scrollTop = scroll;
   if (S.settings) { setAdminDirty(false); refreshStartLabels(); }
-  updateDocTitle();
-  updateChrome();
+  updateDocTitle(); updateChrome();
 }
 
 export function setAdminDirty(dirty, text) {
-  if (dirty && S.route !== 'admin') return;
-  if (!dirty) defaultModelDraft = false;
-  S.adminDirty = dirty;
-  if (!dirty) hideDiscardBar();
-  const el = $('.save-state');
-  const save = $('.admin-save');
+  if (dirty && S.route !== 'admin') return; if (!dirty) defaultModelDraft = false;
+  S.adminDirty = dirty; if (!dirty) hideDiscardBar();
+  const el = $('.save-state'); const save = $('.admin-save');
   if (el) {
-    el.textContent = dirty ? 'Unsaved changes' : (text || 'No unsaved changes');
-    el.classList.toggle('is-dirty', dirty);
+    el.textContent = dirty ? 'Unsaved changes' : (text || 'No unsaved changes'); el.classList.toggle('is-dirty', dirty);
   }
   if (save) save.hidden = !dirty;
 }
@@ -620,8 +606,7 @@ export function clearSettingsErrors(form, field = null) {
   if (!targets) return;
   for (const el of targets) {
     if (el.classList.contains('field-error')) { setFieldError(el); continue; }
-    el.removeAttribute('aria-invalid');
-    const name = el.name || (el.dataset.person ? 'people' : null);
+    el.removeAttribute('aria-invalid'); const name = el.name || (el.dataset.person ? 'people' : null);
     setFieldError(name && $(`[data-err="${name}"]`, form));
   }
   setFieldError($('#form-summary', form));
@@ -636,32 +621,23 @@ function serializeSettings(form) {
     csrf: S.data?.csrf || '', repo: set.repo || '', channel: form.elements.channel ? val('channel') : (set.channel || ''),
     people: people.map((p) => `${p.github}, ${p.chat}`).join('\n')
   });
-  for (const f of ADMIN_FIELDS) params.set(f.name, val(f.name));
-  const box = $('.label-options', form) || $('.label-options');
+  for (const f of ADMIN_FIELDS) params.set(f.name, val(f.name)); const box = $('.label-options', form) || $('.label-options');
   if (box?.dataset.source && box.querySelector('input:checked[data-saved=false], input[data-saved=true]:not(:checked)')) {
-    params.set('labels', JSON.stringify(fd.getAll('labels')));
-    params.set('label_source', box.dataset.source);
+    params.set('labels', JSON.stringify(fd.getAll('labels'))); params.set('label_source', box.dataset.source);
   }
   for (const [key] of rules) if (key in set) params.set(key, String(fd.has(key)));
   if (form.elements.auto_merge_level) params.set('auto_merge_level', val('auto_merge_level'));
   params.set('workflow_revision', set.workflow_revision);
-  params.set('default_model', $('#f-default_model')?.value ?? set.default_model ?? '');
-  return params;
+  params.set('default_model', $('#f-default_model')?.value ?? set.default_model ?? ''); return params;
 }
 
 async function onSaveSettings(e) {
-  e.preventDefault();
-  const form = e.currentTarget;
-  if (S.saving) return;
-  clearSettingsErrors(form);
-  S.saving = true;
-  const saveBtn = $('[data-focus="save-btn"]'), label = saveBtn && $('.js-save-label', saveBtn);
-  if (saveBtn) saveBtn.disabled = true;
-  if (label) label.textContent = 'Saving…';
-  const res = await postAction('/api/settings', serializeSettings(form));
-  S.saving = false;
-  if (saveBtn) saveBtn.disabled = false;
-  if (label) label.textContent = 'Save changes';
+  e.preventDefault(); const form = e.currentTarget;
+  if (S.saving) return; clearSettingsErrors(form);
+  S.saving = true; const saveBtn = $('[data-focus="save-btn"]'), label = saveBtn && $('.js-save-label', saveBtn);
+  if (saveBtn) saveBtn.disabled = true; if (label) label.textContent = 'Saving…';
+  const res = await postAction('/api/settings', serializeSettings(form)); S.saving = false;
+  if (saveBtn) saveBtn.disabled = false; if (label) label.textContent = 'Save changes';
   if (res?.ok) {
     await loadSettings(); renderAdmin(); setAdminDirty(false, 'Saved · ' + fmtTime(Date.now() / 1000));
     setSr('Settings saved.'); return showToast('Settings saved.');
@@ -671,8 +647,7 @@ async function onSaveSettings(e) {
     setFieldError($(`[data-err="${name}"]`, form), msg);
     $$(name === 'people' ? '[data-person]' : `[name="${name}"]`, form).forEach((el) => el.setAttribute('aria-invalid', 'true'));
   }
-  const summary = $('#form-summary', form);
-  setFieldError(summary, res?.error || 'Check the fields marked below.');
+  const summary = $('#form-summary', form); setFieldError(summary, res?.error || 'Check the fields marked below.');
   if (summary && !entries.length) summary.scrollIntoView({ block: 'center' });
   ($('[aria-invalid="true"]', form) || (entries.some(([n]) => n === 'people') ? $('[data-add-person]', form) : null))?.focus();
   setAlert(res?.error || 'Could not save settings.');

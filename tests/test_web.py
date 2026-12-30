@@ -1039,6 +1039,16 @@ def test_lessons_rest_and_mcp_roles(web, tmp_path):
     assert response.status_code == 200 and response.json["lesson"]["status"] == "dismissed"
     response = member.post("/api/lessons/2/promote", headers=ORIGIN, data={"csrf": mc})
     assert response.status_code == 200 and response.json["lesson"]["status"] == "promoted"
+    response = member.post("/api/lessons/2/promote", headers=ORIGIN, data={"csrf": mc, "label": "bug"})
+    assert response.status_code == 200 and engine.promote_lesson.call_args.args == (2, "write", "bug")
+    engine.promote_lessons.return_value = [{"id": 2, "status": "promoted"}, {"id": 3, "status": "promoted"}]
+    response = member.post("/api/lessons/promote", headers=ORIGIN, data={"csrf": mc, "ids": "2,3", "label": "teeny-tiny"})
+    assert response.status_code == 200 and len(response.json["lessons"]) == 2
+    assert engine.promote_lessons.call_args.args == ([2, 3], "write", "teeny-tiny")
+    response = member.post("/api/lessons/promote", headers=ORIGIN, data={"csrf": mc, "ids": "[2,3]"})
+    assert response.status_code == 200 and engine.promote_lessons.call_args.args == ([2, 3], "write", "")
+    response = member.post("/api/lessons/promote", headers=ORIGIN, data={"csrf": mc, "ids": ""})
+    assert response.status_code == 400
     client = node()
     def call(token, arguments):
         payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",

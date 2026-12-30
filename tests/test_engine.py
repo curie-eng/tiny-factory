@@ -2916,6 +2916,42 @@ def test_review_lessons_persist_dedupe_promote_and_dismiss(system):
     assert dismissed["status"] == "dismissed"
 
 
+def test_lesson_grouping_batch_promotion_and_labels(system):
+    (a, _), repo, jobs, pool = system
+    with a.store.lock(-6) as c:
+        a.store.put(c, "settings", {"start_labels": {"both": ["bug", "teeny-tiny"]}})
+    a._append_lessons(["Always parse YAML with the real parser in review tests"], 7, "review")
+    a._append_lessons(["Parse YAML with the real parser in review tests"], 8, "review")
+    a._append_lessons(["Keep pull requests small and focused"], 9, "review")
+    grouped = next(x for x in a.lessons() if "YAML" in x["text"])
+    assert grouped["count"] == 2 and grouped["tickets"] == [7, 8]
+    assert len([x for x in a.lessons() if x["status"] == "pending"]) == 2
+    calls = []
+    repo.create_issue = lambda title, body, labels, marker: calls.append((title, body, labels, marker)) or dict(
+        number=77, html_url="https://test/77", title=title, body=body, labels=labels)
+    other = a.create_lesson({"text": "Write concise commit messages"}, "alex")
+    promoted = a.promote_lessons([grouped["id"], other["id"]], "alex")
+    assert len(promoted) == 2 and len(calls) == 1
+    title, body, labels, marker = calls[0]
+    assert labels == ["teeny-tiny"]
+    assert marker == f"<!-- tf:lesson:{grouped['id']},{other['id']} -->"
+    assert grouped["text"] in body and other["text"] in body
+    marked = {x["id"]: x for x in a.lessons()}
+    assert all(marked[i]["status"] == "promoted" and marked[i]["issue_number"] == 77
+               and marked[i]["issue_url"] == "https://test/77" for i in (grouped["id"], other["id"]))
+    third = a.create_lesson({"text": "Run focused tests before the full suite"}, "alex")
+    a.promote_lessons([third["id"]], "alex", "bug")
+    assert calls[-1][2] == ["bug"]
+    fourth = a.create_lesson({"text": "Use explicit errors in helpers"}, "alex")
+    with pytest.raises(ValueError, match="label"):
+        a.promote_lessons([fourth["id"]], "alex", "missing")
+    with a.store.lock(-6) as c:
+        a.store.put(c, "settings", {"start_labels": {"both": ["bug"]}})
+    fifth = a.create_lesson({"text": "Keep diffs minimal and readable"}, "alex")
+    a.promote_lessons([fifth["id"]], "alex")
+    assert calls[-1][2] == ["bug"]
+
+
 def test_answer_lesson_capture_and_context_telemetry(system):
     from factory.domain import extract_answer_lesson
 

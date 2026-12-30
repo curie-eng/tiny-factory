@@ -19,6 +19,8 @@ def _check(condition, message):
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]{1,5})?(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
                     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-fA-F]{64})?")
+_LESSON_STOP = set(("the and for with that this from into not are but use all any can when then than too its you your "
+                     "our has have was were will would should could about after before while only also more most such some").split())
 
 def set_starter(t, value):
     t.pop("started_by_id", None)
@@ -299,8 +301,8 @@ class Engine:
         body = f"{safe(login)}\n{safe(text)}"
         if context and (quoted := "\n".join(safe(line) for line in context[-15:] if str(line).strip())):
             body += f"\n\nThread context:\n{quoted}"
-        result = self.intake("slack", f"{channel}:{ts}", title, body, login,
-                             mode="queue", thread=(channel, thread_ts or ts))
+        result = self.intake("slack", f"{channel}:{ts}", title, body, login, mode="queue",
+                             thread=(channel, thread_ts or ts))
         return result["ticket"]["number"] if result["created"] else None
 
     def label_options(self, c=None, saved=None):
@@ -567,45 +569,48 @@ class Engine:
 
     def _lesson_text(self, value, limit=240):
         return " ".join(str(value or "").split())[:limit]
-    def _lesson_dup(self, lessons, text, skip=None, repo=None):
-        key = (repo or self.repo).lower()
-        norm = self._lesson_text(text).casefold()
-        return any(x is not skip and x.get("status") in ("pending", "promoted")
-                   and (x.get("repo") or self.repo).lower() == key
-                   and self._lesson_text(x.get("text")).casefold() == norm for x in lessons)
+    def _lesson_tokens(self, text):
+        return {w for w in re.findall(r"[a-z0-9]+", self._lesson_text(text).casefold()) if len(w) >= 3 and w not in _LESSON_STOP}
+    def _lesson_match(self, lessons, text, skip=None, repo=None, statuses=("pending", "promoted")):
+        key, norm, tokens = (repo or self.repo).lower(), self._lesson_text(text).casefold(), self._lesson_tokens(text)
+        for x in lessons:
+            if x is skip or x.get("status") not in statuses or (x.get("repo") or self.repo).lower() != key:
+                continue
+            theirs = self._lesson_tokens(other := self._lesson_text(x.get("text")))
+            if other.casefold() == norm or (tokens and theirs and len(tokens & theirs) / len(tokens | theirs) >= 0.5):
+                return x
+        return None
     def _lesson_new(self, lessons, text, ticket, source, target_step="", repo=None):
-        at = now()
-        return dict(id=max((x.get("id", 0) for x in lessons), default=0) + 1, ticket=ticket,
-                    repo=repo or self.repo, source=source, text=text,
+        return dict(id=self._next_id(lessons), ticket=ticket, repo=repo or self.repo, source=source, text=text,
                     target_step=self._lesson_text(target_step, 120), status="pending",
-                    issue_number=None, issue_url=None, created_at=at, updated_at=at)
+                    count=1, tickets=[ticket] if ticket is not None else [],
+                    issue_number=None, issue_url=None, created_at=(at := now()), updated_at=at)
     def lessons(self):
         with self.store.lock(-6) as c: return self.store.get("workflow_lessons", [], c=c)
     def _append_lessons(self, items, ticket, source, repo=None):
         cleaned = [x for x in map(self._lesson_text, items or []) if x]
         if not cleaned: return
         with self.store.lock(-6) as c:
-            if repo is None and ticket:
-                t = self.store.ticket(c, ticket)
-                repo = t.get("repo") if t else None
-            repo = repo or self.repo
+            repo = ((self.store.ticket(c, ticket) or {}).get("repo") if repo is None and ticket else repo) or self.repo
             lessons = self.store.get("workflow_lessons", [], c=c)
             for text in cleaned:
-                if not self._lesson_dup(lessons, text, repo=repo):
+                if (match := self._lesson_match(lessons, text, repo=repo)) and match.get("status") == "pending":
+                    match["count"], tickets = match.get("count", 1) + 1, match.setdefault("tickets", [])
+                    if ticket is not None and ticket not in tickets: tickets.append(ticket)
+                    match["updated_at"] = now()
+                elif not match:
                     lessons.append(self._lesson_new(lessons, text, ticket, source, repo=repo))
             self.store.put(c, "workflow_lessons", lessons)
     def _valid_lesson_text(self, lessons, raw, skip=None, repo=None):
         _check(text := self._lesson_text(raw), "A lesson is required.")
-        _check(not self._lesson_dup(lessons, text, skip, repo=repo), "That lesson is already queued.")
+        _check(self._lesson_match(lessons, text, skip, repo) is None, "That lesson is already queued.")
         return text
     def create_lesson(self, fields, login=""):
         with self.store.lock(-6) as c:
             lessons = self.store.get("workflow_lessons", [], c=c)
-            raw_ticket = fields.get("ticket")
-            ticket = self._eval_number(raw_ticket, "Invalid ticket number.") if raw_ticket not in (None, "") else None
+            ticket = self._eval_number(fields.get("ticket"), "Invalid ticket number.") if fields.get("ticket") not in (None, "") else None
             _check(ticket is None or ticket > 0, "Invalid ticket number.")
-            ticket_row = self.store.ticket(c, ticket) if ticket is not None else None
-            repo = (ticket_row or {}).get("repo") or self.repo
+            repo = ((self.store.ticket(c, ticket) or {}).get("repo") if ticket is not None else None) or self.repo
             text = self._valid_lesson_text(lessons, fields.get("text"), repo=repo)
             source = fields.get("source") if fields.get("source") in ("review", "manual") else "manual"
             lesson = self._lesson_new(lessons, text, ticket, source, fields.get("target_step"), repo=repo)
@@ -623,29 +628,41 @@ class Engine:
             lesson["updated_at"] = now()
             self.store.put(c, "workflow_lessons", lessons)
             return lesson
-    def promote_lesson(self, lesson_id, login=""):
+    def _lesson_labels(self, repo, c, label=""):
+        configured = self._repo_labels(repo, self.settings(c), c)
+        if label not in ("", None):
+            _check(isinstance(label, str) and label.strip() and (not configured or label.strip() in configured), "Invalid label.")
+            return [label.strip()]
+        return [chosen] if (chosen := next((x for x in configured if str(x).casefold() != "bug"), None)) else configured[:1]
+    def promote_lessons(self, lesson_ids, login="", label=""):
+        _check(ids := list(dict.fromkeys(lesson_ids)), "Choose at least one lesson.")
         with self.store.lock(-6) as c:
-            _, lesson = self._find_by_id(c, "workflow_lessons", lesson_id, "Lesson not found.")
-            if lesson.get("status") == "promoted" and lesson.get("issue_number"): return lesson
-            _check(lesson.get("status") != "dismissed", "Dismissed lessons cannot be promoted.")
-            repo = lesson.get("repo") or self.repo
-            if not self._repo_registered(c, repo):
-                raise ValueError("Repository is no longer registered.")
+            by_id = {x.get("id"): x for x in self.store.get("workflow_lessons", [], c=c)}
+            selected = [by_id.get(i) for i in ids]
+            _check(all(selected), "Lesson not found.")
+            _check(all(x.get("status") != "dismissed" for x in selected), "Dismissed lessons cannot be promoted.")
+            repo = selected[0].get("repo") or self.repo
+            _check(all((x.get("repo") or self.repo).lower() == repo.lower() for x in selected), "Lessons must share a repository.")
+            _check(self._repo_registered(c, repo), "Repository is no longer registered.")
+            if all(x.get("status") == "promoted" and x.get("issue_number") for x in selected): return selected
+            _check(all(x.get("status") == "pending" for x in selected), "Some lessons are already promoted.")
+            labels = self._lesson_labels(repo, c, label)
             creator = self._source_tracker() if repo.lower() == self.repo.lower() else self._for_repo(repo)[1]
             _check(creator and hasattr(creator, "create_issue"), "The configured ticket source cannot create tickets.")
-            text, target = lesson["text"], lesson.get("target_step") or "any"
-            labels = self._repo_labels(repo, self.settings(c), c)[:1]
-        body = (f"Add this workflow lesson to tiny-factory.yaml so future runs follow it.\n\nLesson: {safe(text)}\n"
-                f"Target step: {safe(target)}\n\nUpdate tiny-factory.yaml and open a PR.")
-        issue = creator.create_issue(f"Add workflow lesson: {text}"[:180], body, labels, f"<!-- tf:lesson:{lesson_id} -->")
-        with self.store.lock(-6) as c:
-            lessons, lesson = self._find_by_id(c, "workflow_lessons", lesson_id, "Lesson not found.")
-            if not self._repo_registered(c, repo):
-                raise ValueError("Repository is no longer registered.")
-            lesson.update(status="promoted", issue_number=issue.get("number"),
-                          issue_url=issue.get("html_url") or issue.get("url") or "", updated_at=now())
-            self.store.put(c, "workflow_lessons", lessons)
-            return lesson
+            many = len(selected) > 1
+            parts = [f"Lesson: {safe(x['text'])}\nTarget step: {safe(x.get('target_step') or 'any')}" for x in selected]
+            body = (("Add these workflow lessons" if many else "Add this workflow lesson") + " to tiny-factory.yaml so future runs follow "
+                    + ("them" if many else "it") + ".\n\n" + "\n\n".join(parts) + "\n\nUpdate tiny-factory.yaml and open a PR.")
+            title = (("Add workflow lessons: " if many else "Add workflow lesson: ") + "; ".join(x["text"] for x in selected))[:180]
+            issue = creator.create_issue(title, body, labels, "<!-- tf:lesson:" + ",".join(str(i) for i in ids) + " -->")
+            for i in ids:
+                by_id[i].update(status="promoted", issue_number=issue.get("number"),
+                                issue_url=issue.get("html_url") or issue.get("url") or "", updated_at=now())
+            self.store.put(c, "workflow_lessons", list(by_id.values()))
+            return [by_id[i] for i in ids]
+    def promote_lesson(self, lesson_id, login="", label=""):
+        return self.promote_lessons([lesson_id], login, label)[0]
+
     def eval_case(self, fields, login=""):
         with self.store.lock(-6) as c:
             raw_number = fields.get("ticket") or fields.get("number") or fields.get("ticket_number")

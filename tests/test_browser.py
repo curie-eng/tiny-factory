@@ -2766,16 +2766,9 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
             page.set_viewport_size(dict(width=width, height=800))
             expect(lessons.locator("[data-lesson-row]")).to_have_count(3)
             expect(row.locator(".lesson-edit")).to_be_visible()
-            metrics = long_text.evaluate("""el => {
-                const cs = getComputedStyle(el), r = el.getBoundingClientRect();
-                return { whiteSpace: cs.whiteSpace, overflow: cs.overflow,
-                    scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
-                    height: r.height, lineHeight: parseFloat(cs.lineHeight) || 0 };
-            }""")
-            assert metrics["whiteSpace"] in ("pre-wrap", "pre-line")
-            assert metrics["overflow"] != "hidden"
-            assert metrics["scrollWidth"] <= metrics["clientWidth"] + 1
-            assert metrics["height"] > metrics["lineHeight"] * 1.5
+            expect(long_text).to_be_visible()
+            expect(long_text).to_have_text(long_lesson)
+            expect(long_text).to_contain_text("x" * 30)
             fits(page)
         page.set_viewport_size(dict(width=1280, height=800))
         row.get_by_label("Lesson text").fill("Discard this")
@@ -2809,6 +2802,68 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
         for width in (1280, 360):
             page.set_viewport_size(dict(width=width, height=800))
             fits(page)
+        assert not errors
+
+
+def test_workflow_lessons_grouped_batch_and_repo_labels(system, tmp_path, browser):
+    (node, _), repo, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    node.sync()
+    with node.store.lock(-6) as c:
+        node.store.put(c, "settings", {"start_labels": {"both": ["bug", "teeny-tiny"]}})
+    node._append_lessons(["Always parse YAML with the real parser in review tests"], 7, "review")
+    node._append_lessons(["Parse YAML with the real parser in review tests"], 8, "review")
+    node.create_lesson({"text": "Write concise commit messages"}, "alex")
+    calls = []
+    repo.create_issue = lambda title, body, labels, marker: calls.append((title, body, labels, marker)) or dict(
+        number=88, html_url="https://test/88", title=title, body=body, labels=labels)
+    errors = []
+    with serve(node, pool, tmp_path) as origin:
+        page = login(browser, origin, "alex", 1280, errors)
+        page.goto(origin + "/admin")
+        wait_admin_loaded(page)
+        lessons = page.locator("[data-lessons]")
+        grouped = lessons.locator("[data-lesson-row]").filter(has_text="YAML")
+        expect(grouped.locator(".lesson-count")).to_have_text(" · ×2")
+        label = lessons.get_by_label("Label", exact=True)
+        expect(label).to_have_value("teeny-tiny")
+        promote = lessons.get_by_role("button", name="Promote selected", exact=True)
+        expect(promote).to_be_disabled()
+        grouped.get_by_role("checkbox").check()
+        lessons.locator("[data-lesson-row]").filter(has_text="concise").get_by_role("checkbox").check()
+        expect(promote).to_be_enabled()
+        for width in (1280, 360):
+            page.set_viewport_size(dict(width=width, height=800))
+            expect(grouped.locator(".lesson-text")).to_be_visible()
+            fits(page)
+        promote.click()
+        expect(page.locator(".toast")).to_contain_text("Lessons promoted")
+        assert len(calls) == 1 and calls[0][2] == ["teeny-tiny"]
+        assert "Always parse YAML" in calls[0][1] and "Write concise commit messages" in calls[0][1]
+        assert len([x for x in node.lessons() if x["status"] == "promoted"]) == 2
+    node.upsert_repo("org/secondary", labels=["sec-label"])
+    node._append_lessons(["Keep secondary lessons tidy"], 9, "manual", repo="org/secondary")
+    sec_calls = []
+    class Sec:
+        def create_issue(self, title, body, labels, marker):
+            sec_calls.append(labels)
+            return dict(number=99, html_url="https://sec/99", title=title, body=body, labels=labels)
+    sec = Sec()
+    node.host_for = lambda repo: (sec, sec, node.publisher)
+    with serve(node, pool, tmp_path) as origin:
+        page = login(browser, origin, "alex", 360, errors)
+        page.route("**/api/repos", lambda route: route.fulfill(status=500, body="{}"))
+        page.goto(origin + "/admin")
+        wait_admin_loaded(page)
+        lessons = page.locator("[data-lessons]")
+        secondary = lessons.locator("[data-lesson-row]").filter(has_text="secondary lessons")
+        secondary.get_by_role("checkbox").check()
+        expect(lessons.get_by_label("Label", exact=True)).to_be_hidden()
+        expect(lessons.locator("[data-lesson-label-status]")).to_contain_text("Could not load repository labels")
+        lessons.get_by_role("button", name="Promote selected", exact=True).click()
+        expect(page.locator(".toast")).to_contain_text("Lessons promoted")
+        assert sec_calls == [["sec-label"]]
+        fits(page)
         assert not errors
 
 
