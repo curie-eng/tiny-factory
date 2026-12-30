@@ -779,6 +779,10 @@ def _make_try_stubs(tmp_path: Path, origin_url: str) -> tuple[Path, Path]:
         "#!/bin/sh\n"
         "set -eu\n"
         'printf "docker %s\\n" "$*" >> "$LOG"\n'
+        'if [ "${1:-}" = "run" ]; then\n'
+        '  printf "%s" "${DOCKER_GID_LOOKUP_OUTPUT-991}"\n'
+        '  exit "${DOCKER_GID_LOOKUP_STATUS:-0}"\n'
+        'fi\n'
         'if [ "${1:-}" = "build" ]; then\n'
         '  shift; while [ $# -gt 1 ]; do shift; done\n'
         '  rm -rf "$CTX_DIR" && cp -r "$1" "$CTX_DIR"\n'
@@ -897,6 +901,67 @@ def test_try_script_fallback_and_compose_up(tmp_path):
     assert help_res.returncode == 0 and "Usage:" in help_res.stdout
     bad_dir = subprocess.run([str(script), str(tmp_path / "missing")], capture_output=True, text=True, timeout=10)
     assert bad_dir.returncode != 0 and "Not a directory" in bad_dir.stderr
+
+
+def test_try_script_uses_container_socket_group(tmp_path):
+    script = ROOT / "deploy/try.sh"
+    repo = tmp_path / "plain"
+    repo.mkdir()
+    bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/plain.git")
+    host_stat = bin_dir / "stat"
+    host_stat.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    host_stat.chmod(0o755)
+    env_file = tmp_path / ".env.try"
+    log = tmp_path / "calls.log"
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", LOG=str(log),
+               CTX_DIR=str(ctx_dir), ENV_FILE=str(env_file), RELEASE_TAG="v0.9.1")
+    env.pop("DOCKER_GID", None)
+    subprocess.run([str(script), "--no-up", str(repo)], env=env, check=True,
+                   capture_output=True, text=True, timeout=10)
+    parsed = dict(line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines())
+    assert parsed["DOCKER_GID"] == "991"
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any(c.startswith("docker run ") and "--entrypoint stat" in c for c in calls)
+
+
+def test_try_script_keeps_supplied_docker_gid(tmp_path):
+    script = ROOT / "deploy/try.sh"
+    repo = tmp_path / "plain"
+    repo.mkdir()
+    bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/plain.git")
+    env_file = tmp_path / ".env.try"
+    log = tmp_path / "calls.log"
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", LOG=str(log),
+               CTX_DIR=str(ctx_dir), ENV_FILE=str(env_file), RELEASE_TAG="v0.9.1",
+               DOCKER_GID="1234")
+    subprocess.run([str(script), "--no-up", str(repo)], env=env, check=True,
+                   capture_output=True, text=True, timeout=10)
+    parsed = dict(line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines())
+    assert parsed["DOCKER_GID"] == "1234"
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert not any(c.startswith("docker run ") for c in calls)
+
+
+def test_try_script_stops_when_socket_group_unknown(tmp_path):
+    script = ROOT / "deploy/try.sh"
+    for index, (output, status) in enumerate((("", "1"), ("not-a-number", "0"))):
+        case = tmp_path / str(index)
+        repo = case / "plain"
+        repo.mkdir(parents=True)
+        bin_dir, ctx_dir = _make_try_stubs(case, "https://github.com/acme/plain.git")
+        log = case / "calls.log"
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", LOG=str(log),
+                   CTX_DIR=str(ctx_dir), ENV_FILE=str(case / ".env.try"),
+                   RELEASE_TAG="v0.9.1", DOCKER_GID_LOOKUP_OUTPUT=output,
+                   DOCKER_GID_LOOKUP_STATUS=status)
+        env.pop("DOCKER_GID", None)
+        res = subprocess.run([str(script), str(repo)], env=env,
+                             capture_output=True, text=True, timeout=10)
+        assert res.returncode != 0
+        assert "DOCKER_GID" in res.stderr
+        calls = log.read_text(encoding="utf-8").splitlines()
+        assert not any(c.startswith("docker compose") for c in calls)
+        assert "Open http://localhost:8080" not in res.stdout
 
 
 def test_try_script_pyproject_deps_and_closing_message(tmp_path):

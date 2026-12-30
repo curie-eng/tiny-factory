@@ -21,9 +21,9 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-    # On Linux set DOCKER_GID=$(stat -c %g /var/run/docker.sock) if socket access is denied.
+    # Set DOCKER_GID to the socket group (deploy/try.sh detects it in a container).
     group_add:
-      - "${DOCKER_GID:-0}"
+      - "${DOCKER_GID:?Set DOCKER_GID to the Docker socket group}"
     environment:
       TF_RUNTIME: docker
       TF_LOCAL_HTTP: "1"

@@ -4,7 +4,7 @@ Use a dedicated namespace, an empty PostgreSQL 16 database owned by the app role
 
 ## Laptop trial with Docker Compose
 
-Try Tiny Factory on macOS (Docker Desktop or OrbStack) or Linux in about 90 seconds without Kubernetes or local TLS certificates. The Compose file runs PostgreSQL 16 and one engine container bound to `127.0.0.1:8080`, mounts the Docker socket so the engine can launch worker containers, and puts workers on an `internal: true` network named `factory-gate` where they can reach only `factory:8081` and no external internet.
+Try Tiny Factory on macOS (Docker Desktop, OrbStack, or Colima) or Linux in about 90 seconds without Kubernetes or local TLS certificates. The Compose file runs PostgreSQL 16 and one engine container bound to `127.0.0.1:8080`, mounts the Docker socket so the engine can launch worker containers, and puts workers on an `internal: true` network named `factory-gate` where they can reach only `factory:8081` and no external internet.
 
 Fastest path for an existing repository (no registry push required):
 
@@ -12,7 +12,7 @@ Fastest path for an existing repository (no registry push required):
 deploy/try.sh /path/to/your-repo
 ```
 
-`deploy/try.sh` infers `TF_REPO` from the repository's `origin` remote, detects Go, Rust, Node, or Python manifests to build a local `tiny-factory-worker-<repo>:local` image from a manifests-only temp context (falling back to the base worker image when none match), sets `DOCKER_GID` on Linux when `/var/run/docker.sock` is present, writes `.env.try` with mode `0600`, and starts Docker Compose against the local daemon. Pass `--no-up` to build the image and generate the env file without starting Compose. Override `RELEASE_TAG`, `TF_REPO`, `TF_ADMIN_USER`, `TF_ADMIN_PASSWORD`, `TF_ALLOWED_LOGINS`, `TF_WORKER_SECRET`, or `ENV_FILE` via the environment as needed.
+`deploy/try.sh` infers `TF_REPO` from the repository's `origin` remote, detects Go, Rust, Node, or Python manifests to build a local `tiny-factory-worker-<repo>:local` image from a manifests-only temp context (falling back to the base worker image when none match), detects the Docker socket group from inside a container that mounts the socket unless `DOCKER_GID` is supplied (stopping with an actionable error if it cannot), writes `.env.try` with mode `0600`, and starts Docker Compose against the local daemon. Pass `--no-up` to build the image and generate the env file without starting Compose. Override `RELEASE_TAG`, `TF_REPO`, `TF_ADMIN_USER`, `TF_ADMIN_PASSWORD`, `TF_ALLOWED_LOGINS`, `TF_WORKER_SECRET`, or `ENV_FILE` via the environment as needed.
 
 Manual setup:
 
@@ -26,11 +26,14 @@ export TF_ADMIN_USER=admin
 export TF_ADMIN_PASSWORD=$(openssl rand -hex 16)
 export IMAGE=ghcr.io/curie-eng/tiny-factory-engine:<tag>
 export AGENT_IMAGE=ghcr.io/curie-eng/tiny-factory-worker:<tag>
-# On Linux, grant the UID 1000 container access to the Docker socket:
-export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+# Grant the UID 1000 container access to the Docker socket (unless already set):
+if [ -z "${DOCKER_GID:-}" ]; then
+  export DOCKER_GID=$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+    --entrypoint stat "$IMAGE" -c %g /var/run/docker.sock)
+fi
 ```
 
-On macOS with Docker Desktop or OrbStack, you can omit `DOCKER_GID` because the default socket group (`0`) is already accessible. No `/secrets` mount is required in Compose mode because `TF_DATABASE_URL`, `TF_WORKER_SECRET`, `TF_ADMIN_USER`, and `TF_ADMIN_PASSWORD` are read directly from the environment.
+On macOS with Docker Desktop, OrbStack, or Colima, `DOCKER_GID` is still required: `deploy/try.sh` reads the socket group from inside a container that mounts the socket, so Colima's socket location on the host does not matter. A supplied `DOCKER_GID` always takes precedence, and if the group cannot be determined the script stops with an error naming `DOCKER_GID` instead of falling back to group `0`. No `/secrets` mount is required in Compose mode because `TF_DATABASE_URL`, `TF_WORKER_SECRET`, `TF_ADMIN_USER`, and `TF_ADMIN_PASSWORD` are read directly from the environment.
 
 2. Start PostgreSQL and the engine, then open `http://localhost:8080`.
 

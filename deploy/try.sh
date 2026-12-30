@@ -29,7 +29,12 @@ TF_ADMIN_USER="${TF_ADMIN_USER:-admin}"; TF_ALLOWED_LOGINS="${TF_ALLOWED_LOGINS:
 TF_ADMIN_PASSWORD="${TF_ADMIN_PASSWORD:-$(openssl rand -hex 16)}"
 TF_WORKER_SECRET="${TF_WORKER_SECRET:-$(openssl rand -hex 32)}"
 DOCKER_GID="${DOCKER_GID:-}"
-[ -n "$DOCKER_GID" ] || [ ! -S /var/run/docker.sock ] || DOCKER_GID=$(stat -c %g /var/run/docker.sock 2>/dev/null || true)
+if [ -z "$DOCKER_GID" ]; then
+  DOCKER_GID=$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock --entrypoint stat "$IMAGE" -c %g /var/run/docker.sock 2>/dev/null || true)
+  case "$DOCKER_GID" in
+    ''|*[!0-9]*) printf 'Could not determine DOCKER_GID from the Docker socket. Set DOCKER_GID to the socket group, for example: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock --entrypoint stat <image> -c %%g /var/run/docker.sock\n' >&2; exit 1 ;;
+  esac
+fi
 AGENT_IMAGE="$BASE_WORKER"; ctx=""
 trap '[ -z "$ctx" ] || rm -rf -- "$ctx"' EXIT INT TERM
 write_pyproject_parser() {
