@@ -5,12 +5,10 @@ import re
 import time
 from datetime import datetime
 from threading import Lock
-
 import httpx
 import jwt
 
 from .domain import dedupe_comment, normalize_labels
-
 
 def _id(value):
     if type(value) is not int or value < 1: raise ValueError("Expected a positive GitHub number.")

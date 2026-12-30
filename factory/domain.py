@@ -2,7 +2,6 @@
 import math
 import re
 from datetime import datetime
-
 import yaml
 
 ACTIVE = {"queued", "running", "publishing"}
@@ -14,7 +13,6 @@ DEFAULT_STEPS = [
     {"name": "Implement", "do": "Implement the approved request, test and report the change."},
 ]
 DEFAULT_REVIEW = {"name": "PR Review", "do": "Review the ticket and final diff read-only and return strict JSON.", "read_only": True, "review": True}
-
 def extract_answer_lesson(text):
     raw = str(text or "").strip()
     match = LESSON_PREFIX_RE.match(raw)
@@ -106,7 +104,6 @@ def select_steps(steps, ticket_labels):
         raise ValueError("No workflow steps match this ticket's labels.")
     return chosen + [s for s in steps if s.get("key") == "check"]
 
-
 def workflow(text, defaults=None):
     try:
         data = yaml.safe_load(text) or {}
@@ -157,10 +154,8 @@ def workflow(text, defaults=None):
 def epoch(text):
     return int(datetime.fromisoformat(text).timestamp()) if text else 0
 
-
 def _clip(text, limit):
     return text if isinstance(text, str) and len(text) <= limit else str(text or "")[:limit - 3] + "..."
-
 
 def normalize_review(row):
     return dict(id=row.get("id") or 0, user=row.get("user") or {}, state=str(row.get("state") or "").upper(),
@@ -172,12 +167,10 @@ def normalize_review_comment(row):
                 review_id=row.get("pull_request_review_id") or 0, path=_clip(row.get("path"), 500), line=line,
                 original_line=row.get("original_line") or line, diff_hunk=_clip(row.get("diff_hunk"), 1200), body=_clip(row.get("body"), 4000))
 
-
 def review_comment_text(row):
     row = normalize_review_comment(row)
     line = row["line"] or row["original_line"]
     return "\n".join([f"{row['path']}:{line}" if line else row["path"]] + [part for part in (row["diff_hunk"], row["body"]) if part])
-
 
 def thread(issue, comments, bot, reviews=(), review_comments=()):
     def message(row):
@@ -203,7 +196,6 @@ def thread(issue, comments, bot, reviews=(), review_comments=()):
                               who="agent" if user.get("type") == "Bot" else "person", text=text.strip()))
     return [entries[0]] + sorted(entries[1:] + extra, key=lambda item: item["at"]) if extra else entries
 
-
 def restore(comments, bot):
     for comment in reversed(comments):
         if comment["user"].get("type") != "Bot" or comment["user"]["login"] != bot:
@@ -214,13 +206,11 @@ def restore(comments, bot):
             return dict(status=match[2], summary=text, question=text if match[2] == "question" else "")
     return {}
 
-
 def member_user(users, member_id, fallback, bot=False, bot_login="", extra=None):
     if member_id in users:
         return dict(login=users[member_id], type="User", **(extra or {}))
     login, kind = (bot_login, "Bot") if bot else (fallback, "Unmapped")
     return dict(login=login, type=kind, **(extra or {}))
-
 
 def dedupe_comment(comments, body, marker, author, bot_only=False):
     if not marker or not marker.strip(): raise ValueError("Missing comment marker.")
@@ -233,7 +223,6 @@ def dedupe_comment(comments, body, marker, author, bot_only=False):
             return comment, body
     return None, body if marker in body else body + "\n\n" + marker
 
-
 def project_pr(t, pr):
     state = "merged" if pr.get("merged_at") or pr.get("merged") else pr["state"]
     ci = pr.get("ci", "none")
@@ -244,7 +233,6 @@ def project_pr(t, pr):
              ci_url=pr.get("ci_url", ""), merged_by=(pr.get("merged_by") or {}).get("login", ""),
              additions=pr.get("additions"), deletions=pr.get("deletions"), behind=pr.get("mergeable_state") == "behind",
              mergeable=pr.get("mergeable") is True and pr.get("mergeable_state") != "blocked", status=status)
-
 
 def view(t, waiting=False, can_reopen=True):
     status = "queued" if waiting else t["status"]

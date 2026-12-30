@@ -9,7 +9,6 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.response import SocketModeResponse
 from slack_sdk.socket_mode.websocket_client import SocketModeClient
-
 STATUS_LABELS = {
     "queued": "Queued", "running": "Running", "publishing": "Publishing",
     "waiting_ci": "Waiting on checks", "merging": "Merging after checks", "pr_open": "PR ready",

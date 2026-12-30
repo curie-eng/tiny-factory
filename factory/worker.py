@@ -1,7 +1,6 @@
 """Isolated Kubernetes Job worker for tiny-factory (Python 3.11 stdlib only)."""
 
 from __future__ import annotations
-
 import base64
 import difflib
 import io
@@ -95,21 +94,17 @@ def _context_threshold() -> int:
     except ValueError:
         return 12000
 
-
 def _context_stats(text: str, threshold: int | None = None) -> dict:
     limit = _context_threshold() if threshold is None else threshold
     chars = len(text or "")
     tokens = chars // 4
     return {"context_chars": chars, "context_tokens": tokens, "context_bloat": tokens > limit}
-
-
 def redact(text: str, grant: str) -> str:
     return text.replace(grant, "[redacted]") if grant and text else text
 
 def cut(text: str, limit: int, grant: str = "") -> str:
     one = " ".join(redact(text, grant).split())
     return one if len(one) <= limit else one[:limit] + "..."
-
 _PROSE_COMMAND = re.compile(
     r"^(?:please\s+)?(?:"
     r"(?:run|execute|use|invoke|try)(?:\s|:|$)|"
@@ -129,7 +124,6 @@ def check_command(raw: str) -> str:
 def is_excluded(rel: str) -> bool:
     parts = rel.split("/")
     return any(p in EXCLUDED_DIRS or p.endswith(".egg-info") for p in parts) or parts[-1] in EXCLUDED_NAMES or parts[-1].endswith(EXCLUDED_SUFFIXES)
-
 def safe_rel_path(repo: Path, rel: str, *, allow_excluded: bool = False) -> Path:
     parts = rel.split("/")
     if not rel or "\\" in rel or rel.startswith("/") or any(p in ("", ".", "..", ".git") for p in parts):
@@ -147,7 +141,6 @@ def _strip_dot_slash(name: str) -> str:
     while name.startswith("./"):
         name = name[2:]
     return name.rstrip("/")
-
 def unpack_source(archive_bytes: bytes, repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
     root = repo.resolve()
@@ -184,7 +177,6 @@ def read_source_meta(archive_bytes: bytes) -> dict:
     except (TypeError, ValueError, UnicodeError): raise ValueError("Invalid source metadata.") from None
     if not isinstance(data, dict): raise ValueError("Invalid source metadata.")
     return data
-
 def scan_repo(repo: Path, modes: dict[str, int] | None = None) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
@@ -234,7 +226,6 @@ def restore_repo(repo: Path, snapshot: dict[str, bytes], modes: dict[str, int] |
     for rel in sorted(dirs, key=lambda r: r.count("/"), reverse=True):
         path = repo / rel
         if path.is_dir() and not any(path.iterdir()): path.rmdir()
-
 def diff_files(baseline: dict[str, bytes], current: dict[str, bytes], setup_before: dict[str, bytes] | None = None, setup_after: dict[str, bytes] | None = None) -> dict[str, str | None]:
     eff = dict(current)
     if setup_before is not None and setup_after is not None:
@@ -249,7 +240,6 @@ def diff_files(baseline: dict[str, bytes], current: dict[str, bytes], setup_befo
 class Client:
     def __init__(self, base_url: str, grant: str, timeout: float = 30.0) -> None:
         self.base_url, self.grant, self.timeout = base_url.rstrip("/"), grant, timeout
-
     def req(self, method: str, path: str, payload: dict | None = None) -> bytes:
         headers = {"Authorization": f"Bearer {self.grant}"}
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -282,7 +272,6 @@ class Client:
             **({"cost_key": cost_key} if cost_key is not None else {}),
             "review_dirty": bool(review_dirty),
         })
-
     def result(self, status: str, summary: str = "", question: str = "", files: dict | None = None, tested: list[str] | None = None, **extra) -> int:
         allowed = (
             "impact", "impact_reasons", "review", "checks", "repo_check_passed", "held_out_passed",
@@ -299,7 +288,6 @@ def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in ("TF_GRANT", "MODEL_TOKEN")}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return {**env, **(extra or {})}
-
 def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float, client: Client, name: str, on_line=None, should_finish=None, idle_grace_s: float | None = None) -> tuple[int, str, str]:
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, text=True, errors="replace")
     out_buf, err_buf, last_log, last_out = [], [], [time.monotonic()], [time.monotonic()]
@@ -316,7 +304,6 @@ def run_process(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float
             if total < 262_144:
                 buf.append(line[: 262_144 - total])
                 total += len(buf[-1])
-
     threads = [threading.Thread(target=on_drain, args=a, daemon=True) for a in ((proc.stdout, out_buf, on_line), (proc.stderr, err_buf))]
     for t in threads: t.start()
     start, timed_out, finished = time.monotonic(), False, False
@@ -363,7 +350,6 @@ def write_opencode_config(home: Path, internal_url: str, grant: str, models: lis
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2)
     return path
-
 def extract_json(text: str, key: str | None = None) -> dict | None:
     dec, idx, last, preferred = json.JSONDecoder(), 0, None, None
     while (pos := text.find("{", idx)) != -1:
@@ -382,7 +368,6 @@ def _valid_payload(text: str, key: str, allowed: tuple[str, ...]) -> dict | None
     parsed = extract_json(text, key)
     val = str(parsed.get(key) or "").strip().lower().replace("-", "_") if isinstance(parsed, dict) else ""
     return {**parsed, key: val} if isinstance(parsed, dict) and key in parsed and val in allowed else None
-
 def _clean_repo_path(text: object) -> str:
     s = re.sub(r"^cd\s+(?:/tmp/tf-worker-[^/\s]+/repo|/work/repo)\s*&&\s*", "", str(text or ""))
     return re.sub(r"(?:/tmp/tf-worker-[^/\s]+/repo|/work/repo)/?", "", s)
@@ -418,7 +403,6 @@ def _map_event(ev: dict, texts: list[str], state: dict) -> tuple[str, str] | Non
         kind = TOOL_KINDS.get(tool, "raw")
         return ("run", f"Ran {cut(str(cmd or 'command'), 90)}") if kind == "run" else (kind, f"{'Read' if kind == 'read' else 'Edited' if kind == 'edit' else tool} {target or cmd or 'files'}".strip())
     return ("say", text) if typ in ("reasoning", "thinking") and isinstance(text, str) and text.strip() else None
-
 def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: str, role: str, deadline: float | None = None, timeout_s: float | None = None) -> dict:
     opencode_bin = os.environ.get("OPENCODE_BIN", "opencode")
     if timeout_s is None or timeout_s <= 0:
@@ -461,7 +445,6 @@ def call_opencode(client: Client, repo: Path, home: Path, model: str, prompt: st
                 try: ev = json.loads(s)
                 except json.JSONDecodeError: return client.log("raw", s)
                 if isinstance(ev, dict) and (mapped := _map_event(ev, texts, state)): client.log(*mapped)
-
             should_finish = lambda: bool(state["saw_stop"] and _valid_payload("\n".join(texts), key, allowed))
             attempt_timeout = timeout_s if deadline is None else min(timeout_s, max(0.001, float(deadline) - time.time()))
             code, _out, err = run_process(cmd, repo, env, attempt_timeout, client, "opencode", on_line=on_line, should_finish=should_finish)
@@ -491,7 +474,6 @@ def _check_early(ans: dict, key: str, ok_val: str, role: str) -> tuple[str, str,
         return ("no_pr", reason, "")
     if val != ok_val: raise RuntimeError(f"{role} returned unknown {key} {val!r}")
     return None
-
 def execute_task(client: Client, work_dir: Path) -> int:
     task = json.loads(client.req("GET", "/task").decode("utf-8"))
     deadline = task.get("deadline")
@@ -506,7 +488,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
         if "context_tokens" in ans:
             ctx_steps.append({k: ans[k] for k in ("context_chars", "context_tokens", "context_bloat") if k in ans})
         return ans
-
     def ctx_extra() -> dict:
         if not ctx_steps:
             return {}
@@ -544,7 +525,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
             return float(value)
         return float(os.environ.get(env_name) or default_ms) / 1000.0
-
     check_timeout_s = task_timeout("check_timeout", "TF_AGENT_TEST_TIMEOUT_MS", 600_000.0)
     step_timeout_s = task_timeout("step_timeout", "TF_AGENT_OPENCODE_TIMEOUT_MS", 1_800_000.0)
 
@@ -560,7 +540,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
         if not ok:
             raise RuntimeError(f"Setup failed: {cut(out[-500:], 300, client.grant)}")
         setup_after = scan_repo(repo)
-
     current_diff = lambda: diff_files(baseline, scan_repo(repo), setup_before, setup_after)
     source_baseline = None
     if isinstance(source_meta.get("baseline"), dict):
@@ -582,7 +561,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
         for rel, encoded in files.items():
             final.pop(rel, None) if encoded is None else final.__setitem__(rel, base64.b64decode(encoded))
         return diff_files(source_baseline, final), source_baseline
-
     check_env = lambda: {"TF_CHANGED_FILES": "\n".join(sorted(current_diff()))}
 
     def checkpoint_partial() -> None:
@@ -591,7 +569,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 client.checkpoint(completed, summary, current_diff(), plan, planner_cmd, partial=True,
                                   active=live_active, cost_key="progress", review_dirty=review_dirty)
             except Exception: pass
-
     def finish_early(early: tuple[str, str, str]) -> int:
         if pending := current_diff():
             msg = f"Unpublished edits in {', '.join(sorted(pending))}; {early[0]} cannot accept them. The change was not published."
@@ -604,7 +581,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
         early = _check_early(ans, "outcome", ok_val, "implementer")
         if not early: summary = str(ans.get("summary") or summary)
         return early
-
     def run_check(cmd: str, ticket: str = "", repair: bool = False, label: str = "Check") -> tuple[str, str, str] | None:
         nonlocal review_dirty
         if not cmd:
@@ -644,7 +620,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
         if current_diff() != before:
             review_dirty = True
         return ans
-
     def diff_counts(files: dict, base: dict | None = None) -> tuple[int, int]:
         old_base, added, deleted = baseline if base is None else base, 0, 0
         for rel, encoded in files.items():
@@ -663,7 +638,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
             reasons = list(reasons) + [f"Prior impact floor is {impact_floor}."]
             impact = impact_floor
         return impact, reasons
-
     if kind == "check":
         run_check(check_cmd)
         return client.result("pr", summary="Check passed." if check_cmd else "No check command configured.", tested=tested)
@@ -689,7 +663,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
         check_index = next((i for i, s in enumerate(steps) if is_check(s)), len(steps) - 1)
         totals = task.get("step_totals") if isinstance(task.get("step_totals"), dict) else {}
         cost_seq = max((int(k.split(":")[0]) for k in totals if isinstance(k, str) and re.fullmatch(r"\d+:\d+", k)), default=len(steps))
-
         def progress(active: int, cost_key: str = "progress") -> None:
             nonlocal live_active
             live_active = active
@@ -700,7 +673,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
             nonlocal cost_seq
             cost_seq += 1
             progress(active, f"{cost_seq}:{step_i}")
-
         def call_readonly(step, prompt, role, model):
             before_modes, after_modes = {}, {}
             before = scan_repo(repo, before_modes)
@@ -740,7 +712,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
             ans = call_readonly(review_step, prompt, "reviewer", model)
             try: return {**_validate_review(ans), "model": model}
             except ValueError as exc: raise RuntimeError(f"Reviewer returned invalid JSON: {exc}") from None
-
         def finalize(initial_review=None) -> int:
             nonlocal summary, review_dirty, impact_floor
             final_files = current_diff()
@@ -872,7 +843,6 @@ def execute_task(client: Client, work_dir: Path) -> int:
     except Exception:
         checkpoint_partial()
         raise
-
 def main() -> int:
     global _STOP
     _STOP = 0
@@ -907,6 +877,5 @@ def main() -> int:
         except Exception: pass
         return 1
     finally: finished.set()
-
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -18,7 +18,6 @@ import nh3
 from cryptography.fernet import Fernet
 from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory
 from werkzeug.exceptions import HTTPException
-
 from .domain import missing_setup, parse_pos_int as number, scrub_secrets, validate_settings
 
 STATIC = Path(__file__).resolve().parents[1] / "web/static"
