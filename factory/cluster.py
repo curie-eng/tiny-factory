@@ -4,12 +4,9 @@ import hmac
 import ssl
 import time
 from pathlib import Path
-
 import httpx
 
 _AGENT_CMD = ["python3", "/app/factory/worker.py"]
-
-
 class _Runtime:
     def __init__(self, config, host):
         self.key = config["TF_WORKER_SECRET"].encode()
@@ -25,7 +22,6 @@ class _Runtime:
         if r.status_code in ok: return None
         if not r.is_success: raise RuntimeError(f"{label} rejected the request.")
         return r.json() if r.content else None
-
 
 class Cluster(_Runtime):
     def __init__(self, config):

@@ -8,7 +8,6 @@ from time import sleep, time
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from waitress import serve
-
 from .bitbucket import Bitbucket
 from .cluster import Cluster, DockerCluster
 from .engine import Engine
@@ -22,7 +21,6 @@ from .providers import Providers, model_url
 from .slack import SlackBot
 from .store import Store
 from .web import accounts, create_app
-
 
 def loop(step, delay):
     while True:
@@ -100,7 +98,6 @@ class Disconnected:
     def __getattr__(self, name):
         raise ValueError("Connect a code host in Admin first.")
 
-
 def refresh_providers(engine, providers, public_url=""):
     engine.providers = providers
     version, changes = providers.read()
@@ -148,7 +145,6 @@ def refresh_providers(engine, providers, public_url=""):
     engine.provider_version = version
     with providers.pool.connection() as c:
         engine.store.put(c, "dirty", time())
-
 
 def main():
     config = dict(os.environ)
@@ -220,7 +216,6 @@ def main():
     gate = create_gate(pool, config, providers)
     Thread(target=serve, args=(gate,), kwargs=dict(port=8081, threads=12), daemon=True).start()
     serve(app, port=8080, threads=32, connection_limit=512, expose_tracebacks=False)
-
 
 if __name__ == "__main__":
     main()

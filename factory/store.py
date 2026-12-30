@@ -37,7 +37,6 @@ CREATE SEQUENCE IF NOT EXISTS ticket_seq START 100000000000;
 CREATE TABLE IF NOT EXISTS repo_tickets(repo text NOT NULL, issue_number bigint NOT NULL,
  number bigint NOT NULL UNIQUE, PRIMARY KEY (repo, issue_number));
 """
-
 class Store:
     def __init__(self, pool):
         self.pool = pool

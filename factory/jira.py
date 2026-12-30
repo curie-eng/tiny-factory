@@ -5,11 +5,9 @@ from datetime import datetime, timezone
 
 from atlassian import Jira
 from requests import HTTPError, RequestException, Session
-
 from .domain import dedupe_comment, member_user, normalize_labels
 
 JIRA_URL = re.compile(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net")
-
 
 def _text(value):
     if isinstance(value, str): return value

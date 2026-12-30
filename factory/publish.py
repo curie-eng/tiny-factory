@@ -10,7 +10,6 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
 from .domain import generated_path as _generated, safe_path as _path
 
 _SOURCE_META = ".tiny-factory-meta.json"
@@ -25,7 +24,6 @@ _SHA_RE = re.compile(r"[a-f0-9]{40}")
 
 _MARKERS = ("<<<<<<<", "=======", ">>>>>>>", "|||||||")
 _MARKER_RE = re.compile(rb"(?m)^(?:<<<<<<<|>>>>>>>|=======|\|{7})(?: |$)")
-
 
 class PublicationUnconfirmed(ValueError):
     def __init__(self, sha, number):

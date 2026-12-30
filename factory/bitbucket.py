@@ -7,12 +7,10 @@ from urllib.parse import urlsplit
 
 from atlassian.bitbucket import Cloud
 from requests import HTTPError, RequestException, Session
-
 from .domain import dedupe_comment, member_user
 
 STATES = ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]
 _data = lambda obj: obj.data if hasattr(obj, "data") else obj
-
 
 class _Session(Session):
     def request(self, *args, **kwargs):

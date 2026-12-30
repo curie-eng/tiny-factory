@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+shell_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
+}
 NO_UP=0
 TARGET=""
 for arg in "$@"; do
@@ -14,6 +19,7 @@ done
 TARGET="${TARGET:-.}"; [ -d "$TARGET" ] || { printf 'Not a directory: %s\n' "$TARGET" >&2; exit 1; }
 TARGET=$(CDPATH= cd -- "$TARGET" && pwd) && RELEASE_TAG="${RELEASE_TAG:-latest}"
 COMPOSE_FILE=""
+STATE_DIR=""
 case "$0" in
   */*) [ ! -f "$SCRIPT_DIR/docker-compose.yml" ] || COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml" ;;
 esac
@@ -48,6 +54,17 @@ slug=$(printf '%s' "${TF_REPO##*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9
 TF_ADMIN_USER="${TF_ADMIN_USER:-admin}"; TF_ALLOWED_LOGINS="${TF_ALLOWED_LOGINS:-$TF_ADMIN_USER}"
 TF_ADMIN_PASSWORD="${TF_ADMIN_PASSWORD:-$(openssl rand -hex 16)}"
 TF_WORKER_SECRET="${TF_WORKER_SECRET:-$(openssl rand -hex 32)}"
+remote_docker=0
+if [ -n "${DOCKER_HOST:-}" ]; then
+  case "$DOCKER_HOST" in
+    unix://*) ;;
+    *)
+      remote_docker=1
+      printf 'Warning: DOCKER_HOST is set to %s; containers will run on that remote host, not localhost.\n' \
+        "$DOCKER_HOST" >&2
+      ;;
+  esac
+fi
 DOCKER_GID="${DOCKER_GID:-}"
 if [ -z "$DOCKER_GID" ]; then
   DOCKER_GID=$(docker run --rm \
@@ -66,46 +83,87 @@ AGENT_IMAGE="$BASE_WORKER"; ctx=""
 trap '[ -z "$ctx" ] || rm -rf -- "$ctx"' EXIT INT TERM
 write_pyproject_parser() {
   cat <<'PY'
-import re, sys
-try: import tomllib
-except ModuleNotFoundError: import tomli as tomllib
-with open(sys.argv[1], "rb") as fh: data = tomllib.load(fh)
-norm = lambda k: re.sub(r"[-_.]+", "-", k).lower()
+import re
+import sys
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+with open(sys.argv[1], "rb") as fh:
+    data = tomllib.load(fh)
+
+def norm(key):
+    return re.sub(r"[-_.]+", "-", key).lower()
+
 def table(val, name):
-    if val is None: return {}
-    if not isinstance(val, dict): sys.exit(f"Invalid {name} in pyproject.toml: expected table")
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        sys.exit(f"Invalid {name} in pyproject.toml: expected table")
     return {norm(k): v for k, v in val.items()}
+
 proj = table(data.get("project"), "[project]")
 opt = table(proj.get("optional-dependencies"), "project.optional-dependencies")
 groups = table(data.get("dependency-groups"), "dependency-groups")
-self_name = norm(proj["name"]) if isinstance(proj.get("name"), str) else None
-self_re = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?(.*)$")
-deps, seen_g, seen_o = [], set(), set()
+name_re = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+raw_name = proj.get("name")
+self_name = None
+if isinstance(raw_name, str) and name_re.match(raw_name):
+    self_name = norm(raw_name)
+self_re = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?(.*)$"
+)
+deps = []
+seen_g = set()
+seen_o = set()
+
 def add(items, name):
-    if items is None: return
-    if not isinstance(items, list): sys.exit(f"Invalid {name} in pyproject.toml: expected list")
+    if items is None:
+        return
+    if not isinstance(items, list):
+        sys.exit(f"Invalid {name} in pyproject.toml: expected list")
     for x in items:
         if isinstance(x, dict) and isinstance(x.get("include-group"), str) and len(x) == 1:
             g = norm(x["include-group"])
-            if g not in seen_g: seen_g.add(g); add(groups.get(g), f"dependency-groups.{g}")
+            if g not in seen_g:
+                seen_g.add(g)
+                add(groups.get(g), f"dependency-groups.{g}")
             continue
-        if not isinstance(x, str): sys.exit(f"Invalid entry in {name}: {x!r}")
+        if not isinstance(x, str):
+            sys.exit(f"Invalid entry in {name}: {x!r}")
         s = x.strip()
-        if not s: continue
-        if "\n" in s or "\r" in s or s.startswith("-") or s.endswith("\\"): sys.exit(f"Invalid dependency: {s!r}")
+        if not s:
+            continue
+        if "\n" in s or "\r" in s or s.startswith("-") or s.endswith("\\"):
+            sys.exit(f"Invalid dependency: {s!r}")
         m = self_name and self_re.match(s)
         if m and norm(m.group(1)) == self_name:
             for e in (m.group(2) or "").split(","):
                 k = norm(e.strip())
-                if k and k not in seen_o: seen_o.add(k); add(opt.get(k), f"project.optional-dependencies.{k}")
+                if k and k not in seen_o:
+                    seen_o.add(k)
+                    add(opt.get(k), f"project.optional-dependencies.{k}")
             continue
         deps.append(s)
+
 add(proj.get("dependencies"), "project.dependencies")
 for k in ("dev", "test", "tests"):
-    if k not in seen_o: seen_o.add(k); add(opt.get(k), f"project.optional-dependencies.{k}")
+    if k not in seen_o:
+        seen_o.add(k)
+        add(opt.get(k), f"project.optional-dependencies.{k}")
 for k in ("dev", "test", "tests"):
-    if k not in seen_g: seen_g.add(k); add(groups.get(k), f"dependency-groups.{k}")
-with open(sys.argv[2], "w", encoding="utf-8") as out: out.writelines(r + "\n" for r in dict.fromkeys(deps))
+    if k not in seen_g:
+        seen_g.add(k)
+        add(groups.get(k), f"dependency-groups.{k}")
+
+with open(sys.argv[2], "w", encoding="utf-8") as out:
+    out.writelines(r + "\n" for r in dict.fromkeys(deps))
+if len(sys.argv) > 3:
+    with open(sys.argv[3], "w", encoding="utf-8") as out:
+        if self_name:
+            out.write(self_name + "\n")
 PY
 }
 copy_opt() {
@@ -162,20 +220,30 @@ build_df() {
       printf 'RUN %s python3-pip python3-venv && \\\n' "$apt"
       printf '    rm -rf /var/lib/apt/lists/* && \\\n'
       printf '    python3 -m venv /opt/venv && \\\n'
-      printf '    /opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt && \\\n'
+      printf '    /opt/venv/bin/pip install --no-cache-dir \\\n'
+      printf '      -r /tmp/d/requirements.txt && \\\n'
     else
       copy_opt pyproject.toml
       write_pyproject_parser > "$ctx/deps.py"
       printf 'COPY pyproject.toml deps.py /tmp/d/\n'
       printf 'RUN %s python3-pip python3-venv && \\\n' "$apt"
       printf '    rm -rf /var/lib/apt/lists/* && \\\n'
-      printf '    python3 /tmp/d/deps.py /tmp/d/pyproject.toml /tmp/d/requirements.txt && \\\n'
+      printf '    python3 /tmp/d/deps.py /tmp/d/pyproject.toml \\\n'
+      printf '      /tmp/d/requirements.txt /tmp/d/self_pkg.txt && \\\n'
       printf '    python3 -m venv /opt/venv && \\\n'
-      printf '    { [ ! -s /tmp/d/requirements.txt ] || \\\n'
-      printf '      /opt/venv/bin/pip install --no-cache-dir -r /tmp/d/requirements.txt; } && \\\n'
+      printf '    if [ -s /tmp/d/requirements.txt ]; then \\\n'
+      printf '      /opt/venv/bin/pip install --no-cache-dir \\\n'
+      printf '        -r /tmp/d/requirements.txt; \\\n'
+      printf '    fi && \\\n'
+      printf '    if [ -s /tmp/d/self_pkg.txt ]; then \\\n'
+      printf '      /opt/venv/bin/pip uninstall -y -r /tmp/d/self_pkg.txt; \\\n'
+      printf '    fi && \\\n'
     fi
     printf '    chmod -R a+rX /opt/venv && rm -rf /tmp/d\n'
     printf 'ENV PATH=/opt/venv/bin:$PATH\n'
+    if [ -d "$TARGET/src" ]; then
+      printf 'ENV PYTHONPATH=src\n'
+    fi
   fi
   printf 'USER agent\nENTRYPOINT ["python3", "/app/factory/worker.py"]\n'
 }
@@ -199,9 +267,25 @@ chmod 600 "$ENV_FILE"
 if [ "$NO_UP" -ne 1 ]; then
   docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
 fi
-printf 'Open http://localhost:8080 as %s (env written to %s; credentials not printed).\n' \
-  "$TF_ADMIN_USER" "$ENV_FILE"
+if [ "$remote_docker" -eq 1 ]; then
+  printf 'Open port 8080 on remote Docker host %s (DOCKER_HOST) as %s ' \
+    "$DOCKER_HOST" "$TF_ADMIN_USER"
+  printf '(env written to %s; credentials not printed).\n' "$ENV_FILE"
+else
+  printf 'Open http://localhost:8080 as %s (env written to %s; credentials not printed).\n' \
+    "$TF_ADMIN_USER" "$ENV_FILE"
+fi
 printf 'Next at /admin: configure ticket source, code host, model, labels, your GitHub login under People,\n'
 printf 'and add tiny-factory.yaml on the default branch.\n'
-printf 'Teardown: docker compose --env-file "%s" -f "%s" down -v\n' \
-  "$ENV_FILE" "$COMPOSE_FILE"
+printf 'Teardown: docker compose --env-file %s -f %s down -v' \
+  "$(shell_quote "$ENV_FILE")" "$(shell_quote "$COMPOSE_FILE")"
+if [ -n "$ctx" ]; then
+  printf '; docker rmi %s 2>/dev/null || true' "$(shell_quote "$AGENT_IMAGE")"
+fi
+if [ -n "$STATE_DIR" ]; then
+  printf '; rm -f -- %s %s && { rmdir %s 2>/dev/null || true; }\n' \
+    "$(shell_quote "$ENV_FILE")" "$(shell_quote "$COMPOSE_FILE")" \
+    "$(shell_quote "$STATE_DIR")"
+else
+  printf '; rm -f -- %s\n' "$(shell_quote "$ENV_FILE")"
+fi

@@ -10,17 +10,14 @@ from urllib.parse import urlsplit
 
 import httpx
 from cryptography.fernet import Fernet
-
 from .domain import valid_model
 
 _STALE = "Settings changed. Reload Admin before saving."
-
 
 class InvalidSetup(Exception): pass
 def _require(ok, message):
     if not ok: raise InvalidSetup(message)
 def _has_table(c, name): return bool(c.execute("SELECT to_regclass(%s) AS t", (name,)).fetchone()["t"])
-
 
 def public_ip(value):
     try:
@@ -46,7 +43,6 @@ def model_url(raw):
     host = parsed.hostname.lower()
     netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port is not None and port != 443 else "")
     return f"https://{netloc}{parsed.path.rstrip('/')}", host, port or 443
-
 
 def model_addresses(host, port):
     try: infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)

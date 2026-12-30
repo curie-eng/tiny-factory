@@ -10,7 +10,15 @@ Zero-clone trial from an existing repository checkout:
 curl -fsSL https://raw.githubusercontent.com/curie-eng/tiny-factory/main/deploy/try.sh | sh -s -- .
 ```
 
-Set `RELEASE_TAG=<tag>` (default `latest`) to pin a release, and tear down with `docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" down -v` (the script prints the resolved command). Standalone mode downloads `docker-compose.yml` and writes `.env.try` under `${TF_TRY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tiny-factory}` without touching the target repository.
+Set `RELEASE_TAG=<tag>` (default `latest`) to pin a release. Standalone mode downloads `docker-compose.yml` and writes `.env.try` under `${TF_TRY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tiny-factory}` without touching the target repository. Tear down and remove the generated files with:
+
+```sh
+docker compose --env-file ~/.local/state/tiny-factory/.env.try -f ~/.local/state/tiny-factory/docker-compose.yml down -v
+rm -f ~/.local/state/tiny-factory/.env.try ~/.local/state/tiny-factory/docker-compose.yml && \
+  { rmdir ~/.local/state/tiny-factory 2>/dev/null || true; }
+```
+
+If `deploy/try.sh` built a local worker image, remove it too with `docker rmi tiny-factory-worker-<repo>:local` (substitute your repository slug for `<repo>`). To try a repository you do not own, use a fork so you can install the GitHub App and commit `tiny-factory.yaml` on the default branch.
 
 Try Tiny Factory on macOS (Docker Desktop, OrbStack, or Colima) or Linux in about 90 seconds without Kubernetes or local TLS certificates. The Compose file runs PostgreSQL 16 and one engine container bound to `127.0.0.1:8080`, mounts the Docker socket so the engine can launch worker containers, and puts workers on an `internal: true` network named `factory-gate` where they can reach only `factory:8081` and no external internet.
 

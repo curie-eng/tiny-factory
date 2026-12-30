@@ -6,12 +6,10 @@ import json
 import math
 import re
 import time
-
 import httpx
 from flask import Flask, Response, abort, g, request
 from psycopg.types.json import Jsonb
 from werkzeug.exceptions import HTTPException
-
 from .domain import scrub_secrets
 
 NOW = "floor(extract(epoch from clock_timestamp()))::bigint"
@@ -27,7 +25,6 @@ def _rate(value):
     try: number = float(value)
     except (TypeError, ValueError): return None
     return number if math.isfinite(number) and number >= 0 else None
-
 
 def usage_cost(usage, prices, reserve):
     if not isinstance(usage, dict): return reserve
@@ -49,7 +46,6 @@ def scrub(value):
     try: return scrub_secrets(value, g.secrets, reject_null=True)
     except (ValueError, UnicodeEncodeError): abort(400)
 
-
 def body():
     try:
         data = request.get_json(silent=True)
@@ -57,7 +53,6 @@ def body():
         json.dumps(data, allow_nan=False)
         return scrub(data)
     except (ValueError, RecursionError): abort(400)
-
 
 def create_gate(db, config, providers=None):
     app = Flask(__name__, static_folder=None)
@@ -216,7 +211,6 @@ def create_gate(db, config, providers=None):
         return reply
 
     return app
-
 
 def upstream(providers, base, key, encoded, deadline):
     end = min(time.time() + 120, deadline)

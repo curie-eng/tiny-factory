@@ -2,9 +2,7 @@
 import hashlib
 import hmac
 import time
-
 from flask import Flask, request
-
 
 def hooks(store, repo, github=b"", linear=b"", jira=b"", bitbucket=b""):
     app = Flask(__name__, static_folder=None)

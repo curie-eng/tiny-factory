@@ -11,7 +11,6 @@ def now():
 
 def safe(text):
     return text.replace("<!--", "<!\u200b--").replace("@", "@\u200b")
-
 def _check(condition, message):
     if not condition: raise ValueError(message)
 

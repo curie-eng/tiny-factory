@@ -5,11 +5,9 @@ from datetime import datetime
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
-
 from .domain import dedupe_comment, member_user, normalize_labels
 
 MARKER = re.compile(r"<!--[^>]{1,200}-->")
-
 
 class Linear:
     login = "factory[bot]"
