@@ -13,6 +13,14 @@ from support import fits, login, save_ticket, seed_tickets, serve
 from test_engine import system
 
 
+def wait_admin_loaded(page):
+    expect(page.locator(".providers")).not_to_contain_text("Loading connections")
+    expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
+    expect(page.locator("[data-repo-list]")).not_to_contain_text("Loading repositories")
+    expect(page.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
+    expect(page.locator(".label-picker-value")).not_to_have_text("Loading labels…")
+
+
 @pytest.fixture(scope="session")
 def _chromium():
     with sync_playwright() as playwright:
@@ -1585,27 +1593,27 @@ def test_admin_connections_order_required_layout_and_github_label_refresh(system
         expect(model.get_by_label("Default model", exact=True)).to_be_hidden()
         workflow = page.locator("section").filter(has=page.get_by_role("heading", name="Workflow"))
         expect(workflow.get_by_label("Default model", exact=True)).to_have_count(0)
-        repo = page.locator(".field:has([data-admin-repo])").bounding_box()
-        labels = page.locator(".field:has(.label-picker)").bounding_box()
-        assert abs(repo["y"] - labels["y"]) < 2 and repo["x"] < labels["x"]
+        code = page.locator("[data-provider-row=code]")
+        expect(code.locator("[data-repo-list] [data-repo-row]").first).to_contain_text("Primary")
+        expect(code.locator(".label-picker")).to_be_visible()
         admin = page.locator(".admin-wrap").bounding_box()
         assert 900 < admin["width"] <= 920
         expect(page.locator(".label-picker-value")).to_have_text("old-label")
-        code = page.locator("[data-provider-row=code]")
         code.get_by_text("Set up", exact=True).click()
         code.get_by_role("button", name="Connect", exact=True).click()
         expect(page.locator(".providers > .hint")).to_contain_text("settings saved")
         expect(page.locator(".label-picker-value")).to_have_text("fresh-label")
+        wait_admin_loaded(page)
         fits(page)
 
         phone = login(browser, origin, "alex", 360, errors)
         phone.route("**/api/providers", providers_route)
         phone.route("**/api/labels", labels_route)
         phone.goto(origin + "/admin")
+        wait_admin_loaded(phone)
         fits(phone)
-        repo_p = phone.locator(".field:has([data-admin-repo])").bounding_box()
-        labels_p = phone.locator(".field:has(.label-picker)").bounding_box()
-        assert labels_p["y"] > repo_p["y"] + repo_p["height"]
+        phone_code = phone.locator("[data-provider-row=code]")
+        expect(phone_code.locator(".label-picker")).to_be_visible()
         assert phone.locator(".label-picker-toggle").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
         assert not errors
 
@@ -2348,12 +2356,14 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path, browser):
             page.goto(origin + "/admin")
             section = page.locator(".tokens-sec")
             expect(section).to_be_visible()
-            expect(page.locator(".providers")).not_to_contain_text("Loading connections")
-            expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
-            expect(page.locator("[data-repo-list]")).not_to_contain_text("Loading repositories")
-            expect(section.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
+            wait_admin_loaded(page)
+            toggle = section.get_by_role("button", name="+ Create token", exact=True)
+            expect(toggle).to_be_visible()
+            expect(section.get_by_label("Token name")).to_be_hidden()
+            assert section.locator("[data-token-list]").bounding_box()["y"] < toggle.bounding_box()["y"]
             fits(page)
             assert "[redacted]" not in section.locator(".form-sec-head p").inner_text()
+            toggle.click()
             expect(section.locator("[data-token-role] option")).to_have_text(["viewer", "member", "admin", "intake"])
             expect(section.get_by_label("Role")).to_have_value("member")
             name_box, create_box = page.evaluate("""() => {
@@ -2383,10 +2393,7 @@ def test_admin_api_tokens_desktop_and_phone(system, tmp_path, browser):
             expect(page.locator(".toast")).to_contain_text("Copied")
             assert page.request.get(origin + "/api/state", headers={"Authorization": "Bearer " + token}).status == 200
             page.reload()
-            expect(page.locator(".providers")).not_to_contain_text("Loading connections")
-            expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
-            expect(page.locator("[data-repo-list]")).not_to_contain_text("Loading repositories")
-            expect(section.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
+            wait_admin_loaded(page)
             expect(section.locator("[data-token-secret]")).to_be_hidden()
             assert token not in page.content()
             row = section.locator("[data-token-row]").filter(has_text=f"agent-{width}")
@@ -2423,19 +2430,21 @@ def test_admin_repos_desktop_and_phone(system, tmp_path, browser):
         for width in (1280, 360):
             page = login(browser, origin, "alex", width, errors)
             page.goto(origin + "/admin")
-            expect(page.locator(".providers")).not_to_contain_text("Loading connections")
-            expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
-            section = page.locator(".repos-sec")
+            wait_admin_loaded(page)
+            section = page.locator("[data-provider-row=code]")
             expect(section).to_be_visible()
+            expect(page.get_by_role("heading", name="Repository", exact=True)).to_have_count(0)
+            expect(page.get_by_role("heading", name="Repositories", exact=True)).to_have_count(0)
             repo_list = section.locator("[data-repo-list]")
-            expect(repo_list).not_to_contain_text("Loading repositories")
-            expect(page.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
             primary = node.repo
             primary_row = repo_list.locator("[data-repo-row]").filter(has_text=primary)
             expect(primary_row).to_contain_text("Primary")
+            expect(primary_row.locator(".label-picker")).to_be_visible()
             expect(primary_row.locator("[data-repo-remove]")).to_have_count(0)
+            expect(section.get_by_label("Repository", exact=True)).to_be_hidden()
             fits(page)
             slug = f"acme/secondary-{width}"
+            section.get_by_role("button", name="+ Add repository", exact=True).click()
             section.get_by_label("Repository", exact=True).fill(slug)
             section.get_by_label("Worker image (optional)").fill("registry.example/worker:v2")
             section.get_by_label("Labels (optional)").fill("bug, ops")
@@ -2446,7 +2455,7 @@ def test_admin_repos_desktop_and_phone(system, tmp_path, browser):
             expect(row).to_contain_text("bug")
             expect(row).to_contain_text("ops")
             repo_box = page.evaluate("""(slug) => {
-                const row = [...document.querySelectorAll('.repos-sec [data-repo-row]')]
+                const row = [...document.querySelectorAll('[data-provider-row=code] [data-repo-row]')]
                     .find((el) => el.dataset.repoRow === slug);
                 if (!row) return null;
                 const rb = row.getBoundingClientRect();
@@ -2457,15 +2466,12 @@ def test_admin_repos_desktop_and_phone(system, tmp_path, browser):
             assert repo_box["row"]["height"] <= 96
             fits(page)
             page.reload()
-            expect(page.locator(".providers")).not_to_contain_text("Loading connections")
-            expect(page.locator("[data-lesson-list]")).not_to_contain_text("Loading lessons")
-            expect(page.locator("[data-repo-list]")).not_to_contain_text("Loading repositories")
-            expect(page.locator("[data-token-list]")).not_to_contain_text("Loading tokens")
-            row = page.locator(".repos-sec [data-repo-row]").filter(has_text=slug)
+            wait_admin_loaded(page)
+            row = page.locator("[data-provider-row=code] [data-repo-row]").filter(has_text=slug)
             expect(row).to_be_visible()
             expect(row).to_contain_text("registry.example/worker:v2")
             repo_box = page.evaluate("""(slug) => {
-                const row = [...document.querySelectorAll('.repos-sec [data-repo-row]')]
+                const row = [...document.querySelectorAll('[data-provider-row=code] [data-repo-row]')]
                     .find((el) => el.dataset.repoRow === slug);
                 if (!row) return null;
                 const rb = row.getBoundingClientRect();
@@ -2477,7 +2483,7 @@ def test_admin_repos_desktop_and_phone(system, tmp_path, browser):
             fits(page)
             row.get_by_role("button", name="Remove").click()
             expect(page.locator(".toast")).to_contain_text("Repository removed")
-            expect(page.locator(".repos-sec [data-repo-row]").filter(has_text=slug)).to_have_count(0)
+            expect(page.locator("[data-provider-row=code] [data-repo-row]").filter(has_text=slug)).to_have_count(0)
             fits(page)
             page.close()
         assert not errors
@@ -2668,6 +2674,7 @@ def test_repo_links_github_desktop_and_phone(system, tmp_path, browser):
             expect(admin).to_have_attribute("href", "https://github.com/org/project")
             expect(admin).to_have_attribute("target", "_blank")
             expect(admin).to_have_attribute("rel", "noopener noreferrer")
+            wait_admin_loaded(page)
             fits(page)
         assert not errors
 
@@ -2718,6 +2725,7 @@ def test_repo_links_bitbucket_and_invalid_slugs(system, tmp_path, browser):
             admin = page.locator(".admin-head [data-repo]")
             expect(admin).to_have_text(slug)
             assert admin.evaluate("el => el.tagName === 'SPAN' && !el.hasAttribute('href')")
+            wait_admin_loaded(page)
             fits(page)
             assert not errors
 
@@ -2728,6 +2736,9 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
     node.sync()
     first = node.create_lesson({"text": "Keep tests focused", "target_step": "PR Review"}, "alex")
     second = node.create_lesson({"text": "Dismiss this rule"}, "alex")
+    long_lesson = ("Keep long lessons readable in the admin card by wrapping every line cleanly without horizontal scrolling or clipping. "
+        "Additional detail keeps the card readable even on wide screens: token " + "x" * 30).strip()
+    node.create_lesson({"text": long_lesson}, "alex")
     calls = []
     repo.create_issue = lambda title, body, labels, marker: calls.append((title, body, labels, marker)) or dict(
         number=55, html_url="https://test/55", title=title, body=body, labels=labels)
@@ -2735,20 +2746,59 @@ def test_workflow_lessons_admin_and_detail_capture(system, tmp_path, browser):
     with serve(node, pool, tmp_path) as origin:
         page = login(browser, origin, "alex", 1280, errors)
         page.goto(origin + "/admin")
+        wait_admin_loaded(page)
         lessons = page.locator("[data-lessons]")
-        row = lessons.locator("[data-lesson-row]").filter(has=page.locator('input[value="Keep tests focused"]'))
+        long_row = lessons.locator("[data-lesson-row]").filter(has_text="wide screens")
+        long_text = long_row.locator(".lesson-text")
+        expect(long_text).to_have_text(long_lesson)
+        assert "x" * 30 in long_text.inner_text()
+        row = lessons.locator("[data-lesson-row]").filter(has_text="Keep tests focused")
+        expect(row.locator(".lesson-text")).to_have_text("Keep tests focused")
+        expect(row.locator(".lesson-meta")).to_contain_text("manual")
+        expect(row.get_by_label("Lesson text")).to_be_hidden()
+        row.get_by_role("button", name="Edit", exact=True).click()
+        expect(row.locator(".lesson-edit")).to_be_visible()
         expect(row.get_by_label("Lesson text")).to_have_value("Keep tests focused")
+        expect(row.get_by_label("Target step")).to_have_value("PR Review")
+        expect(row.get_by_role("button", name="Promote", exact=True)).to_be_disabled()
+        expect(row.get_by_role("button", name="Dismiss", exact=True)).to_be_disabled()
+        for width in (1280, 360):
+            page.set_viewport_size(dict(width=width, height=800))
+            expect(lessons.locator("[data-lesson-row]")).to_have_count(3)
+            expect(row.locator(".lesson-edit")).to_be_visible()
+            metrics = long_text.evaluate("""el => {
+                const cs = getComputedStyle(el), r = el.getBoundingClientRect();
+                return { whiteSpace: cs.whiteSpace, overflow: cs.overflow,
+                    scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+                    height: r.height, lineHeight: parseFloat(cs.lineHeight) || 0 };
+            }""")
+            assert metrics["whiteSpace"] in ("pre-wrap", "pre-line")
+            assert metrics["overflow"] != "hidden"
+            assert metrics["scrollWidth"] <= metrics["clientWidth"] + 1
+            assert metrics["height"] > metrics["lineHeight"] * 1.5
+            fits(page)
+        page.set_viewport_size(dict(width=1280, height=800))
+        row.get_by_label("Lesson text").fill("Discard this")
+        row.get_by_label("Target step").fill("Other step")
+        row.get_by_role("button", name="Cancel", exact=True).click()
+        expect(row.locator(".lesson-edit")).to_be_hidden()
+        row.get_by_role("button", name="Edit", exact=True).click()
+        expect(row.get_by_label("Lesson text")).to_have_value("Keep tests focused")
+        expect(row.get_by_label("Target step")).to_have_value("PR Review")
         row.get_by_label("Lesson text").fill("Keep tests tight")
-        row.get_by_role("button", name="Save").click()
-        expect(lessons.locator("[data-lesson-row]").filter(has=page.locator('input[value="Keep tests tight"]'))).to_have_count(1)
+        row.get_by_label("Target step").fill("Implement")
+        row.get_by_role("button", name="Save", exact=True).click()
+        row = lessons.locator("[data-lesson-row]").filter(has_text="Keep tests tight")
+        expect(row.locator(".lesson-text")).to_have_text("Keep tests tight")
         assert node.lessons()[0]["text"] == "Keep tests tight"
-        lessons.locator("[data-lesson-row]").filter(has=page.locator('input[value="Keep tests tight"]')).get_by_role("button", name="Promote").click()
+        assert node.lessons()[0]["target_step"] == "Implement"
+        row.get_by_role("button", name="Promote", exact=True).click()
         link = lessons.locator('[data-lesson-issue="%s"]' % first["id"])
         expect(link).to_have_attribute("href", "https://test/55")
         assert node.lessons()[0]["status"] == "promoted" and len(calls) == 1
-        dismiss_row = lessons.locator("[data-lesson-row]").filter(has=page.locator('input[value="Dismiss this rule"]'))
-        dismiss_row.get_by_role("button", name="Dismiss").click()
-        expect(lessons.locator("[data-lesson-row]")).to_have_count(1)
+        dismiss_row = lessons.locator("[data-lesson-row]").filter(has_text="Dismiss this rule")
+        dismiss_row.get_by_role("button", name="Dismiss", exact=True).click()
+        expect(lessons.locator("[data-lesson-row]")).to_have_count(2)
         assert node.lessons()[1]["status"] == "dismissed"
         page.goto(origin + "/t/7")
         page.get_by_label("Lesson text").fill("Use explicit errors")
