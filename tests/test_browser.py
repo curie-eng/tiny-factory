@@ -2346,6 +2346,52 @@ def test_running_ticket_steps_strip_paths_and_format_decision_json(system, tmp_p
         assert not errors
 
 
+def test_live_output_appends_and_preserves_detail_scroll_without_new_lines_button(system, tmp_path, browser):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    seed_tickets(node, [
+        {"number": 75, "title": "Live output scroll", "status": "running", "updated_at": now},
+    ])
+    save_ticket(node, 75, run=1, started_at=now - 30)
+    with pool.connection() as conn:
+        for offset in range(32):
+            conn.execute(
+                "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                (75, 1, now - 20 + offset, "say", f"Initial live output line {offset}"),
+            )
+    errors = []
+    with serve(node, pool, tmp_path) as origin:
+        page = login(browser, origin, "alex", 1280, errors)
+        page.set_viewport_size({"width": 1280, "height": 600})
+        page.goto(origin + "/t/75")
+        line = page.locator('.work-line[data-ticket="75"]')
+        line.locator(".work-toggle").click()
+        steps = line.locator(".live-steps")
+        expect(steps).to_contain_text("Initial live output line 31")
+        expect(page.locator(".live-new, [data-action='live-newest']")).to_have_count(0)
+        expect(page.get_by_role("button", name=re.compile("new lines", re.I))).to_have_count(0)
+        pane = page.locator(".detail-pane")
+        assert pane.evaluate("el => el.scrollHeight > el.clientHeight")
+        pane.evaluate("el => { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); }")
+        expect(page.locator(".chat-latest")).to_be_visible()
+        with pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO logs(ticket,run,at,kind,body) VALUES (%s,%s,%s,%s,%s)",
+                (75, 1, int(time.time()), "say", "Appended live output line"),
+            )
+        save_ticket(node, 75, summary="Live output appended")
+        expect(steps).to_contain_text("Appended live output line")
+        expect(steps).to_contain_text("Initial live output line 0")
+        assert abs(pane.evaluate("el => el.scrollTop") - 120) <= 2
+        expect(page.locator(".live-new, [data-action='live-newest']")).to_have_count(0)
+        expect(page.get_by_role("button", name=re.compile("new lines", re.I))).to_have_count(0)
+        appended = steps.locator(".live-step", has_text="Appended live output line")
+        appended.scroll_into_view_if_needed()
+        expect(appended).to_be_visible()
+        assert not errors
+
+
 def test_needs_rows_render_directly(system, tmp_path, browser):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
@@ -2951,6 +2997,9 @@ def test_non_admin_readonly_config_and_decision_options(system, tmp_path, browse
         expect(viewer.locator("[data-config-view]")).to_be_visible()
         expect(viewer.locator(".config-ro-banner")).to_contain_text("Read-only configuration")
         expect(viewer.locator("[data-config-repo]")).to_have_text("org/project")
+        config = viewer.locator("[data-config-view]")
+        expect(config.get_by_role("heading", name="Repository", exact=True)).to_be_visible()
+        expect(config.get_by_role("heading", name=re.compile(r"^(Limits|Pull requests|Workflow)$"))).to_have_count(0)
         fits(viewer)
         viewer.goto(origin + "/t/7")
         expect(viewer.locator("[data-decision-options]")).to_have_count(0)

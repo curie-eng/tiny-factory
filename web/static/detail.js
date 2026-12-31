@@ -106,8 +106,6 @@ function syncLivePanel(panel, t, run, lines, initial) {
   const out = S.output, r = Number(run), isCur = r === Number(t.run);
   const vp = $('.live-viewport', panel), oldTop = vp ? vp.scrollTop : 0, wasBottom = out.autoFollow;
   renderStepList($('.live-steps', panel), t, r, lines, isActiveTicket(t) && isCur && t.status === 'running');
-  const newest = $('.live-new', panel);
-  if (newest) newest.hidden = !(isCur && out.newSincePause && !out.autoFollow);
   setAttrIf(panel, 'data-stream-state', out.streamState);
   if (!initial && vp) { vp.scrollTop = (isCur && wasBottom) ? vp.scrollHeight : oldTop; if (isCur) out.scrollTop = vp.scrollTop; }
 }
@@ -189,8 +187,7 @@ function buildWorkLine(t, run) {
     const runLines = runOutputLines(t, r);
     if ((isActiveTicket(t) && isCur) || runLines.length) {
       panel = h('section.live-panel.work-live', { 'data-live-panel': '', 'data-run': String(r), 'data-stream-state': S.output.streamState, 'aria-label': 'Steps' },
-        h('div.live-viewport', { 'data-live-viewport': '' }, h('div.live-steps')),
-        btn('button.btn.quiet.sm.live-new', { 'data-action': 'live-newest', hidden: true }, h('span', { text: 'New lines' })));
+        h('div.live-viewport', { 'data-live-viewport': '' }, h('div.live-steps')));
       syncLivePanel(panel, t, r, runLines, true);
     }
   }

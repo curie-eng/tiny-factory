@@ -115,7 +115,6 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 .q-text.md p{font:inherit; font-size:15.5px; line-height:1.55; color:inherit; margin:0 0 8px}
 .outcome > .md p{max-width:64ch; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2)}
 .step-text,.toast .toast-text{min-width:0; overflow-wrap:anywhere}
-.live-new{margin-top:8px}
 .ci-note{margin:8px 0 0; font:var(--fs-small)/var(--lh-tight) var(--font-body); color:var(--muted); max-width:62ch}
 .fixed-value{min-height:42px; display:flex; align-items:center; padding:9px 11px; font:var(--fs-base)/var(--lh-base) var(--font-body); color:var(--fg-2); background:var(--bg); border:1px solid var(--line); border-radius:var(--radius-md)}
 
