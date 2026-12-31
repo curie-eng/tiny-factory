@@ -279,7 +279,11 @@ class FakeSlackAPI:
         self.ws_url = ws_url
         self.posts = []
         self.updates = []
+        self.dms = []
+        self.opens = []
         self.fail_next = []
+        self.fail_methods = {}
+        self.fail_dm = []
         self._seq = 0
         self.web_client = FakeWebClient(self)
         self.socket_client = SocketModeClient
@@ -300,13 +304,24 @@ class FakeSlackAPI:
         if method == "apps.connections.open":
             assert token == "xapp-test"
             return FakeSlackResponse(dict(ok=True, url=self.ws_url))
+        if self.fail_methods.get(method):
+            raise SlackApiError("Slack API error", response=self.fail_methods[method].pop(0))
         if self.fail_next:
             raise SlackApiError("Slack API error", response=self.fail_next.pop(0))
+        if method == "conversations.open":
+            self.opens.append(dict(body))
+            uid = body.get("users", "U")
+            return FakeSlackResponse(dict(ok=True, channel=dict(id="D" + uid[1:].rjust(9, "0"))))
         if method == "chat.postMessage":
+            if str(body.get("channel", "")).startswith("D") and self.fail_dm:
+                raise SlackApiError("Slack API error", response=self.fail_dm.pop(0))
             self._seq += 1
             ts = f"1700000.{self._seq:03d}"
             record = dict(body, ts=ts)
-            self.posts.append(record)
+            if str(body.get("channel", "")).startswith("D"):
+                self.dms.append(record)
+            else:
+                self.posts.append(record)
             return FakeSlackResponse(dict(ok=True, ts=ts, channel=body["channel"]))
         if method == "chat.update":
             self.updates.append(dict(body))
@@ -813,3 +828,157 @@ def test_slack_mention_in_unbound_thread_includes_parent_context(slack_env):
     })
     assert engine.handle_slack(ev3) == 40
     assert len(api.replies_calls) == before
+
+
+def _slack_question_engine(slack_env, users):
+    pool, gh, publisher, jobs, cfg = slack_env
+    api = FakeSlackAPI()
+    bot = SlackBot(
+        "xoxb-test", "xapp-test", "C0123456789", users, "https://factory.test",
+        web_client=api.web_client, socket_client=api.socket_client,
+    )
+    store = Store(pool)
+    node = Engine(store, gh, gh, publisher, jobs, cfg, slack=True)
+    node.sync()
+    assert store.deliver_slack(bot) is True
+    for _ in range(4):
+        node.tick()
+    key = next(iter(jobs.started))
+    worker = create_gate(pool, {}).test_client()
+    worker.environ_base["HTTP_AUTHORIZATION"] = "Bearer " + jobs.token(*key)
+    return pool, gh, store, node, bot, api, worker
+
+
+def _post_question(worker, node, store, bot, question="Should timeout be 30s or 60s?"):
+    assert worker.post("/result", json=dict(
+        status="question", summary="Need timeout value", question=question, files={}
+    )).status_code == 200
+    node.tick()
+    assert store.deliver_slack(bot) is True
+
+
+def test_slack_dm_on_question_for_mapped_user(slack_env):
+    pool, gh, store, node, bot, api, worker = _slack_question_engine(slack_env, {"U_ALEX": "Alex"})
+    _post_question(worker, node, store, bot)
+    assert api.opens == [dict(users="U_ALEX")]
+    assert len(api.dms) == 1
+    dm = api.dms[0]
+    assert dm["channel"].startswith("D")
+    text = dm["text"] + "\n" + _blocks_text(dm["blocks"])
+    assert "#7" in text
+    assert "Should timeout be 30s or 60s?" in text
+    assert "https://factory.test/t/7" in text
+    assert "channel thread or inbox" in text
+
+
+def test_slack_dm_dedup_per_question(slack_env):
+    pool, gh, store, node, bot, api, worker = _slack_question_engine(slack_env, {"U_ALEX": "alex"})
+    _post_question(worker, node, store, bot)
+    assert len(api.dms) == 1
+    assert store.deliver_slack(bot) is False
+    assert len(api.dms) == 1
+    with store.lock(7) as c:
+        row = c.execute("SELECT * FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
+        payload = dict(row["payload"], summary="Unrelated channel edit")
+        store.upsert_slack_run(c, 7, 1, row["channel"], row["thread_ts"], payload, "edited-digest", urgent=True)
+    assert store.deliver_slack(bot) is True
+    assert len(api.updates) >= 2
+    assert len(api.dms) == 1
+    with store.lock(7) as c:
+        row = c.execute("SELECT * FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
+        payload = dict(row["payload"], question="Use which branch instead?")
+        store.upsert_slack_run(c, 7, 1, row["channel"], row["thread_ts"], payload, "new-question-digest", urgent=True)
+    assert store.deliver_slack(bot) is True
+    assert len(api.dms) == 2
+    assert "Use which branch instead?" in _blocks_text(api.dms[1]["blocks"])
+    with store.lock(7) as c:
+        row = c.execute("SELECT * FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
+        payload = dict(row["payload"], question="Use which branch instead?")
+        store.upsert_slack_run(c, 7, 2, row["channel"], row["thread_ts"], payload, "new-run-digest", urgent=True)
+    assert store.deliver_slack(bot) is True
+    assert len(api.dms) == 3
+
+
+def test_slack_dm_unmapped_and_error_isolation(slack_env, capsys):
+    pool, gh, store, node, bot, api, worker = _slack_question_engine(slack_env, {"U_OTHER": "someone"})
+    _post_question(worker, node, store, bot)
+    assert api.opens == [] and api.dms == []
+    with pool.connection() as c:
+        row = c.execute("SELECT message_ts, sent_digest, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
+        assert row["message_ts"] and row["sent_digest"]
+        assert row["dm_sent_digest"]
+    # Transient DM open failure must not lose the channel timestamp or mark the DM delivered.
+    bot2 = SlackBot(
+        "xoxb-test", "xapp-test", "C0123456789", {"U_ALEX": "alex"}, "https://factory.test",
+        web_client=api.web_client, socket_client=api.socket_client,
+    )
+    with store.lock(7) as c:
+        row = c.execute("SELECT * FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
+        payload = dict(row["payload"], started_by="alex", question="Error open question?")
+        store.upsert_slack_run(c, 7, 2, row["channel"], row["thread_ts"], payload, "error-open", urgent=True)
+    api.fail_methods["conversations.open"] = [FakeSlackResponse(dict(ok=False, error="internal_error"), status_code=503)]
+    assert store.deliver_slack(bot2) is True
+    assert api.dms == []
+    assert api.posts[-1]["ts"]
+    posts, updates = len(api.posts), len(api.updates)
+    captured = capsys.readouterr()
+    assert "Slack question DM failed" in captured.out
+    assert "Error open question?" not in captured.out + captured.err
+    assert "xoxb-test" not in captured.out + captured.err
+    with pool.connection() as c:
+        row = c.execute("SELECT message_ts, sent_digest, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=2").fetchone()
+        assert row["message_ts"] == api.posts[-1]["ts"] and row["sent_digest"]
+        assert row["dm_sent_digest"] == ""
+    with pool.connection() as c:
+        c.execute("UPDATE slack_runs SET due=now() WHERE ticket=7 AND run=2")
+    assert store.deliver_slack(bot2) is True
+    assert len(api.dms) == 1 and "Error open question?" in _blocks_text(api.dms[0]["blocks"])
+    assert len(api.posts) == posts and len(api.updates) == updates
+    with pool.connection() as c:
+        row = c.execute("SELECT message_ts, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=2").fetchone()
+        assert row["message_ts"] == api.posts[-1]["ts"] and row["dm_sent_digest"]
+
+    # Transient DM post failure also retries without losing the channel timestamp.
+    with store.lock(7) as c:
+        row = c.execute("SELECT * FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
+        payload = dict(row["payload"], started_by="alex", question="Error post question?")
+        store.upsert_slack_run(c, 7, 3, row["channel"], row["thread_ts"], payload, "error-post", urgent=True)
+    api.fail_dm.append(FakeSlackResponse(dict(ok=False, error="ratelimited"), status_code=429, headers={"Retry-After": "1"}))
+    assert store.deliver_slack(bot2) is True
+    assert len(api.dms) == 1
+    assert api.posts[-1]["ts"]
+    posts, updates = len(api.posts), len(api.updates)
+    captured = capsys.readouterr()
+    assert "Slack question DM failed" in captured.out
+    assert "Error post question?" not in captured.out + captured.err
+    assert "xoxb-test" not in captured.out + captured.err
+    with pool.connection() as c:
+        row = c.execute("SELECT message_ts, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=3").fetchone()
+        assert row["message_ts"] == api.posts[-1]["ts"] and row["dm_sent_digest"] == ""
+    with pool.connection() as c:
+        c.execute("UPDATE slack_runs SET due=now() WHERE ticket=7 AND run=3")
+    assert store.deliver_slack(bot2) is True
+    assert len(api.dms) == 2 and "Error post question?" in _blocks_text(api.dms[1]["blocks"])
+    assert len(api.posts) == posts and len(api.updates) == updates
+    with pool.connection() as c:
+        row = c.execute("SELECT message_ts, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=3").fetchone()
+        assert row["message_ts"] == api.posts[-1]["ts"] and row["dm_sent_digest"]
+
+
+def test_slack_dm_skipped_when_answer_queues_newer_run(slack_env):
+    pool, gh, store, node, bot, api, worker = _slack_question_engine(slack_env, {"U_ALEX": "alex"})
+    api.fail_methods["conversations.open"] = [FakeSlackResponse(dict(ok=False, error="internal_error"), status_code=503)]
+    _post_question(worker, node, store, bot, question="Stale question?")
+    assert api.dms == []
+    result = node.action("answer", 7, {"id": "answer-stale", "text": "Use 30s."}, "alex", "user-token")
+    assert result["ticket"]["status"] == "queued"
+    with pool.connection() as c:
+        runs = [row["run"] for row in c.execute("SELECT run FROM slack_runs WHERE ticket=7 ORDER BY run")]
+        assert runs == [1, 2]
+        c.execute("UPDATE slack_runs SET due=now() WHERE ticket=7 AND run=1")
+    while store.deliver_slack(bot):
+        pass
+    assert api.dms == []
+    with pool.connection() as c:
+        row = c.execute("SELECT dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
+        assert row["dm_sent_digest"] == ""
