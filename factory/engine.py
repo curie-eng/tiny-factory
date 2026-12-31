@@ -74,6 +74,8 @@ class Engine:
     def _repo_registered(self, c, repo):
         return (not repo or repo.lower() == self.repo.lower()
                 or bool(self.store.repo_config(repo, c)))
+    def _require_repo(self, c, repo, msg="Repository is not registered."):
+        _check(self._repo_registered(c, repo), msg)
     def _repo_labels(self, repo, settings, c=None):
         if not repo or repo.lower() == self.repo.lower():
             return settings["labels"]
@@ -240,8 +242,7 @@ class Engine:
                      else f"intake:{canonical.lower()}:{source}:{external_id}")
         lock_key = -((int(hashlib.sha256(event_key.encode()).hexdigest()[:15], 16) % (2**62 - 100)) + 100)
         with self.store.lock(lock_key) as c:
-            if not self._repo_registered(c, canonical):
-                raise ValueError("Repository is not registered.")
+            self._require_repo(c, canonical)
             if self.store.was_delivered(c, event_key):
                 existing = self._find_intake_ticket(c, event_key)
                 return dict(created=False, duplicate=True, ticket=view(existing) if existing else None)
@@ -251,12 +252,10 @@ class Engine:
             creator = self._source_tracker() if canonical.lower() == self.repo.lower() else self._for_repo(canonical)[1]
             _check(creator and hasattr(creator, "create_issue"), "The configured ticket source cannot create tickets.")
             issue = creator.create_issue(clean_title, str(body or "").strip(), chosen_labels, marker)
-        if not self._repo_registered(None, canonical):
-            raise ValueError("Repository is not registered.")
+        self._require_repo(None, canonical)
         n = self.store.resolve_ticket(self.repo, canonical, issue["number"])
         with self.store.lock(n) as c:
-            if not self._repo_registered(c, canonical):
-                raise ValueError("Repository is not registered.")
+            self._require_repo(c, canonical)
             if not self.store.delivered(c, event_key):
                 existing = self._find_intake_ticket(c, event_key) or self.store.ticket(c, n)
                 return dict(created=False, duplicate=True, ticket=view(existing) if existing else None)
@@ -456,8 +455,7 @@ class Engine:
     def change(self, c, t, cmd, fields, login, token, interface="web", source_key="", github_id=None):
         n, pr, sha = t["number"], t.get("pr_number"), fields.get("sha", "")
         registered = self._repo_registered(c, t.get("repo"))
-        if not registered and cmd not in ("stop", "cancel_merge"):
-            raise ValueError("Repository is no longer registered.")
+        _check(registered or cmd in ("stop", "cancel_merge"), "Repository is no longer registered.")
         host = self._for_repo(t.get("repo"))[0] if registered else self.host
         issue_no = t.get("issue_number", n)
         if cmd in ("message", "answer"):
@@ -650,7 +648,7 @@ class Engine:
             _check(all(x.get("status") != "dismissed" for x in selected), "Dismissed lessons cannot be promoted.")
             repo = selected[0].get("repo") or self.repo
             _check(all((x.get("repo") or self.repo).lower() == repo.lower() for x in selected), "Lessons must share a repository.")
-            _check(self._repo_registered(c, repo), "Repository is no longer registered.")
+            self._require_repo(c, repo, "Repository is no longer registered.")
             if all(x.get("status") == "promoted" and x.get("issue_number") for x in selected): return selected
             _check(all(x.get("status") == "pending" for x in selected), "Some lessons are already promoted.")
             labels = self._lesson_labels(repo, c, label)
@@ -662,7 +660,7 @@ class Engine:
         issue = creator.create_issue(title, body, labels, "<!-- tf:lesson:" + ",".join(str(i) for i in ids) + " -->")
         with self.store.lock(-6) as c:
             by_id = {x.get("id"): x for x in self.store.get("workflow_lessons", [], c=c)}
-            _check(self._repo_registered(c, repo), "Repository is no longer registered.")
+            self._require_repo(c, repo, "Repository is no longer registered.")
             _check(all(by_id.get(i) and by_id[i].get("status") == "pending" for i in ids), "Some lessons are already promoted.")
             for i in ids:
                 by_id[i].update(status="promoted", issue_number=issue.get("number"),
@@ -1255,7 +1253,7 @@ class Engine:
                     t = self.store.ticket(c, n)
                     if t.get("status") not in ACTIVE:
                         continue
-                    pickup = t.get("pickup_run", 0)
+                    pickup = t.get("run", 0)
                     try:
                         self.advance(c, t)
                         t.pop("errors", None)
@@ -1268,8 +1266,8 @@ class Engine:
                         else:
                             self.fail(c, t, str(exc) or "Agent service failed.")
                     self.save(c, t)
-                    if t.get("status") == "running" and t.get("pickup_run", 0) != pickup:
-                        pending = (t, t.get("pickup_run", 0))
+                    if t.get("status") == "running" and t.get("run", 0) != pickup:
+                        pending = (t, t.get("run", 0))
                 if pending:
                     self._pickup(*pending)
             except Exception:
@@ -1333,7 +1331,6 @@ class Engine:
             if not self.store.claim(c, n, s["max_concurrent"], now()): return
             t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0) + 1, updated_at=now(),
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
-            if t.get("kind") != "eval": t["pickup_run"] = t["run"]
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
             extra = {k: t[k] for k in ("prior_question", "prior_summary", "recent_messages", "prior_impact") if t.get(key := k)}
             cfg = self.store.repo_config(repo, c) if not primary else None
