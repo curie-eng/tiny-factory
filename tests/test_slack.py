@@ -899,7 +899,7 @@ def test_slack_dm_dedup_per_question(slack_env):
     assert len(api.dms) == 3
 
 
-def test_slack_dm_unmapped_and_error_isolation(slack_env):
+def test_slack_dm_unmapped_and_error_isolation(slack_env, capsys):
     pool, gh, store, node, bot, api, worker = _slack_question_engine(slack_env, {"U_OTHER": "someone"})
     _post_question(worker, node, store, bot)
     assert api.opens == [] and api.dms == []
@@ -920,6 +920,11 @@ def test_slack_dm_unmapped_and_error_isolation(slack_env):
     assert store.deliver_slack(bot2) is True
     assert api.dms == []
     assert api.posts[-1]["ts"]
+    posts, updates = len(api.posts), len(api.updates)
+    captured = capsys.readouterr()
+    assert "Slack question DM failed" in captured.out
+    assert "Error open question?" not in captured.out + captured.err
+    assert "xoxb-test" not in captured.out + captured.err
     with pool.connection() as c:
         row = c.execute("SELECT message_ts, sent_digest, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=2").fetchone()
         assert row["message_ts"] == api.posts[-1]["ts"] and row["sent_digest"]
@@ -928,6 +933,7 @@ def test_slack_dm_unmapped_and_error_isolation(slack_env):
         c.execute("UPDATE slack_runs SET due=now() WHERE ticket=7 AND run=2")
     assert store.deliver_slack(bot2) is True
     assert len(api.dms) == 1 and "Error open question?" in _blocks_text(api.dms[0]["blocks"])
+    assert len(api.posts) == posts and len(api.updates) == updates
     with pool.connection() as c:
         row = c.execute("SELECT message_ts, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=2").fetchone()
         assert row["message_ts"] == api.posts[-1]["ts"] and row["dm_sent_digest"]
@@ -941,6 +947,11 @@ def test_slack_dm_unmapped_and_error_isolation(slack_env):
     assert store.deliver_slack(bot2) is True
     assert len(api.dms) == 1
     assert api.posts[-1]["ts"]
+    posts, updates = len(api.posts), len(api.updates)
+    captured = capsys.readouterr()
+    assert "Slack question DM failed" in captured.out
+    assert "Error post question?" not in captured.out + captured.err
+    assert "xoxb-test" not in captured.out + captured.err
     with pool.connection() as c:
         row = c.execute("SELECT message_ts, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=3").fetchone()
         assert row["message_ts"] == api.posts[-1]["ts"] and row["dm_sent_digest"] == ""
@@ -948,6 +959,26 @@ def test_slack_dm_unmapped_and_error_isolation(slack_env):
         c.execute("UPDATE slack_runs SET due=now() WHERE ticket=7 AND run=3")
     assert store.deliver_slack(bot2) is True
     assert len(api.dms) == 2 and "Error post question?" in _blocks_text(api.dms[1]["blocks"])
+    assert len(api.posts) == posts and len(api.updates) == updates
     with pool.connection() as c:
         row = c.execute("SELECT message_ts, dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=3").fetchone()
         assert row["message_ts"] == api.posts[-1]["ts"] and row["dm_sent_digest"]
+
+
+def test_slack_dm_skipped_when_answer_queues_newer_run(slack_env):
+    pool, gh, store, node, bot, api, worker = _slack_question_engine(slack_env, {"U_ALEX": "alex"})
+    api.fail_methods["conversations.open"] = [FakeSlackResponse(dict(ok=False, error="internal_error"), status_code=503)]
+    _post_question(worker, node, store, bot, question="Stale question?")
+    assert api.dms == []
+    result = node.action("answer", 7, {"id": "answer-stale", "text": "Use 30s."}, "alex", "user-token")
+    assert result["ticket"]["status"] == "queued"
+    with pool.connection() as c:
+        runs = [row["run"] for row in c.execute("SELECT run FROM slack_runs WHERE ticket=7 ORDER BY run")]
+        assert runs == [1, 2]
+        c.execute("UPDATE slack_runs SET due=now() WHERE ticket=7 AND run=1")
+    while store.deliver_slack(bot):
+        pass
+    assert api.dms == []
+    with pool.connection() as c:
+        row = c.execute("SELECT dm_sent_digest FROM slack_runs WHERE ticket=7 AND run=1").fetchone()
+        assert row["dm_sent_digest"] == ""

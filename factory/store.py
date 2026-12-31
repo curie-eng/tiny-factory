@@ -262,42 +262,43 @@ class Store:
 
     def deliver_slack(self, slack):
         with self.pool.connection() as c:
-            row = c.execute("""SELECT * FROM slack_runs WHERE attempts < 6 AND due <= now()
-                AND (sent_digest <> digest OR (payload->>'status' = 'question' AND dm_sent_digest = ''))
+            r = c.execute("""SELECT *, NOT EXISTS (SELECT 1 FROM slack_runs n WHERE n.ticket = s.ticket AND n.run > s.run) AS no_newer
+                FROM slack_runs s WHERE attempts < 6 AND due <= now()
+                AND (sent_digest <> digest OR (payload->>'status' = 'question' AND dm_sent_digest = ''
+                     AND NOT EXISTS (SELECT 1 FROM slack_runs n WHERE n.ticket = s.ticket AND n.run > s.run)))
                 ORDER BY due, ticket, run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
-            if not row:
+            if not r:
                 return False
             try:
-                if row["sent_digest"] == row["digest"] and row["message_ts"]:
-                    channel_id, message_ts = row["channel"], row["message_ts"]
+                if r["sent_digest"] == r["digest"] and r["message_ts"]:
+                    channel_id, message_ts = r["channel"], r["message_ts"]
                 else:
-                    channel_id, message_ts = slack.send_run(row)
+                    channel_id, message_ts = slack.send_run(r)
             except Exception as exc:
-                delay = getattr(exc, "retry_after", None) or (10 * (2 ** row["attempts"]))
-                c.execute("""UPDATE slack_runs SET attempts=attempts+1, due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""", (delay, row["ticket"], row["run"]))
-                if row["attempts"] == 5:
-                    print(f"Slack run update failed for ticket {row['ticket']}", flush=True)
+                delay = getattr(exc, "retry_after", None) or (10 * (2 ** r["attempts"]))
+                c.execute("""UPDATE slack_runs SET attempts=attempts+1, due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""", (delay, r["ticket"], r["run"]))
+                if r["attempts"] == 5:
+                    print(f"Slack run update failed for ticket {r['ticket']}", flush=True)
                 return False
-            if not row["thread_ts"]:
-                self.bind_slack_thread(c, channel_id, message_ts, row["ticket"])
-            dm_digest = hashlib.sha256(f"{row['ticket']}:{row['run']}:{row['payload'].get('question', '')}".encode()).hexdigest()
-            dm = row["payload"].get("status") == "question" and row["dm_sent_digest"] != dm_digest
+            if not r["thread_ts"]:
+                self.bind_slack_thread(c, channel_id, message_ts, r["ticket"])
+            dm_digest = hashlib.sha256(f"{r['ticket']}:{r['run']}:{r['payload'].get('question', '')}".encode()).hexdigest()
+            dm = r["payload"].get("status") == "question" and r["dm_sent_digest"] != dm_digest and r["no_newer"]
+            dm_state, attempts, delay = r["dm_sent_digest"], 0, 0
             if dm:
                 try:
-                    slack.send_dm(row)
+                    slack.send_dm(r)
+                    dm_state = dm_digest
                 except Exception as exc:
-                    delay = getattr(exc, "retry_after", None) or (10 * (2 ** row["attempts"]))
+                    delay = getattr(exc, "retry_after", None) or (10 * (2 ** r["attempts"]))
                     detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-                    print(f"Slack question DM failed for ticket {row['ticket']}: {detail}", flush=True)
-                    c.execute("""UPDATE slack_runs SET channel=%s, thread_ts=COALESCE(thread_ts, %s),
-                                 message_ts=%s, sent_digest=%s, dm_sent_digest='', attempts=attempts+1,
-                                 due=now()+make_interval(secs => %s), sent_at=now() WHERE ticket=%s AND run=%s""",
-                              (channel_id, message_ts, message_ts, row["digest"], delay, row["ticket"], row["run"]))
-                    return True
+                    print(f"Slack question DM failed for ticket {r['ticket']}: {detail}", flush=True)
+                    dm_state, attempts = "", r["attempts"] + 1
             c.execute("""UPDATE slack_runs SET channel=%s, thread_ts=COALESCE(thread_ts, %s),
-                         message_ts=%s, sent_digest=%s, dm_sent_digest=%s, attempts=0, sent_at=now()
-                         WHERE ticket=%s AND run=%s""",
-                      (channel_id, message_ts, message_ts, row["digest"], dm_digest if dm else row["dm_sent_digest"], row["ticket"], row["run"]))
+                         message_ts=%s, sent_digest=%s, dm_sent_digest=%s, attempts=%s,
+                         due=now()+make_interval(secs => %s), sent_at=now() WHERE ticket=%s AND run=%s""",
+                      (channel_id, message_ts, message_ts, r["digest"], dm_state, attempts, delay,
+                       r["ticket"], r["run"]))
             return True
 
     def record_decision(self, c, kind, event_key, ticket=None, interface="", actor="", data=None, at=None):
