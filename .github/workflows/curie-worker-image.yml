@@ -32,11 +32,11 @@ jobs:
           CURIE_REF: ${{ inputs.curie_ref }}
           BASE_WORKER_TAG: ${{ inputs.base_worker_tag }}
         run: |
-          if ! printf '%s' "$CURIE_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+          if [[ "$CURIE_REF" == *$'\n'* || ! "$CURIE_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Invalid curie_ref: expected a 40-character lowercase hex commit SHA." >&2
             exit 1
           fi
-          if ! printf '%s' "$BASE_WORKER_TAG" | grep -Eq '^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$'; then
+          if [[ "$BASE_WORKER_TAG" == *$'\n'* || ! "$BASE_WORKER_TAG" =~ ^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "Invalid base_worker_tag: expected 'latest' or 'vX.Y.Z'." >&2
             exit 1
           fi
@@ -107,10 +107,12 @@ jobs:
             | tar -x -C "$snap"
           chmod -R a+rwX "$snap"
           docker run --rm --network=none --entrypoint "" -v "$snap:/work" -w /work "$image" sh -eu -c '
+            test "$(id -u)" -eq 1000
             python3 -m pytest -q packages/aci-protocol/tests/test_conformance.py packages/aci-protocol/tests/test_channel_kind.py
             python3 -c "import aci_protocol, curie_test_support, pathlib; work = pathlib.Path(\"/work\"); assert pathlib.Path(aci_protocol.__file__).resolve().is_relative_to(work), aci_protocol.__file__; assert pathlib.Path(curie_test_support.__file__).resolve().is_relative_to(work), curie_test_support.__file__; print(\"IMPORTS_FROM_WORK_OK\")"
           '
-          docker run --rm --network=none --entrypoint "" -w / "$image" python3 -c 'print("ROOT_CWD_OK")'
+          root_out=$(docker run --rm --network=none --entrypoint "" -w / "$image" sh -eu -c 'test "$(id -u)" -eq 1000 && python3 -c "import os; assert os.getcwd() == \"/\"; print(\"ROOT_CWD_OK\")"')
+          test "$root_out" = "ROOT_CWD_OK"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -133,7 +135,7 @@ jobs:
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$label_ctx/Dockerfile"
           docker build -t "$image_tag" "$label_ctx"
           docker push "$image_tag"
-          image_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_tag" | grep -F "${image_repo}@sha256:" | head -n 1)
+          image_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_tag" | grep -F "${image_repo}@sha256:" | head -n 1 || true)
           if [ -z "$image_ref" ]; then
             echo "Failed to resolve immutable digest for $image_tag" >&2
             exit 1
