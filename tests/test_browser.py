@@ -1835,7 +1835,7 @@ def test_settings_error_correction_by_keyboard(system, tmp_path, browser):
         assert not errors
 
 
-def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path, browser):
+def test_composer_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path, browser):
     (node, _), _, _, pool = system
     (tmp_path / "admin-login").write_text("alex:sample")
     now = int(time.time())
@@ -1870,6 +1870,22 @@ def test_live_refresh_preserves_chat_scroll_and_focus(system, tmp_path, browser)
         pane.evaluate("el => { el.scrollTop = 120; el.dispatchEvent(new Event('scroll')); }")
         expect(page.locator(".chat-latest")).to_be_visible()
         box = page.locator("textarea.composer-input")
+        box.fill("One line")
+        one_line = box.evaluate("el => el.getBoundingClientRect().height")
+        box.fill("Two lines\nstill growing")
+        assert box.evaluate("el => el.getBoundingClientRect().height") > one_line
+        box.fill("\n".join(f"Line {i}" for i in range(20)))
+        capped = box.evaluate("""el => {
+            el.scrollTop = 0;
+            const height = el.getBoundingClientRect().height;
+            const scrollHeight = el.scrollHeight;
+            const clientHeight = el.clientHeight;
+            el.scrollTop = scrollHeight;
+            return {height, scrollHeight, clientHeight, scrollTop: el.scrollTop};
+        }""")
+        assert capped["scrollHeight"] > capped["clientHeight"]
+        assert capped["scrollTop"] > 0
+        assert capped["height"] < capped["scrollHeight"]
         box.fill("Keep this reply")
         box.evaluate("el => el.setSelectionRange(2, 5)")
         expect(box).to_be_focused()
