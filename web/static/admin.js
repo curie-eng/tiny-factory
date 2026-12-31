@@ -485,8 +485,7 @@ function buildAdminView() {
             ...AUTO_MERGE_OPTS.map(([value, label]) => h('option', { value, selected: set.auto_merge_level === value, text: label }))),
           h('p.hint', { text: 'Shadow records decisions without merging. High impact always stays manual.' })),
         ...rules.filter(([key]) => key in set).map(([key, text, hint]) => h('div.field.wide.switch-field',
-          h('label.switch-row', h('input.switch-input', { type: 'checkbox', role: 'switch', name: key, checked: set[key] }),
-            h('span.switch-track', h('span.switch-thumb')), h('span.switch-text', text)), h('p.hint', hint))))),
+          h('label.switch-row', h('input.switch-input', { type: 'checkbox', role: 'switch', name: key, checked: set[key] }), h('span.switch-text', text)), h('p.hint', hint))))),
     adminSection('People', 'Only these people can start or answer work.', [
       h('div.people', h('div.person-head', { 'aria-hidden': 'true' }, h('span', { text: 'GitHub login' }), h('span')),
         ...(Array.isArray(set.people) ? set.people : []).map(personRow)),

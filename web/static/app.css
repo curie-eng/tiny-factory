@@ -77,7 +77,6 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
 .outcome{padding:2px 0 2px 16px; border-left:2px solid var(--info); margin-top:22px}
 .outcome.question, .outcome.stopped{border-left-color:var(--note)}
 .outcome.failure,.toast.error{border-left-color:var(--bad)}
-.outcome>p{font-size:15.5px;line-height:1.55}
 .outcome-label{display:flex; align-items:center; gap:6px; margin-bottom:6px; font:500 var(--fs-small)/var(--lh-tight) var(--font-data); color:var(--muted)}
 .q-text{max-width:64ch; font:calc(var(--fs-base) + 1px)/var(--lh-base) var(--font-body); color:var(--fg); overflow-wrap:anywhere}
 .outcome-hint{font:var(--fs-small)/var(--lh-tight) var(--font-body); color:var(--muted)}
@@ -163,7 +162,6 @@ h1{margin:0; font:var(--title-weight) 28px/1.12 var(--font-display); letter-spac
   max-width:min(92vw, 540px); padding:10px 10px 10px 14px; background:var(--raised); color:var(--fg); border:1px solid var(--line-strong);
   border-left:2px solid var(--info); border-radius:var(--radius-md); font:var(--fs-small)/var(--lh-tight) var(--font-data);
   animation:toast-in .16s ease-out}
-.toast .icon-btn{width:28px; height:28px}
 @keyframes toast-in{from{opacity:0; transform:translate(-50%, 6px)} to{opacity:1; transform:translate(-50%, 0)}}
 
 /* ---------- login ---------- */
@@ -318,13 +316,9 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
 /* ---------- admin switch ---------- */
 .switch-field > .hint{margin-top:8px; max-width:62ch}
 .switch-row{position:relative;display:flex;align-items:center;gap:12px;margin:0;cursor:pointer;min-height:34px;font-size:var(--fs-base);line-height:1.4;color:var(--fg)}
-.switch-input{position:absolute;left:0;top:50%;width:1px;height:1px;margin:0;opacity:0}
-.switch-track{position:relative;display:inline-block;flex:none;width:38px;height:22px;border:1px solid var(--line-strong);border-radius:999px;background:var(--bg);transition:background .14s ease,border-color .14s ease}
-.switch-thumb{position:absolute;left:2px;top:2px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform .14s ease,background .14s ease}
-.switch-input:checked + .switch-track{background:var(--accent);border-color:var(--accent)}
-.switch-input:checked + .switch-track .switch-thumb{transform:translateX(16px);background:var(--primary-ink)}
-.switch-input:focus-visible + .switch-track,.tab-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.switch-input:disabled + .switch-track{opacity:.55}
+.switch-input{width:18px;height:18px;flex:none;margin:0;accent-color:var(--accent)}
+.switch-input:focus-visible,.tab-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.switch-input:disabled{opacity:.55;cursor:not-allowed}
 .switch-row:has(.switch-input:disabled){cursor:not-allowed}
 .switch-text{min-width:0;font-weight:500;font-size:var(--fs-base);line-height:1.4;color:var(--fg)}
 
@@ -357,7 +351,6 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
 .work-toggle{display:flex; align-items:center; flex:1; min-width:0; border:0; text-align:left; font-size:var(--fs-small); line-height:var(--lh-tight)}
 .work-chevron{display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--muted);transition:transform .14s ease}
 .work-label{font-weight:400;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.composer-action.answer-gh-link{width:auto;min-width:0;height:auto;min-height:28px;padding:0 7px;border-color:transparent;justify-content:center}
 
 /* ---------- pizza tracker bar ---------- */
 .tracker.tracker-pizza{z-index:7}
@@ -370,8 +363,6 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
 .tracker-pizza .tracker-step[data-state="live"] .tracker-seg{background:var(--accent)}
 .tracker-pizza .tracker-step[data-state="live"] .tracker-seg::before{content:"";position:absolute;top:0;bottom:0;left:0;width:38%;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--fg) 65%,transparent),transparent);animation:tracker-sweep 1.5s linear infinite;z-index:1}
 @keyframes tracker-sweep{from{transform:translateX(-110%)}to{transform:translateX(280%)}}
-.tracker-pizza .tracker-step.is-newly-live .tracker-seg{animation:tracker-light .4s ease}
-@keyframes tracker-light{0%{opacity:.45;filter:brightness(.7)}100%{opacity:1;filter:none}}
 .tracker-pizza .tracker-step[data-step="ending"][data-end="ok"]{--end:var(--ok)}
 .tracker-pizza .tracker-step[data-step="ending"][data-end="question"]{--end:var(--note)}
 .tracker-pizza .tracker-step[data-step="ending"]:is([data-end="conflict"], [data-end="warn"], [data-state="conflict"], [data-state="stopped"]){--end:var(--warn)}
@@ -425,7 +416,6 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
 
 /* ---------- thread actions, badges and filters ---------- */
 .close-btn{justify-content:center;flex:none;width:84px;min-width:84px;max-width:84px;height:30px;min-height:30px;padding:0 6px}
-.view-pr-btn{width:92px;min-width:92px;max-width:92px;padding:0 6px}
 .row-badge{position:relative;overflow:hidden;display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px;border-radius:50%;font-size:9px;font-weight:700;line-height:1;letter-spacing:0;color:var(--primary-ink);background:var(--accent);margin-left:auto}
 .row-avatar{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%}
 .row-badge[data-tone="1"]{background:var(--info)} .row-badge[data-tone="2"],.tracker-pizza.is-work-done .tracker-step[data-state="done"] .tracker-seg::after{background:var(--ok)} .row-badge[data-tone="3"]{background:var(--warn)}
@@ -438,7 +428,6 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
 .mine-btn.is-on{color:var(--fg);background:color-mix(in srgb,var(--fg) 8%,transparent)}
 .row-live-state{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .row-live-state.is-live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:4px;vertical-align:1px;animation:pulse 2s ease-in-out infinite}
-.row-nochanges{flex:none;color:var(--warn);font-weight:500;white-space:nowrap}
 .row-right{margin-left:auto;display:flex;align-items:center;gap:5px;flex:none;min-width:0;white-space:nowrap}
 .row-num{flex:none;color:var(--muted);font-variant-numeric:tabular-nums}
 .row-right .row-badge{margin-left:0}
@@ -447,10 +436,6 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
 .thread-tabbar-wrap{padding:0 10px;flex:none;width:100%;max-width:760px;margin:0 auto;background:var(--bg)}
 .tab-panel-body{padding:16px 10px 28px;max-width:760px;margin:0 auto;width:100%}
 .chat-latest{display:inline-flex;align-items:center;justify-content:center;margin:0 auto 12px;padding:5px 10px;border:1px solid var(--line-strong);border-radius:999px;background:var(--raised);color:var(--fg);font-size:var(--fs-small);position:sticky;bottom:8px;left:50%;transform:translateX(-50%);cursor:pointer}
-.thread-actions .btn.view-pr-btn{background:var(--surface); border-color:var(--muted); color:var(--fg); height:30px; min-height:30px; font-size:var(--fs-small)}
-.thread-actions .btn.view-pr-btn:hover{background:color-mix(in srgb,var(--fg) 8%,var(--surface)); border-color:var(--fg-2)}
-.thread-actions .btn.view-pr-btn:active{background:color-mix(in srgb,var(--fg) 14%,var(--surface)); border-color:var(--fg-2)}
-.thread-actions .btn.view-pr-btn:focus-visible{border-color:var(--accent)}
 
 .tracker-pizza .tracker-step:is([data-state="off"], [data-state="not_reached"]) .tracker-seg{background:transparent;border:1px dashed var(--line-strong);box-sizing:border-box;opacity:.6}
 .tracker-pizza .tracker-step:is([data-state="off"], [data-state="not_reached"]) .tracker-seg::after{transform:scaleX(0);background:transparent}
@@ -480,8 +465,7 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
 @media (prefers-reduced-motion:reduce){
   *, *::before, *::after{animation-duration:.001ms !important; animation-iteration-count:1 !important;
     transition-duration:.001ms !important; scroll-behavior:auto !important}
-  .status-ico .is-spinning,.ci-mark.is-running,.row.is-gliding,.row-live-state.is-live::before,
-  .tracker-pizza .tracker-step.is-newly-live .tracker-seg{animation:none}
+  .status-ico .is-spinning,.ci-mark.is-running,.row-live-state.is-live::before{animation:none}
   .tracker-pizza .tracker-step[data-state="live"] .tracker-seg::before{display:none}
 }
 
@@ -600,7 +584,6 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
   .side-search{height:44px}
   .main-pane{position:fixed; inset:0; z-index:20; width:100%; height:100dvh; transform:translateX(100%); transition:transform .2s ease; background:var(--bg)}
   .app-shell.detail-open .main-pane,.app-shell.view-admin .main-pane{transform:translateX(0)}
-  .main-pane #view,.main-pane .view{height:100%}
   .main-pane .detail{padding:0 14px 24px; max-width:none}
   .thread-head{padding:10px 12px; gap:8px; align-items:center}
   .thread-head .back{display:inline-flex; min-height:40px; margin:0; flex:none; font-size:12px}
@@ -608,7 +591,7 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
   .thread-head .det-meta{gap:2px 8px}
   .thread-msg.is-person .msg-text{max-width:92%}
   .al-long,.admin-view .admin-head .det-meta .sep,.admin-view .admin-head .det-meta span:last-child,
-  .close-btn .action-label,.view-pr-btn .action-label{display:none}
+  .close-btn .action-label{display:none}
   .al-short{display:inline}
   .merge-btn, .thread-actions .merge-btn{gap:4px}
   .answer-input,.login-methods input:not([type="hidden"]),.composer-input{font-size:16px}
@@ -618,9 +601,6 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
   .admin-save{min-height:40px;padding:0 12px}
   .discard-bar{margin:10px 14px 0}
   .person-head,.person{grid-template-columns:minmax(0,1fr) 44px}
-  .switch-track{width:44px;height:26px}
-  .switch-thumb{width:20px;height:20px}
-  .switch-input:checked + .switch-track .switch-thumb{transform:translateX(18px)}
   .thread-composer{padding:8px 12px 12px}
   .lesson-capture{width:calc(100% - 24px);margin:10px auto 6px;padding:10px 12px;grid-template-columns:1fr}
   .lesson-capture [data-lesson-capture-save]{justify-self:end}
@@ -628,10 +608,9 @@ dialog.quick-overlay{margin:0;border:0;color:inherit;width:100%;height:100%;max-
   .composer-action{min-height:36px;padding:0 6px}
   .composer-send{width:36px;height:36px;min-height:36px}
   .composer-error{margin-bottom:6px}
-  .composer-action.answer-gh-link{width:auto;height:auto;min-height:36px;padding:0 6px}
   .tab-bar{gap:16px;padding-bottom:1px}
   .tab-btn{padding:10px 0 11px}
-  .close-btn,.thread-actions .btn.view-pr-btn{width:36px;min-width:36px;max-width:36px;padding:0}
+  .close-btn{width:36px;min-width:36px;max-width:36px;padding:0}
   .main-pane .view > .tracker.tracker-pizza{padding:10px 22px 2px}
   .thread-tabbar-wrap{padding:0 22px}
   .tab-panel-body{padding:12px 22px 24px}

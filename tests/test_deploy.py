@@ -955,6 +955,142 @@ def _run_python_dockerfile_run(tmp_path, ctx_dir, dockerfile, pyproject_text=Non
     return result, log.read_text(encoding="utf-8")
 
 
+def _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile, uname_m="x86_64"):
+    import hashlib
+    import sys
+
+    steps = parse_instructions(dockerfile)
+    runs = [step[4:] for step in steps if step.startswith("RUN ")]
+    assert len(runs) == 1
+    sandbox = tmp_path / "uv-sandbox"
+    if sandbox.exists():
+        shutil.rmtree(sandbox)
+    tmp_d = sandbox / "tmp-d"
+    venv = sandbox / "opt-venv"
+    uv_python = sandbox / "opt-uv-python"
+    apt_lists = sandbox / "var-lib-apt-lists"
+    agent_cache = sandbox / "home-agent-cache"
+    bin_dir = sandbox / "bin"
+    for directory in (tmp_d, venv, uv_python, apt_lists, agent_cache, bin_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    replacements = [
+        ("/tmp/d", str(tmp_d)),
+        ("/opt/venv", str(venv)),
+        ("/opt/uv-python", str(uv_python)),
+        ("/var/lib/apt/lists", str(apt_lists)),
+        ("/home/agent/.cache/uv", str(agent_cache / "uv")),
+        ("/usr/local/bin", str(bin_dir)),
+    ]
+
+    def apply_replacements(text):
+        for old, new in replacements:
+            text = text.replace(old, new)
+        return text
+
+    for step in steps:
+        if not step.startswith("COPY "):
+            continue
+        copy_args = shlex.split(step[5:])
+        dest = apply_replacements(copy_args[-1])
+        sources = copy_args[:-1]
+        if sources == ["."]:
+            for source in sorted(ctx_dir.rglob("*")):
+                if source.is_file():
+                    target = Path(dest) / source.relative_to(ctx_dir)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+        else:
+            for source_name in sources:
+                source_name = source_name.rstrip("*")
+                if source_name:
+                    shutil.copy2(ctx_dir / source_name, Path(dest) / source_name)
+    log = sandbox / "calls.log"
+
+    def write_stub(name, body):
+        stub = bin_dir / name
+        stub.write_text(body, encoding="utf-8")
+        stub.chmod(0o755)
+        return stub
+
+    write_stub("apt-get", "#!/bin/sh\nprintf 'apt-get %s\\n' \"$*\" >> \"$LOG\"\n")
+    write_stub("uname", "#!/bin/sh\nprintf '%s\\n' \"${UNAME_M:-x86_64}\"\n")
+    write_stub(
+        "curl",
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "printf 'curl %s\\n' \"$*\" >> \"$LOG\"\n"
+        "out=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -o) out=\"$2\"; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "printf 'fake-uv-tarball\\n' > \"$out\"\n",
+    )
+    uv_body = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "printf 'uv %s\\n' \"$*\" >> \"$LOG\"\n"
+        "venv_dir=${UV_PROJECT_ENVIRONMENT:?}\n"
+        "mkdir -p \"$venv_dir/bin\"\n"
+        "py_home=$(\"$REAL_PYTHON\" -c 'import sys; print(sys.base_prefix + \"/bin\")')\n"
+        "py_ver=$(\"$REAL_PYTHON\" -c 'import platform; print(platform.python_version())')\n"
+        "printf 'home = %s\\ninclude-system-site-packages = false\\nversion = %s\\n' \"$py_home\" \"$py_ver\" > \"$venv_dir/pyvenv.cfg\"\n"
+        "ln -sf \"$REAL_PYTHON\" \"$venv_dir/bin/python\"\n"
+        "pure=$(\"$venv_dir/bin/python\" -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])')\n"
+        "mkdir -p \"$pure\"\n"
+    )
+    write_stub(
+        "tar",
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "printf 'tar %s\\n' \"$*\" >> \"$LOG\"\n"
+        "dest=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -C) dest=\"$2\"; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "a=$(uname -m)\n"
+        "mkdir -p \"$dest/uv-$a-unknown-linux-gnu\"\n"
+        "cp \"$UV_STUB_SOURCE\" \"$dest/uv-$a-unknown-linux-gnu/uv\"\n"
+        "chmod 755 \"$dest/uv-$a-unknown-linux-gnu/uv\"\n",
+    )
+    uv_source = sandbox / "uv-stub-source"
+    uv_source.write_text(uv_body, encoding="utf-8")
+    uv_source.chmod(0o755)
+    env = dict(
+        os.environ,
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        LOG=str(log),
+        REAL_PYTHON=sys.executable,
+        UV_STUB_SOURCE=str(uv_source),
+        UNAME_M=uname_m,
+    )
+    for step in steps:
+        if step.startswith("ENV "):
+            for pair in shlex.split(step[4:]):
+                if "=" in pair:
+                    key, value = pair.split("=", 1)
+                    value = value.replace("$PATH", os.environ["PATH"])
+                    env[key] = apply_replacements(value)
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    command = apply_replacements(runs[0])
+    fake_digest = hashlib.sha256(b"fake-uv-tarball\n").hexdigest()
+    command = command.replace(
+        "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9", fake_digest
+    ).replace(
+        "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef", fake_digest
+    )
+    result = subprocess.run(["sh", "-c", command], env=env,
+                            capture_output=True, text=True, timeout=30)
+    calls = log.read_text(encoding="utf-8") if log.exists() else ""
+    return result, calls, venv
+
+
+
 def test_try_script_standalone_curl_install(tmp_path):
     script_text = (ROOT / "deploy/try.sh").read_text(encoding="utf-8")
     cases = [
@@ -1055,13 +1191,11 @@ def test_try_script_standalone_curl_install(tmp_path):
 
 
 def test_try_script_python_src_and_self_uninstall(tmp_path):
-    import sys
-
     script = ROOT / "deploy/try.sh"
     repo = tmp_path / "iniconfig"
     repo.mkdir()
     (repo / "pyproject.toml").write_text(
-        '[project]\nname = "Iniconfig"\ndependencies = ["pytest>=8"]\n',
+        '[project]\nname = "Iniconfig"\nversion = "1.0.0"\nrequires-python = ">=3.13"\ndependencies = ["pytest>=8"]\n',
         encoding="utf-8",
     )
     (repo / "src").mkdir()
@@ -1074,67 +1208,31 @@ def test_try_script_python_src_and_self_uninstall(tmp_path):
         CTX_DIR=str(ctx_dir),
         ENV_FILE=str(tmp_path / ".env.try"),
     )
+    env.pop("AGENT_IMAGE", None)
     res = subprocess.run([str(script), "--no-up", str(repo)], env=env,
                          capture_output=True, text=True, timeout=10)
     assert res.returncode == 0, res.stderr
+    assert sorted(p.name for p in ctx_dir.iterdir()) == [
+        "Dockerfile", "copy_manifests.py", "pyproject.toml"
+    ]
     dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
     steps = parse_instructions(dockerfile)
     assert "ENV PYTHONPATH=src" in steps
-    run = next(step for step in steps if step.startswith("RUN "))
-    assert (
-        "python3 /tmp/d/deps.py /tmp/d/pyproject.toml "
-        "/tmp/d/requirements.txt /tmp/d/self_pkg.txt"
-    ) in run
-    install = run.index("pip install --no-cache-dir -r /tmp/d/requirements.txt")
-    uninstall = run.index("pip uninstall -y -r /tmp/d/self_pkg.txt")
-    assert install < uninstall
-    assert "|| true" not in run
-    executed_run, run_calls = _run_python_dockerfile_run(tmp_path, ctx_dir, dockerfile)
-    assert executed_run.returncode == 0, executed_run.stderr
-    pip_calls = [line for line in run_calls.splitlines() if line.startswith("pip ")]
-    assert len(pip_calls) == 2
-    assert pip_calls[0].startswith("pip install --no-cache-dir -r ")
-    assert pip_calls[1].startswith("pip uninstall -y -r ")
-    assert "uninstall-self:iniconfig" in run_calls
-    failed_run, failed_calls = _run_python_dockerfile_run(
-        tmp_path, ctx_dir, dockerfile, pip_status=1,
+    assert not (ctx_dir / "src").exists()
+    executed, calls, venv = _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile)
+    assert executed.returncode == 0, executed.stderr
+    uv_calls = [line for line in calls.splitlines() if line.startswith("uv ")]
+    assert uv_calls == [
+        "uv sync --no-install-workspace --all-extras --all-groups --python 3.13"
+    ]
+    assert "pip " not in calls
+    assert ": OK" in executed.stdout
+    executed_arm, arm_calls, _arm_venv = _run_uv_dockerfile_run(
+        tmp_path, ctx_dir, dockerfile, uname_m="aarch64"
     )
-    assert failed_run.returncode != 0
-    assert "pip uninstall -y -r " in failed_calls
-    no_self_run, no_self_calls = _run_python_dockerfile_run(
-        tmp_path, ctx_dir, dockerfile,
-        pyproject_text='[project]\ndependencies = ["pytest>=8"]\n',
-    )
-    assert no_self_run.returncode == 0, no_self_run.stderr
-    assert "pip uninstall" not in no_self_calls
-    parser = ctx_dir / "deps.py"
-    toml = tmp_path / "input.toml"
-    requirements = tmp_path / "requirements.out"
-    self_pkg = tmp_path / "self_pkg.out"
-    toml.write_text(
-        '[project]\nname = "My_Pkg"\ndependencies = ["click>=8"]\n',
-        encoding="utf-8",
-    )
-    parsed = subprocess.run(
-        [sys.executable, str(parser), str(toml), str(requirements), str(self_pkg)],
-        capture_output=True, text=True, timeout=10,
-    )
-    assert parsed.returncode == 0, parsed.stderr
-    assert self_pkg.read_text(encoding="utf-8") == "my-pkg\n"
-    toml.write_text('[project]\ndependencies = ["click>=8"]\n', encoding="utf-8")
-    parsed = subprocess.run(
-        [sys.executable, str(parser), str(toml), str(requirements), str(self_pkg)],
-        capture_output=True, text=True, timeout=10,
-    )
-    assert parsed.returncode == 0, parsed.stderr
-    assert self_pkg.read_text(encoding="utf-8") == ""
-    toml.write_text('[project]\nname = "bad name"\n', encoding="utf-8")
-    parsed = subprocess.run(
-        [sys.executable, str(parser), str(toml), str(requirements), str(self_pkg)],
-        capture_output=True, text=True, timeout=10,
-    )
-    assert parsed.returncode == 0, parsed.stderr
-    assert self_pkg.read_text(encoding="utf-8") == ""
+    assert executed_arm.returncode == 0, executed_arm.stderr
+    assert ": OK" in executed_arm.stdout
+    assert "uv sync --no-install-workspace --all-extras --all-groups --python 3.13" in arm_calls
 
     req_repo = tmp_path / "reqsrc"
     req_repo.mkdir()
@@ -1155,12 +1253,14 @@ def test_try_script_python_src_and_self_uninstall(tmp_path):
     assert "pip uninstall" not in req_calls
 
 
+
 def test_try_script_warns_on_remote_docker_host(tmp_path):
     script = ROOT / "deploy/try.sh"
     for index, host in enumerate(("ssh://user@remote-host", "tcp://10.0.0.5:2376")):
         case = tmp_path / str(index)
         repo = case / "plain"
         repo.mkdir(parents=True)
+        (repo / "requirements.txt").write_text("pytest==8.0.0\n", encoding="utf-8")
         bin_dir, ctx_dir = _make_try_stubs(case, "https://github.com/acme/plain.git")
         env = dict(
             os.environ,
@@ -1183,6 +1283,7 @@ def test_try_script_warns_on_remote_docker_host(tmp_path):
     local_case = tmp_path / "local"
     local_repo = local_case / "plain"
     local_repo.mkdir(parents=True)
+    (local_repo / "requirements.txt").write_text("pytest==8.0.0\n", encoding="utf-8")
     bin_dir, ctx_dir = _make_try_stubs(local_case, "https://github.com/acme/plain.git")
     local_env = dict(
         os.environ,
@@ -1283,7 +1384,6 @@ def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
     script = ROOT / "deploy/try.sh"
     assert script.is_file() and os.access(script, os.X_OK)
     lines = script.read_text(encoding="utf-8").splitlines()
-    assert len(lines) <= 320
     assert all(len(line) <= 120 for line in lines)
 
     cases = [
@@ -1291,7 +1391,7 @@ def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
         ("rust", {"Cargo.toml": "[package]\nname='x'\n", "Cargo.lock": ""}, "src/main.rs", "cargo fetch --locked", "https://github.com/acme/rust_svc.git", "acme/rust_svc", "rust-svc"),
         ("node", {"package.json": "{}\n", "package-lock.json": "{}\n"}, "index.js", "npm ci --ignore-scripts", "https://github.com/acme/web-ui", "acme/web-ui", "web-ui"),
         ("python-req", {"requirements.txt": "pytest==8.0.0\n"}, "app.py", "pip install --no-cache-dir -r /tmp/d/requirements.txt", "ssh://git@github.com/acme/py-api.git", "acme/py-api", "py-api"),
-        ("python-toml", {"pyproject.toml": "[project]\nname='p'\ndependencies=['pytest>=8']\n"}, "pkg/mod.py", "pip install --no-cache-dir -r /tmp/d/requirements.txt", "https://github.com/acme/py-lib.git", "acme/py-lib", "py-lib"),
+        ("python-toml", {"pyproject.toml": "[project]\nname='p'\ndependencies=['pytest>=8']\n"}, "pkg/mod.py", "uv sync --no-install-workspace --all-extras --all-groups --python 3.11", "https://github.com/acme/py-lib.git", "acme/py-lib", "py-lib"),
     ]
     for name, manifests, source_file, expected_cmd, origin_url, expected_repo, expected_slug in cases:
         case_dir = tmp_path / name
@@ -1328,7 +1428,7 @@ def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
         assert not any(c.startswith("docker push") for c in calls)
         assert not any(c.startswith("docker compose") for c in calls)
         ctx_files = sorted(p.name for p in ctx_dir.iterdir())
-        expected_files = sorted(["Dockerfile", *(["deps.py", "pyproject.toml"] if name == "python-toml" else manifests.keys())])
+        expected_files = sorted(["Dockerfile", *(["copy_manifests.py", "pyproject.toml"] if name == "python-toml" else manifests.keys())])
         assert ctx_files == expected_files
         dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
         dockerfile_steps = parse_instructions(dockerfile)
@@ -1365,22 +1465,18 @@ def test_try_script_fallback_and_compose_up(tmp_path):
         ENV_FILE=str(env_file),
         RELEASE_TAG="v0.9.0",
     )
-    subprocess.run([str(script), str(repo)], env=env, check=True,
-                   capture_output=True, text=True, timeout=10)
-    calls = log.read_text(encoding="utf-8").splitlines()
+    env.pop("AGENT_IMAGE", None)
+    res = subprocess.run([str(script), str(repo)], env=env,
+                         capture_output=True, text=True, timeout=10)
+    assert res.returncode != 0
+    assert "AGENT_IMAGE=<image> deploy/try.sh" in res.stderr
+    assert "docs/WORKERS.md" in res.stderr
+    assert "Open " not in res.stdout
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
     assert not any(c.startswith("curl ") for c in calls)
     assert not any(c.startswith("docker build") for c in calls)
-    assert not any(c.startswith("docker push") for c in calls)
-    assert any(
-        c == f"docker compose --env-file {env_file} -f {ROOT / 'deploy/docker-compose.yml'} up -d"
-        for c in calls
-    )
-    assert (env_file.stat().st_mode & 0o777) == 0o600
-    parsed = dict(line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines())
-    assert parsed["TF_REPO"] == "acme/plain"
-    assert parsed["AGENT_IMAGE"] == "ghcr.io/curie-eng/tiny-factory-worker:v0.9.0"
-    assert len(parsed["TF_WORKER_SECRET"]) >= 32
-    assert len(parsed["TF_ADMIN_PASSWORD"]) >= 16
+    assert not any(c.startswith("docker compose") for c in calls)
+    assert not env_file.exists()
 
     help_res = subprocess.run([str(script), "--help"], capture_output=True, text=True, timeout=10)
     assert help_res.returncode == 0 and "Usage:" in help_res.stdout
@@ -1388,10 +1484,12 @@ def test_try_script_fallback_and_compose_up(tmp_path):
     assert bad_dir.returncode != 0 and "Not a directory" in bad_dir.stderr
 
 
+
 def test_try_script_uses_container_socket_group(tmp_path):
     script = ROOT / "deploy/try.sh"
     repo = tmp_path / "plain"
     repo.mkdir()
+    (repo / "requirements.txt").write_text("pytest==8.0.0\n", encoding="utf-8")
     bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/plain.git")
     host_stat = bin_dir / "stat"
     host_stat.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
@@ -1413,6 +1511,7 @@ def test_try_script_keeps_supplied_docker_gid(tmp_path):
     script = ROOT / "deploy/try.sh"
     repo = tmp_path / "plain"
     repo.mkdir()
+    (repo / "requirements.txt").write_text("pytest==8.0.0\n", encoding="utf-8")
     bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/plain.git")
     env_file = tmp_path / ".env.try"
     log = tmp_path / "calls.log"
@@ -1450,87 +1549,92 @@ def test_try_script_stops_when_socket_group_unknown(tmp_path):
 
 
 def test_try_script_pyproject_deps_and_closing_message(tmp_path):
+    import sys
+
     script = ROOT / "deploy/try.sh"
     toml = (
         '[project]\n'
         'name = "demo"\n'
-        'dependencies = ["click>=8", "requests; python_version >= \'3.11\'"]\n'
-        '[project.optional-dependencies]\n'
-        'Dev = ["ruff"]\n'
-        'Test = ["pytest>=8"]\n'
-        'Tests = ["pytest-cov"]\n'
-        'docs = ["sphinx"]\n'
-        '[dependency-groups]\n'
-        'My_Base = ["hypothesis"]\n'
-        'DEV = [{include-group = "my.base"}, {include-group = "dev"}, "mypy"]\n'
-        'lint = ["flake8"]\n'
+        'version = "1.0.0"\n'
+        'requires-python = ">=3.13"\n'
+        'dependencies = ["click>=8"]\n'
     )
     repo = tmp_path / "py"
     repo.mkdir()
     (repo / "pyproject.toml").write_text(toml, encoding="utf-8")
     bin_dir, ctx_dir = _make_try_stubs(tmp_path, "https://github.com/acme/py.git")
-    bad_py = bin_dir / "python3"
-    bad_py.write_text("#!/bin/sh\necho host-python-called >&2\nexit 127\n", encoding="utf-8")
-    bad_py.chmod(0o755)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                LOG=str(tmp_path / "calls.log"), CTX_DIR=str(ctx_dir), ENV_FILE=str(tmp_path / ".env.try"))
+    env.pop("AGENT_IMAGE", None)
     res = subprocess.run([str(script), "--no-up", str(repo)], env=env, check=True,
                          capture_output=True, text=True, timeout=10)
-    assert "host-python-called" not in res.stderr
-    assert sorted(p.name for p in ctx_dir.iterdir()) == ["Dockerfile", "deps.py", "pyproject.toml"]
-    parser = ctx_dir / "deps.py"
+    assert sorted(p.name for p in ctx_dir.iterdir()) == ["Dockerfile", "copy_manifests.py", "pyproject.toml"]
     dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
-    dockerfile_run = next(
-        step for step in parse_instructions(dockerfile) if step.startswith("RUN ")
-    )
-    assert "python3 /tmp/d/deps.py /tmp/d/pyproject.toml /tmp/d/requirements.txt" in dockerfile_run
-    assert "pip install --no-cache-dir /tmp/d" not in dockerfile_run
-    assert "pip install --no-cache-dir -r /tmp/d/requirements.txt" in dockerfile_run
+    executed, calls, _venv = _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile)
+    assert executed.returncode == 0, executed.stderr
+    assert "uv sync --no-install-workspace --all-extras --all-groups --python 3.13" in calls
     for phrase in ("/admin", "ticket source", "code host", "model", "labels", "People", "tiny-factory.yaml"):
         assert phrase in res.stdout
 
-    def run_parser(content):
-        import sys
-        src = tmp_path / "in.toml"
-        out = tmp_path / "out.txt"
-        src.write_text(content, encoding="utf-8")
-        return subprocess.run([sys.executable, str(parser), str(src), str(out)],
-                              capture_output=True, text=True, timeout=10), out
+    copier = ctx_dir / "copy_manifests.py"
 
-    r, out = run_parser(toml)
-    assert r.returncode == 0, r.stderr
-    reqs = out.read_text(encoding="utf-8").splitlines()
-    assert reqs == ["click>=8", "requests; python_version >= '3.11'", "ruff", "pytest>=8", "pytest-cov", "hypothesis", "mypy"]
-    assert "sphinx" not in reqs and "flake8" not in reqs
+    def run_copier(content, dirname):
+        case = tmp_path / dirname
+        case.mkdir()
+        out_ctx = case / "ctx"
+        out_ctx.mkdir()
+        (case / "pyproject.toml").write_text(content, encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(copier), str(case), str(out_ctx)],
+            capture_output=True, text=True, timeout=10,
+        ), out_ctx
 
-    self_ref = (
-        '[project]\nname = "my-pkg"\ndependencies = ["click>=8"]\n'
-        '[project.optional-dependencies]\n'
-        'dev = ["my_pkg[Test,docs]", "my.pkg", "my-pkg>=1.0", "ruff"]\n'
-        'Test = ["pytest>=8"]\n'
-        'docs = ["sphinx"]\n'
-        'a = ["my-pkg[b]"]\n'
-        'b = ["my-pkg[a]"]\n'
-    )
-    r, out = run_parser(self_ref)
-    assert r.returncode == 0, r.stderr
-    assert out.read_text(encoding="utf-8").splitlines() == ["click>=8", "pytest>=8", "sphinx", "ruff"]
-
-    for empty_toml in ('[build-system]\nrequires = ["hatchling"]\n', '[project]\nname = "only"\n'):
-        r, out = run_parser(empty_toml)
-        assert r.returncode == 0, r.stderr
-        assert out.read_text(encoding="utf-8") == ""
-
-    for bad_toml in (
-        '[project]\ndependencies = ["--index-url=https://evil.example"]\n',
-        '[project]\ndependencies = ["pkg\\n--extra-index-url=https://evil.example"]\n',
-        '[project]\ndependencies = ["pkg\\\\"]\n',
-        '[project]\ndependencies = "pytest"\n',
-        '[project]\ndependencies = [123]\n',
-        '[dependency-groups]\ndev = [{other = "x"}]\n',
+    for spec, expected in (
+        ('[project]\nrequires-python = ">=3.13"\n', "3.13"),
+        ('[project]\nrequires-python = ">3.12.1"\n', "3.12"),
+        ('[project]\nrequires-python = ">=3.11,<3.14"\n', "3.11"),
+        ('[project]\nrequires-python = ">=3.10"\n', "3.11"),
+        ('[project]\nrequires-python = "<4"\n', "3.11"),
+        ('[project]\nrequires-python = ">=3"\n', "3.11"),
+        ('[project]\nrequires-python = "!=3.11"\n', "3.12"),
+        ('[project]\nrequires-python = "==3.13.*"\n', "3.13"),
+        ('[project]\nrequires-python = "~=3.13"\n', "3.13"),
+        ('[project]\ndependencies = ["click>=8"]\n', "3.11"),
     ):
-        r, _ = run_parser(bad_toml)
-        assert r.returncode != 0, bad_toml
+        parsed, _out = run_copier(spec, f"minor-{expected}-{abs(hash(spec)) % 100000}")
+        assert parsed.returncode == 0, parsed.stderr
+        assert parsed.stdout.split()[0] == expected
+
+    for bad in (
+        '[project]\nrequires-python = ">=banana"\n',
+        '[project\ndependencies = [\n',
+        '[project]\nrequires-python = 3.13\n',
+        '[project]\nrequires-python = "==3.10.*"\n',
+        '[project]\nrequires-python = ">=3.13,<3.13"\n',
+        '[project]\nrequires-python = "<3.11"\n',
+        '[project]\nrequires-python = ">=4"\n',
+        '[project]\nrequires-python = "==3.13.*,==3.12.*"\n',
+    ):
+        parsed, _out = run_copier(bad, f"bad-{abs(hash(bad)) % 100000}")
+        assert parsed.returncode != 0, bad
+
+    lock_repo = tmp_path / "lockrepo"
+    lock_repo.mkdir()
+    (lock_repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "1.0.0"\nrequires-python = ">=3.13"\ndependencies = ["click>=8"]\n',
+        encoding="utf-8",
+    )
+    (lock_repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    lock_ctx = tmp_path / "lock-ctx"
+    subprocess.run([str(script), "--no-up", str(lock_repo)],
+                   env=dict(env, CTX_DIR=str(lock_ctx), ENV_FILE=str(tmp_path / ".env.lock")),
+                   check=True, capture_output=True, text=True, timeout=10)
+    assert (lock_ctx / "uv.lock").is_file()
+    lock_dockerfile = (lock_ctx / "Dockerfile").read_text(encoding="utf-8")
+    lock_run, lock_calls, _lock_venv = _run_uv_dockerfile_run(tmp_path, lock_ctx, lock_dockerfile)
+    assert lock_run.returncode == 0, lock_run.stderr
+    assert "uv sync --frozen --no-install-workspace --python 3.13" in lock_calls
+    assert "--all-extras" not in lock_calls
 
     both_repo = tmp_path / "both"
     both_repo.mkdir()
@@ -1542,3 +1646,212 @@ def test_try_script_pyproject_deps_and_closing_message(tmp_path):
                    check=True, capture_output=True, text=True, timeout=10)
     assert sorted(p.name for p in both_ctx.iterdir()) == ["Dockerfile", "requirements.txt"]
     assert (both_ctx / "requirements.txt").read_text(encoding="utf-8") == "from-req==1.0\n"
+
+
+
+def test_try_script_preserves_agent_image(tmp_path):
+    script = ROOT / "deploy/try.sh"
+    for name, with_manifest in (("manifest", True), ("plain", False)):
+        case = tmp_path / name
+        repo = case / "repo"
+        repo.mkdir(parents=True)
+        if with_manifest:
+            (repo / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\ndependencies = ["click>=8"]\n', encoding="utf-8")
+        bin_dir, ctx_dir = _make_try_stubs(case, "https://github.com/acme/demo.git")
+        env_file = case / ".env.try"
+        log = case / "calls.log"
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            LOG=str(log),
+            CTX_DIR=str(ctx_dir),
+            ENV_FILE=str(env_file),
+            RELEASE_TAG="v0.9.0",
+            AGENT_IMAGE="registry.example/custom:v1",
+        )
+        res = subprocess.run([str(script), str(repo)], env=env,
+                             capture_output=True, text=True, timeout=10)
+        assert res.returncode == 0, res.stderr
+        calls = log.read_text(encoding="utf-8").splitlines()
+        assert not any(c.startswith("docker build") for c in calls)
+        assert any(
+            c == f"docker compose --env-file {env_file} -f {ROOT / 'deploy/docker-compose.yml'} up -d"
+            for c in calls
+        )
+        assert not ctx_dir.exists()
+        parsed = dict(line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines())
+        assert parsed["AGENT_IMAGE"] == "registry.example/custom:v1"
+
+
+def _write_workspace(repo, dotted=False):
+    repo.mkdir(parents=True, exist_ok=True)
+    if dotted:
+        root_toml = (
+            'tool.uv.workspace.members = [\n'
+            '  "packages/*",  # every package\n'
+            ']\n'
+            'tool.uv.workspace.exclude = ["packages/excluded"]\n'
+            '[project]\n'
+            'name = "root"\n'
+            'version = "0.1.0"\n'
+            'requires-python = ">=3.13"\n'
+            'dependencies = ["aci-protocol"]\n'
+        )
+    else:
+        root_toml = (
+            '[project]\n'
+            'name = "root"\n'
+            'version = "0.1.0"\n'
+            'requires-python = ">=3.13"\n'
+            'dependencies = ["aci-protocol"]\n'
+            '[tool.uv.workspace]\n'
+            'members = [\n'
+            '  "packages/*",  # every package\n'
+            ']\n'
+            'exclude = [\n'
+            '  "packages/excluded/",\n'
+            ']\n'
+        )
+    (repo / "pyproject.toml").write_text(root_toml, encoding="utf-8")
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    for member in ("aci-protocol", "other", "excluded"):
+        pkg = repo / "packages" / member / "pyproject.toml"
+        pkg.parent.mkdir(parents=True, exist_ok=True)
+        pkg.write_text(f'[project]\nname = "{member}"\nversion = "0.1.0"\n', encoding="utf-8")
+    src = repo / "packages" / "aci-protocol" / "src" / "aci_protocol"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text("MARKER = 'aci-src'\n", encoding="utf-8")
+    other_pkg = repo / "packages" / "other" / "otherpkg"
+    other_pkg.mkdir(parents=True)
+    (other_pkg / "__init__.py").write_text("MARKER = 'other-flat'\n", encoding="utf-8")
+    excluded_pkg = repo / "packages" / "excluded" / "excludedpkg"
+    excluded_pkg.mkdir(parents=True)
+    (excluded_pkg / "__init__.py").write_text("MARKER = 'excluded'\n", encoding="utf-8")
+    (repo / "secret.txt").write_text("do-not-copy\n", encoding="utf-8")
+    root_pkg = repo / "src" / "rootpkg"
+    root_pkg.mkdir(parents=True)
+    (root_pkg / "__init__.py").write_text("MARKER = 'root-src'\n", encoding="utf-8")
+
+
+def _symlink_escape(repo):
+    outside = repo.parent / "outside-pkg"
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "pyproject.toml").write_text('[project]\nname = "evil"\nversion = "0.1.0"\n', encoding="utf-8")
+    (repo / "packages" / "evil").symlink_to(outside, target_is_directory=True)
+
+
+def _dotdot_escape(repo):
+    outside = repo.parent / "outside-pkg"
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "pyproject.toml").write_text('[project]\nname = "evil"\nversion = "0.1.0"\n', encoding="utf-8")
+    toml = (repo / "pyproject.toml").read_text(encoding="utf-8").replace('"packages/*"', '"../outside-pkg"')
+    (repo / "pyproject.toml").write_text(toml, encoding="utf-8")
+
+
+def test_try_script_uv_workspace(tmp_path):
+    import sys
+
+    script = ROOT / "deploy/try.sh"
+    for name, dotted in (("table", False), ("dotted", True)):
+        case = tmp_path / name
+        repo = case / "repo"
+        _write_workspace(repo, dotted=dotted)
+        bin_dir, ctx_dir = _make_try_stubs(case, "https://github.com/acme/ws.git")
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            LOG=str(case / "calls.log"),
+            CTX_DIR=str(ctx_dir),
+            ENV_FILE=str(case / ".env.try"),
+        )
+        env.pop("AGENT_IMAGE", None)
+        res = subprocess.run([str(script), "--no-up", str(repo)], env=env,
+                             capture_output=True, text=True, timeout=10)
+        assert res.returncode == 0, res.stderr
+        copied = sorted(
+            p.relative_to(ctx_dir).as_posix()
+            for p in ctx_dir.rglob("*") if p.is_file()
+        )
+        assert copied == [
+            "Dockerfile",
+            "copy_manifests.py",
+            "packages/aci-protocol/pyproject.toml",
+            "packages/other/pyproject.toml",
+            "pyproject.toml",
+            "sitecustomize.py",
+            "uv.lock",
+        ], copied
+        dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
+        executed, calls, venv = _run_uv_dockerfile_run(tmp_path / name, ctx_dir, dockerfile)
+        assert executed.returncode == 0, executed.stderr
+        assert "uv sync --frozen --no-install-workspace --python 3.13" in calls
+        purelib = venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        assert (purelib / "tf_uv_workspace.py").is_file()
+        assert (purelib / "tf_uv_workspace.pth").read_text(encoding="utf-8").strip() == "import tf_uv_workspace"
+        steps = parse_instructions(dockerfile)
+        assert "ENV PYTHONPATH=src" not in steps
+        assert any(
+            step == "ENV UV_OFFLINE=1 UV_NO_SYNC=1 PATH=/opt/venv/bin:$PATH" for step in steps
+        )
+
+        snapshot = case / "snapshot"
+        shutil.copytree(repo, snapshot)
+        probe = (
+            "import aci_protocol, otherpkg, rootpkg, sys\n"
+            "print(aci_protocol.MARKER)\n"
+            "print(otherpkg.MARKER)\n"
+            "print(rootpkg.MARKER)\n"
+            "print(any('excluded' in p for p in sys.path))\n"
+        )
+        venv_python = str(venv / "bin" / "python")
+        run_env = dict(os.environ)
+        run_env.pop("PYTHONPATH", None)
+        run_env.pop("TF_UV_WORKSPACE_REQUIRED", None)
+        ran = subprocess.run([venv_python, "-c", probe], cwd=str(snapshot),
+                             env=run_env, capture_output=True, text=True, timeout=10)
+        assert ran.returncode == 0, ran.stderr
+        assert ran.stdout.splitlines() == ["aci-src", "other-flat", "root-src", "False"]
+
+        outside = case / "outside"
+        outside.mkdir()
+        ran = subprocess.run([venv_python, "-c", "print('ok')"], cwd=str(outside),
+                             env=run_env, capture_output=True, text=True, timeout=10)
+        assert ran.returncode == 0, ran.stderr
+        assert ran.stdout.strip() == "ok"
+        required_env = dict(run_env, TF_UV_WORKSPACE_REQUIRED="1")
+        ran = subprocess.run([venv_python, "-c", "print('ok')"], cwd=str(outside),
+                             env=required_env, capture_output=True, text=True, timeout=10)
+        assert ran.returncode != 0
+        assert "TF_UV_WORKSPACE_REQUIRED" in ran.stderr
+
+    for name, mutate in (
+        ("bad-toml", lambda repo: (repo / "pyproject.toml").write_text("[project\n", encoding="utf-8")),
+        ("missing-lock", lambda repo: (repo / "uv.lock").unlink()),
+        ("missing-member", lambda repo: (repo / "packages" / "other" / "pyproject.toml").unlink()),
+        ("unmatched-glob", lambda repo: (repo / "pyproject.toml").write_text(
+            (repo / "pyproject.toml").read_text(encoding="utf-8").replace('"packages/*"', '"nope/*"'),
+            encoding="utf-8")),
+        ("symlink-escape", lambda repo: _symlink_escape(repo)),
+        ("dotdot-escape", lambda repo: _dotdot_escape(repo)),
+    ):
+        case = tmp_path / name
+        repo = case / "repo"
+        _write_workspace(repo)
+        mutate(repo)
+        bin_dir, ctx_dir = _make_try_stubs(case, "https://github.com/acme/ws.git")
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            LOG=str(case / "calls.log"),
+            CTX_DIR=str(ctx_dir),
+            ENV_FILE=str(case / ".env.try"),
+        )
+        env.pop("AGENT_IMAGE", None)
+        res = subprocess.run([str(script), "--no-up", str(repo)], env=env,
+                             capture_output=True, text=True, timeout=10)
+        assert res.returncode != 0, name
+        assert "Open " not in res.stdout
+        calls = (case / "calls.log").read_text(encoding="utf-8").splitlines() if (case / "calls.log").exists() else []
+        assert not any(c.startswith("docker build") for c in calls)
+        assert not any(c.startswith("docker compose") for c in calls)

@@ -79,97 +79,216 @@ if [ -z "$DOCKER_GID" ]; then
       exit 1 ;;
   esac
 fi
-AGENT_IMAGE="$BASE_WORKER"; ctx=""
+SUPPLIED_AGENT_IMAGE="${AGENT_IMAGE:-}"
+AGENT_IMAGE="${SUPPLIED_AGENT_IMAGE:-$BASE_WORKER}"
+ctx=""
 trap '[ -z "$ctx" ] || rm -rf -- "$ctx"' EXIT INT TERM
-write_pyproject_parser() {
+
+write_manifest_copier() {
   cat <<'PY'
+import fnmatch
+import glob
 import re
+import shutil
 import sys
+from pathlib import Path
 
 try:
     import tomllib
 except ModuleNotFoundError:
-    import tomli as tomllib
+    sys.exit("copy_manifests.py needs host Python 3.11+ with tomllib; upgrade python3")
 
-with open(sys.argv[1], "rb") as fh:
-    data = tomllib.load(fh)
+target = Path(sys.argv[1]).resolve()
+ctx = Path(sys.argv[2]).resolve()
 
-def norm(key):
-    return re.sub(r"[-_.]+", "-", key).lower()
 
-def table(val, name):
-    if val is None:
-        return {}
-    if not isinstance(val, dict):
-        sys.exit(f"Invalid {name} in pyproject.toml: expected table")
-    return {norm(k): v for k, v in val.items()}
+def fail(message):
+    sys.exit(f"error: {message}")
 
-proj = table(data.get("project"), "[project]")
-opt = table(proj.get("optional-dependencies"), "project.optional-dependencies")
-groups = table(data.get("dependency-groups"), "dependency-groups")
-name_re = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
-raw_name = proj.get("name")
-self_name = None
-if isinstance(raw_name, str) and name_re.match(raw_name):
-    self_name = norm(raw_name)
-self_re = re.compile(
-    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?(.*)$"
-)
-deps = []
-seen_g = set()
-seen_o = set()
 
-def add(items, name):
-    if items is None:
-        return
-    if not isinstance(items, list):
-        sys.exit(f"Invalid {name} in pyproject.toml: expected list")
-    for x in items:
-        if isinstance(x, dict) and isinstance(x.get("include-group"), str) and len(x) == 1:
-            g = norm(x["include-group"])
-            if g not in seen_g:
-                seen_g.add(g)
-                add(groups.get(g), f"dependency-groups.{g}")
+def python_minor(spec):
+    if spec is None:
+        return "3.11"
+    if not isinstance(spec, str):
+        fail("project.requires-python must be a string")
+    lower = (3, 11)
+    upper = (4, 0)
+    pin = None
+    excluded = set()
+    for raw in spec.split(","):
+        clause = raw.strip()
+        match = re.fullmatch(
+            r"(>=|>|<=|<|==|!=|~=)\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?(\.\*)?",
+            clause,
+        )
+        if not match:
+            fail(f"malformed requires-python clause: {clause!r}")
+        op = match.group(1)
+        version = (int(match.group(2)), int(match.group(3) or 0))
+        has_patch = match.group(4) is not None
+        has_star = match.group(5) is not None
+        if op in (">=", ">", "~="):
+            lower = max(lower, version)
+        elif op == "==":
+            if pin is not None and pin != version:
+                fail(f"unsatisfiable requires-python: {spec!r}")
+            pin = version
+        elif op == "!=":
+            if has_star or (match.group(3) is not None and not has_patch):
+                excluded.add(version)
+        elif op == "<":
+            upper = min(upper, version)
+        elif op == "<=":
+            upper = min(upper, (version[0], version[1] + 1))
+    if pin is not None:
+        if pin < (3, 11) or pin in excluded or not lower <= pin < upper:
+            fail(f"unsatisfiable or unsupported requires-python: {spec!r}")
+        return f"{pin[0]}.{pin[1]}"
+    candidate = lower
+    while candidate in excluded:
+        candidate = (candidate[0], candidate[1] + 1)
+    if candidate[0] != 3 or not candidate < upper:
+        fail(f"unsatisfiable or unsupported requires-python: {spec!r}")
+    return f"{candidate[0]}.{candidate[1]}"
+
+
+try:
+    with (target / "pyproject.toml").open("rb") as fh:
+        data = tomllib.load(fh)
+except (FileNotFoundError, tomllib.TOMLDecodeError) as exc:
+    fail(f"bad manifest {target / 'pyproject.toml'}: {exc}")
+
+spec = None
+if isinstance(data.get("project"), dict):
+    spec = data["project"].get("requires-python")
+
+tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+uv_table = tool.get("uv") if isinstance(tool.get("uv"), dict) else {}
+workspace = uv_table.get("workspace")
+is_workspace = workspace is not None
+
+if is_workspace and not isinstance(workspace, dict):
+    fail("tool.uv.workspace must be a table")
+
+members = []
+exclude = []
+if is_workspace:
+    members = workspace.get("members") or []
+    exclude = workspace.get("exclude") or []
+
+for value in (members, exclude):
+    if not isinstance(value, list):
+        fail("tool.uv.workspace members/exclude must be lists of strings")
+    if not all(isinstance(item, str) for item in value):
+        fail("tool.uv.workspace members/exclude must be lists of strings")
+
+exclude = [pattern.rstrip("/") for pattern in exclude]
+
+if is_workspace and not (target / "uv.lock").is_file():
+    fail("uv workspace requires uv.lock at the workspace root")
+
+shutil.copy2(target / "pyproject.toml", ctx / "pyproject.toml")
+
+if (target / "uv.lock").is_file():
+    shutil.copy2(target / "uv.lock", ctx / "uv.lock")
+
+for pattern in members:
+    matches = sorted(glob.glob(pattern, root_dir=target, recursive=True))
+    dirs = [m for m in matches if (target / m).is_dir()]
+    if not dirs:
+        fail(f"workspace member pattern matched nothing: {pattern}")
+    for rel in dirs:
+        rel_posix = Path(rel).as_posix()
+        if any(fnmatch.fnmatchcase(rel_posix, p) for p in exclude):
             continue
-        if not isinstance(x, str):
-            sys.exit(f"Invalid entry in {name}: {x!r}")
-        s = x.strip()
-        if not s:
-            continue
-        if "\n" in s or "\r" in s or s.startswith("-") or s.endswith("\\"):
-            sys.exit(f"Invalid dependency: {s!r}")
-        m = self_name and self_re.match(s)
-        if m and norm(m.group(1)) == self_name:
-            for e in (m.group(2) or "").split(","):
-                k = norm(e.strip())
-                if k and k not in seen_o:
-                    seen_o.add(k)
-                    add(opt.get(k), f"project.optional-dependencies.{k}")
-            continue
-        deps.append(s)
+        manifest = target / rel / "pyproject.toml"
+        resolved = manifest.resolve()
+        if not resolved.is_relative_to(target):
+            fail(f"workspace member manifest escapes the repository: {manifest}")
+        if not manifest.is_file():
+            fail(f"missing workspace member manifest: {manifest}")
+        dest = ctx / rel / "pyproject.toml"
+        if not dest.resolve().is_relative_to(ctx):
+            fail(f"workspace member destination escapes the build context: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(manifest, dest)
 
-add(proj.get("dependencies"), "project.dependencies")
-for k in ("dev", "test", "tests"):
-    if k not in seen_o:
-        seen_o.add(k)
-        add(opt.get(k), f"project.optional-dependencies.{k}")
-for k in ("dev", "test", "tests"):
-    if k not in seen_g:
-        seen_g.add(k)
-        add(groups.get(k), f"dependency-groups.{k}")
-
-with open(sys.argv[2], "w", encoding="utf-8") as out:
-    out.writelines(r + "\n" for r in dict.fromkeys(deps))
-if len(sys.argv) > 3:
-    with open(sys.argv[3], "w", encoding="utf-8") as out:
-        if self_name:
-            out.write(self_name + "\n")
+print(python_minor(spec), "1" if is_workspace else "0")
 PY
 }
+
+write_sitecustomize() {
+  cat <<'PY'
+import fnmatch
+import glob
+import os
+import sys
+from pathlib import Path
+
+
+def workspace_paths():
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        raise RuntimeError("tf_uv_workspace needs Python 3.11+ with tomllib")
+
+    cwd = Path.cwd().resolve()
+    for directory in (cwd, *cwd.parents):
+        manifest = directory / "pyproject.toml"
+        if not manifest.is_file():
+            continue
+        if not (directory / "uv.lock").is_file():
+            continue
+        with manifest.open("rb") as fh:
+            data = tomllib.load(fh)
+        workspace = data.get("tool", {}).get("uv", {}).get("workspace", {})
+        if not isinstance(workspace, dict):
+            raise RuntimeError("tool.uv.workspace must be a table")
+        paths = []
+        root_src = directory / "src"
+        if root_src.is_dir():
+            paths.append(str(root_src))
+        exclude = workspace.get("exclude") or []
+        for pattern in workspace.get("members") or []:
+            for match in sorted(glob.glob(pattern, root_dir=directory, recursive=True)):
+                member = directory / match
+                if not member.is_dir():
+                    continue
+                rel = Path(match).as_posix()
+                if any(fnmatch.fnmatchcase(rel, p.rstrip("/")) for p in exclude):
+                    continue
+                src = member / "src"
+                paths.append(str(src if src.is_dir() else member))
+        return paths
+    return None
+
+
+required = os.environ.get("TF_UV_WORKSPACE_REQUIRED") == "1"
+
+try:
+    found = workspace_paths()
+except Exception as exc:
+    if required:
+        raise SystemExit(f"TF_UV_WORKSPACE_REQUIRED: {exc}")
+    found = None
+
+if found is None and required:
+    raise SystemExit(
+        "TF_UV_WORKSPACE_REQUIRED=1 but no uv workspace root "
+        "(pyproject.toml + uv.lock) found from cwd"
+    )
+
+for path in reversed(found or []):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+PY
+}
+
 copy_opt() {
   [ ! -f "$TARGET/$1" ] || cp -- "$TARGET/$1" "$ctx/"
 }
 apt='apt-get update && apt-get install -y --no-install-recommends'
+
 build_df() {
   printf 'FROM %s\nUSER root\n' "$BASE_WORKER"
   if [ -f "$TARGET/go.mod" ]; then
@@ -213,48 +332,79 @@ build_df() {
       'COPY package.json package-lock.json* /tmp/d/'
     printf 'RUN mkdir -p "$npm_config_cache" && cd /tmp/d && %s && \\\n' "$nc"
     printf '    chown -R agent:agent "$npm_config_cache" && rm -rf /tmp/d\n'
-  else
-    if [ -f "$TARGET/requirements.txt" ]; then
-      copy_opt requirements.txt
-      printf 'COPY requirements.txt /tmp/d/\n'
-      printf 'RUN %s python3-pip python3-venv && \\\n' "$apt"
-      printf '    rm -rf /var/lib/apt/lists/* && \\\n'
-      printf '    python3 -m venv /opt/venv && \\\n'
-      printf '    /opt/venv/bin/pip install --no-cache-dir \\\n'
-      printf '      -r /tmp/d/requirements.txt && \\\n'
-    else
-      copy_opt pyproject.toml
-      write_pyproject_parser > "$ctx/deps.py"
-      printf 'COPY pyproject.toml deps.py /tmp/d/\n'
-      printf 'RUN %s python3-pip python3-venv && \\\n' "$apt"
-      printf '    rm -rf /var/lib/apt/lists/* && \\\n'
-      printf '    python3 /tmp/d/deps.py /tmp/d/pyproject.toml \\\n'
-      printf '      /tmp/d/requirements.txt /tmp/d/self_pkg.txt && \\\n'
-      printf '    python3 -m venv /opt/venv && \\\n'
-      printf '    if [ -s /tmp/d/requirements.txt ]; then \\\n'
-      printf '      /opt/venv/bin/pip install --no-cache-dir \\\n'
-      printf '        -r /tmp/d/requirements.txt; \\\n'
-      printf '    fi && \\\n'
-      printf '    if [ -s /tmp/d/self_pkg.txt ]; then \\\n'
-      printf '      /opt/venv/bin/pip uninstall -y -r /tmp/d/self_pkg.txt; \\\n'
-      printf '    fi && \\\n'
-    fi
+  elif [ -f "$TARGET/requirements.txt" ]; then
+    copy_opt requirements.txt
+    printf 'COPY requirements.txt /tmp/d/\n'
+    printf 'RUN %s python3-pip python3-venv && \\\n' "$apt"
+    printf '    rm -rf /var/lib/apt/lists/* && \\\n'
+    printf '    python3 -m venv /opt/venv && \\\n'
+    printf '    /opt/venv/bin/pip install --no-cache-dir \\\n'
+    printf '      -r /tmp/d/requirements.txt && \\\n'
     printf '    chmod -R a+rX /opt/venv && rm -rf /tmp/d\n'
     printf 'ENV PATH=/opt/venv/bin:$PATH\n'
     if [ -d "$TARGET/src" ]; then
       printf 'ENV PYTHONPATH=src\n'
     fi
+  else
+    uv_sync="uv sync --no-install-workspace --all-extras --all-groups --python ${UV_PYTHON_MINOR:-3.11}"
+    if [ -f "$TARGET/uv.lock" ]; then
+      uv_sync="uv sync --frozen --no-install-workspace --python ${UV_PYTHON_MINOR:-3.11}"
+    fi
+    printf '%s\n' 'ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python UV_CACHE_DIR=/home/agent/.cache/uv' \
+      'ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_LINK_MODE=copy' 'COPY . /tmp/d/'
+    printf 'RUN %s ca-certificates && rm -rf /var/lib/apt/lists/* && \\\n' "$apt"
+    printf '    a=$(uname -m) && case "$a" in \\\n'
+    printf '    x86_64) d=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;; \\\n'
+    printf '    aarch64) d=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;; \\\n'
+    printf '    *) printf '\''%%s\\n'\'' "unsupported architecture: $a" >&2; exit 1 ;; esac && \\\n'
+    printf '    curl -fsSL \\\n'
+    printf '    "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-${a}-unknown-linux-gnu.tar.gz" \\\n'
+    printf '    -o /tmp/d/uv.tar.gz && printf '\''%%s\\n'\'' "$d  /tmp/d/uv.tar.gz" | sha256sum -c - && \\\n'
+    printf '    tar -xzf /tmp/d/uv.tar.gz -C /tmp/d && \\\n'
+    printf '    install -m 0755 /tmp/d/uv-${a}-unknown-linux-gnu/uv /usr/local/bin/uv && \\\n'
+    printf '    rm -f /tmp/d/Dockerfile && mkdir -p /opt/uv-python && \\\n'
+    printf '    cd /tmp/d && %s && \\\n' "$uv_sync"
+    if [ "${IS_WORKSPACE:-0}" = 1 ]; then
+      printf '    cp /tmp/d/sitecustomize.py "$(/opt/venv/bin/python -c %s)/tf_uv_workspace.py" && \\\n' \
+        "'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])'"
+      printf '    printf '\''%%s\\n'\'' '\''import tf_uv_workspace'\'' > \\\n'
+      printf '    "$(/opt/venv/bin/python -c %s)/tf_uv_workspace.pth" && \\\n' \
+        "'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])'"
+    fi
+    printf '    chmod -R a+rX /opt/venv /opt/uv-python && \\\n'
+    printf '    rm -rf /tmp/d /home/agent/.cache/uv\n'
+    printf 'ENV UV_OFFLINE=1 UV_NO_SYNC=1 PATH=/opt/venv/bin:$PATH\n'
+    if [ "${IS_WORKSPACE:-0}" != 1 ] && [ -d "$TARGET/src" ]; then
+      printf 'ENV PYTHONPATH=src\n'
+    fi
   fi
   printf 'USER agent\nENTRYPOINT ["python3", "/app/factory/worker.py"]\n'
 }
+
+supported=""
 for m in go.mod Cargo.toml package.json requirements.txt pyproject.toml; do
   if [ -f "$TARGET/$m" ]; then
-    ctx=$(mktemp -d)
-    build_df > "$ctx/Dockerfile"
+    supported="$m"
     break
   fi
 done
-if [ -n "$ctx" ]; then
+if [ -z "$SUPPLIED_AGENT_IMAGE" ] && [ -z "$supported" ]; then
+  printf 'No supported dependency manifest found in %s (see docs/WORKERS.md).\n' "$TARGET" >&2
+  printf 'Build a worker image, then retry with: AGENT_IMAGE=<image> deploy/try.sh <repo>\n' >&2
+  exit 1
+fi
+if [ -z "$SUPPLIED_AGENT_IMAGE" ]; then
+  ctx=$(mktemp -d)
+  if [ "$supported" = pyproject.toml ]; then
+    write_manifest_copier > "$ctx/copy_manifests.py"
+    copier_out=$(python3 "$ctx/copy_manifests.py" "$TARGET" "$ctx")
+    UV_PYTHON_MINOR=$(printf '%s\n' "$copier_out" | cut -d' ' -f1)
+    IS_WORKSPACE=$(printf '%s\n' "$copier_out" | cut -d' ' -f2)
+    if [ "$IS_WORKSPACE" = 1 ]; then
+      write_sitecustomize > "$ctx/sitecustomize.py"
+    fi
+  fi
+  build_df > "$ctx/Dockerfile"
   AGENT_IMAGE="tiny-factory-worker-${slug:-repo}:local"
   docker build -t "$AGENT_IMAGE" "$ctx"
 fi
