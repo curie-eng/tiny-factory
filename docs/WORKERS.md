@@ -136,10 +136,38 @@ USER agent
 ENTRYPOINT ["python3", "/app/factory/worker.py"]
 ```
 
-For `pyproject.toml`, copy it (and the lockfile) instead of
-`requirements.txt` and install with `pip install --no-cache-dir .` from a
-dependency-only build directory, or install the exported pinned requirements.
-Offline check example: `python3 -m pytest -q`.
+For `pyproject.toml`, `deploy/try.sh` uses one pinned `uv` path for simple
+repositories and for `uv` workspaces. The host running `deploy/try.sh` needs
+Python 3.11 or newer, because its manifest copier uses the standard library
+`tomllib` module to read `pyproject.toml` before the Docker build. It
+installs `uv` 0.14.0 verified by SHA-256 digest, copies only
+`pyproject.toml`, `uv.lock` when present, and workspace member manifests
+into the build context (member paths that escape the repository or the build
+context are rejected), picks the minimum compatible Python minor from
+`requires-python`, and runs `uv sync` into `/opt/venv` (with `--frozen` when
+a lockfile exists). At job runtime a resolver installed in the venv reads
+the snapshot `pyproject.toml` and adds the workspace root `src/` when
+present, plus each member `src/` directory, or the member directory itself
+for flat layouts without `src/`, to `sys.path`, so the run snapshot is
+imported instead of a baked copy. The resolver stays silent outside a
+workspace, which is how the worker entrypoint runs from `/`. Set
+`TF_UV_WORKSPACE_REQUIRED=1` in a check command to make a missing workspace
+root fail loudly instead. Offline check example: `python3 -m pytest -q`.
+
+## Automatic images from `deploy/try.sh`
+
+1. A caller-supplied `AGENT_IMAGE` that is set and non-empty is preserved:
+   `deploy/try.sh` skips the auto-build and passes the image through to
+   `.env.try` and Compose.
+2. Without `AGENT_IMAGE`, `deploy/try.sh` builds a local worker image from
+   Go, Rust, Node, `requirements.txt`, or `pyproject.toml` manifests
+   (including `uv` workspaces). Only dependency manifests are copied into
+   the build context, never source files or secrets.
+3. When no supported manifest matches and `AGENT_IMAGE` is unset,
+   `deploy/try.sh` exits nonzero before Compose starts and prints the
+   command to retry with a custom image, for example
+   `AGENT_IMAGE=<image> deploy/try.sh <repo>`. Build and verify a custom
+   image with the recipes above, then rerun with `AGENT_IMAGE` set.
 
 ## Layer onto an existing CI or dev image
 
