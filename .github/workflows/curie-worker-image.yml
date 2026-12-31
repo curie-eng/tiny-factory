@@ -130,7 +130,7 @@ jobs:
           label_ctx=$(mktemp -d)
           trap 'rm -rf -- "$label_ctx"' EXIT
           printf 'FROM tiny-factory-worker-curie:local\nLABEL org.opencontainers.image.source="%s/%s"\nLABEL org.opencontainers.image.revision="%s"\n' \
-            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CURIE_REF" > "$label_ctx/Dockerfile"
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$label_ctx/Dockerfile"
           docker build -t "$image_tag" "$label_ctx"
           docker push "$image_tag"
           image_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_tag" | grep -F "${image_repo}@sha256:" | head -n 1)
