@@ -112,6 +112,7 @@ def redact(value):
     if isinstance(value, dict): return {k: redact(v) for k, v in value.items() if k not in ("key", "pem") and not any(x in k.lower() for x in ("secret", "token", "password", "private"))}
     return [redact(v) for v in value] if isinstance(value, list) else value
 TICKET_ACTIONS = set("retry stop merge cancel_merge close reopen answer message fix_conflict run_ci dismiss undo".split())
+INVALID = object()
 MCP_TOOLS = {
     "get_state": {}, "get_ticket": {}, "get_output": {}, "get_settings": {}, "update_settings": {},
     "ticket_action": {"action": {"type": "string", "enum": sorted(TICKET_ACTIONS)}},
@@ -423,14 +424,10 @@ def create_app(engine, db, config, providers=None):
     def repos():
         if request.method == "GET":
             return jsonify(ok=True, primary=engine.repo, repos=engine.repos())
-        data = req_data()
-        if not isinstance(data, dict): return error(400, "Invalid JSON payload.")
-        labels = data.get("labels")
-        if isinstance(labels, str):
-            try: labels = json.loads(labels)
-            except (ValueError, RecursionError): return error(400, "Invalid labels.")
-        if labels is not None and (not isinstance(labels, list)
-                                   or not all(isinstance(v, str) and v.strip() for v in labels)):
+        if not isinstance(data := req_data(), dict): return error(400, "Invalid JSON payload.")
+        labels = json_or(data.get("labels"), INVALID)
+        if labels is INVALID: return error(400, "Invalid labels.")
+        if labels is not None and (not isinstance(labels, list) or not all(isinstance(v, str) and v.strip() for v in labels)):
             return error(400, "Invalid labels.")
         try:
             row, created = engine.upsert_repo(data.get("repo"), data.get("agent_image", ""), labels)
@@ -442,8 +439,7 @@ def create_app(engine, db, config, providers=None):
     @app.delete("/api/repos/<path:repo>")
     def repo_delete(repo=None):
         if repo is None:
-            data = req_data()
-            if not isinstance(data, dict): return error(400, "Invalid JSON payload.")
+            if not isinstance(data := req_data(), dict): return error(400, "Invalid JSON payload.")
             repo = data.get("repo")
         try:
             deleted = engine.delete_repo(repo)
@@ -483,40 +479,9 @@ def create_app(engine, db, config, providers=None):
 
     @app.get("/api/runs/<int:ticket>/<int:run>/trace")
     def run_trace(ticket, run):
-        if g.user["role"] == "viewer":
-            return error(403, "Your account has read-only access.")
-        with db.connection() as conn:
-            row = conn.execute("""
-                WITH runs AS (SELECT run FROM logs WHERE ticket=%(ticket)s GROUP BY run
-                              UNION SELECT id FROM jobs WHERE ticket=%(ticket)s),
-                     ordinals AS (SELECT run, (data->>'run')::bigint + 1 - row_number() OVER (ORDER BY run DESC) AS ordinal
-                                  FROM runs JOIN inbox ON number=%(ticket)s)
-                SELECT o.ordinal, o.run AS run_id, inbox.data, j.spent, j.result
-                FROM ordinals o JOIN inbox ON number=%(ticket)s LEFT JOIN jobs j ON j.id=o.run
-                WHERE o.ordinal=%(run)s
-            """, dict(ticket=ticket, run=run)).fetchone()
-            if not row:
-                return error(404, "Run trace not found.")
-            logs = conn.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
-                                (ticket, row["run_id"])).fetchall()
-        data, res = row["data"] or {}, row["result"] or {}
-        pick = lambda key: res[key] if res.get(key) is not None else data.get(key)
-        history = next((x for x in data.get("run_history") or [] if x.get("run") == row["ordinal"]), {})
-        hist_review = {"verdict": history["verdict"]} if history.get("verdict") else None
-        tested = pick("tested") or []
-        checks = res["checks"] if res.get("checks") is not None else [
-            item for item in tested if isinstance(item, str) and item.startswith("ran `")]
-        keys = ("number", "title", "body", "ticket_url", "identifier", "started_by", "created_at",
-                "updated_at", "run", "status", "cost_usd", "tested", "impact", "run_history", "impact_reasons", "review")
-        ticket_data = {k: data[k] for k in keys if data.get(k) is not None}
-        if history:
-            ticket_data.update({k: history.get(k) for k in ("status", "cost_usd", "impact")}, review=hist_review)
-        cost = history.get("cost_usd") if history else (data["cost_usd"] if data.get("cost_usd") is not None else row["spent"])
-        trace = {"ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs],
-                 "checks": checks, "tested": tested, "impact": history.get("impact") if history else pick("impact"),
-                 "impact_reasons": pick("impact_reasons"), "review": hist_review if history else pick("review"),
-                 "cost_usd": cost, "spend": row["spent"],
-                 "status": history.get("status") if history else (res.get("status") or data.get("status"))}
+        if g.user["role"] == "viewer": return error(403, "Your account has read-only access.")
+        trace = engine.run_trace(ticket, run)
+        if not trace: return error(404, "Run trace not found.")
         return jsonify(scrub_secrets(redact(trace), trace_secrets))
 
     def audit(action, ids, outcome):
@@ -527,19 +492,22 @@ def create_app(engine, db, config, providers=None):
     def req_data():
         return (request.get_json(silent=True) if request.is_json else request.form.to_dict()) or {}
 
+    def json_or(raw, fallback):
+        if not isinstance(raw, str): return raw
+        try: return json.loads(raw)
+        except (ValueError, RecursionError): return fallback
+
     def eval_body():
         data = dict(req_data())
         for key in ("cases", "variants", "held_out_files"):
-            if isinstance(data.get(key), str):
-                try: data[key] = json.loads(data[key])
-                except (ValueError, RecursionError): pass
+            if key in data:
+                data[key] = json_or(data[key], data[key])
         return data
 
     def lesson_ids(data):
         raw = data.get("ids", data.get("lesson_ids"))
         if isinstance(raw, str):
-            try: parsed = json.loads(raw)
-            except (ValueError, RecursionError): parsed = raw.split(",")
+            parsed = json_or(raw, raw.split(","))
             raw = parsed if isinstance(parsed, list) else [raw]
         ids = [number(x) for x in raw if str(x).strip()] if isinstance(raw, list) else []
         if not ids or None in ids: raise ValueError("Choose at least one lesson.")
@@ -550,21 +518,15 @@ def create_app(engine, db, config, providers=None):
         except ValueError as exc: return error(status, str(exc))
         except BlockingIOError: return error(409, "Someone is already acting on this. Refresh before trying again.")
 
-    for route, methods, fn, extra in (
-        ("/api/evals/cases", ["POST"], lambda: {"case": engine.eval_case(eval_body(), g.user["login"])}, {}),
-        ("/api/evals/cases/<int:case_id>", ["PATCH"],
-         lambda case_id: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])}, {}),
-        ("/api/evals/suites/<int:suite_id>", ["GET"],
-         lambda suite_id: engine.eval_suite_results(suite_id), {"status": 404}),
-        ("/api/lessons/<int:lesson_id>", ["PATCH"],
-         lambda lesson_id: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])}, {}),
-        ("/api/lessons/<int:lesson_id>/promote", ["POST"],
-         lambda lesson_id: {"lesson": engine.promote_lesson(lesson_id, g.user["login"], eval_body().get("label", ""))}, {}),
-        ("/api/lessons/promote", ["POST"],
-         lambda: {"lessons": engine.promote_lessons(lesson_ids(eval_body()), g.user["login"], eval_body().get("label", ""))}, {}),
-    ):
-        app.add_url_rule(route, endpoint=route, methods=methods,
-                         view_func=lambda _fn=fn, _ex=extra, **kw: eval_ok(lambda: _fn(**kw), **_ex))
+    def eval_route(path, methods, fn, status=400):
+        app.add_url_rule(path, endpoint=path, methods=methods,
+                         view_func=lambda _fn=fn, **kw: eval_ok(lambda: _fn(**kw), status=status))
+    eval_route("/api/evals/cases", ["POST"], lambda: {"case": engine.eval_case(eval_body(), g.user["login"])})
+    eval_route("/api/evals/cases/<int:case_id>", ["PATCH"], lambda case_id: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])})
+    eval_route("/api/evals/suites/<int:suite_id>", ["GET"], lambda suite_id: engine.eval_suite_results(suite_id), status=404)
+    eval_route("/api/lessons/<int:lesson_id>", ["PATCH"], lambda lesson_id: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])})
+    eval_route("/api/lessons/<int:lesson_id>/promote", ["POST"], lambda lesson_id: {"lesson": engine.promote_lesson(lesson_id, g.user["login"], eval_body().get("label", ""))})
+    eval_route("/api/lessons/promote", ["POST"], lambda: {"lessons": engine.promote_lessons(lesson_ids(eval_body()), g.user["login"], eval_body().get("label", ""))})
 
     @app.route("/api/evals/suites", methods=["POST", "GET"])
     def eval_suites():
@@ -609,9 +571,7 @@ def create_app(engine, db, config, providers=None):
             raise PermissionError("Your account has read-only access.")
         mode = "triage" if role == "intake" else data.get("mode", "triage")
         labels = data.get("labels")
-        if isinstance(labels, str):
-            try: labels = json.loads(labels)
-            except (ValueError, RecursionError): labels = [x.strip() for x in labels.split(",") if x.strip()]
+        labels = json_or(labels, [x.strip() for x in labels.split(",") if x.strip()] if isinstance(labels, str) else labels)
         repo = data.get("repo")
         if repo is not None and not isinstance(repo, str):
             raise ValueError("Enter a valid repository.")
@@ -621,8 +581,7 @@ def create_app(engine, db, config, providers=None):
 
     @app.post("/api/intake")
     def intake_route():
-        data = req_data()
-        if not isinstance(data, dict): return error(400, "Invalid JSON payload.")
+        if not isinstance(data := req_data(), dict): return error(400, "Invalid JSON payload.")
         try: result = run_intake(data, g.user["role"], g.user["login"])
         except PermissionError as exc: return error(403, str(exc))
         except ValueError as exc: return error(400, str(exc))
@@ -640,9 +599,9 @@ def create_app(engine, db, config, providers=None):
         else:
             fields = {k: v for k, v in fields.items() if k != "csrf"}
         if cmd == "settings":
-            if "labels" in fields and isinstance(fields["labels"], str):
-                try: fields["labels"] = json.loads(fields["labels"])
-                except (ValueError, RecursionError): return fail(400, "Invalid labels.")
+            if "labels" in fields:
+                fields["labels"] = json_or(fields["labels"], INVALID)
+                if fields["labels"] is INVALID: return fail(400, "Invalid labels.")
             problem = validate_settings(fields, config["TF_REPO"])
             if problem: return fail(200, problem[1], problem[0])
         elif cmd in ("dismiss", "undo"):
