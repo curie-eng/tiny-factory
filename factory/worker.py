@@ -730,7 +730,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                         progress(review_index)
                         review = run_review(final_files)
                         impact_floor = max(impact_floor, review["impact"], key=IMPACT_ORDER.get)
-                        close_cost(review_index, review_index if review["verdict"] != "revise" or revision else impl_index)
+                        close_cost(review_index, review_index if review["verdict"] != "revise" or revision == 3 else impl_index)
                     else:
                         review = None
                 reviewed = False

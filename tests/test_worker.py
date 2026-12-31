@@ -1492,6 +1492,20 @@ def test_worker_review_repairs_three_times(tmp_path):
     assert "Reviewer requested revision; asking implementer to repair (1/3)." in say
     assert "Reviewer requested revision; asking implementer to repair (2/3)." in say
     assert "Reviewer requested revision; asking implementer to repair (3/3)." in say
+    assert [c.get("active") for c in srv.checkpoints] == [
+        1, 2, 3, 1,
+        1, 3, 2,
+        2, 1, 1, 3, 2,
+        2, 1, 1, 3, 2,
+        2, 2,
+    ]
+    assert [c.get("cost_key") for c in srv.checkpoints] == [
+        None, None, None, None,
+        "progress", "5:1", "6:3",
+        "progress", "7:2", "progress", "8:1", "9:3",
+        "progress", "10:2", "progress", "11:1", "12:3",
+        "progress", "13:2",
+    ]
 
 
 def test_worker_review_approves_after_multiple_repairs(tmp_path):
