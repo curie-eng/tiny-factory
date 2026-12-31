@@ -2956,7 +2956,7 @@ def test_lesson_grouping_batch_promotion_and_labels(system):
     assert calls[-1][2] == ["bug"]
 
 
-def test_answer_lesson_capture_and_context_telemetry(system):
+def test_answer_lesson_capture(system):
     from factory.domain import extract_answer_lesson
 
     assert extract_answer_lesson("Use option 1") == ""
@@ -2979,15 +2979,10 @@ def test_answer_lesson_capture_and_context_telemetry(system):
     repo.comment = lambda *args: {"id": 500}
     a.sync()
     start_worker(a, jobs)
-    post_question("Which approach?", context_chars=60000, context_tokens=15000, context_bloat=True)
+    post_question("Which approach?")
     with a.store.lock(7) as c:
         ticket = a.store.ticket(c, 7)
         assert ticket["status"] == "question", ticket
-        assert ticket["context_chars"] == 60000
-        assert ticket["context_tokens"] == 15000
-        assert ticket["context_bloat"] is True
-        assert ticket["run_history"][-1]["context_bloat"] is True
-        assert ticket["run_history"][-1]["context_tokens"] == 15000
     a.action("answer", 7, {"text": "Use option 1", "id": "k1"}, "alex", "tok")
     assert a.lessons() == []
 

@@ -147,10 +147,6 @@ class Store:
           FROM runs JOIN inbox ON number=%(n)s
         )
     """
-    _TRACE_KEYS = ("number", "title", "body", "ticket_url", "identifier", "started_by", "created_at",
-                   "updated_at", "run", "status", "cost_usd", "tested", "impact", "run_history",
-                   "impact_reasons", "review")
-
     def output(self, n, after):
         with self.pool.connection() as c:
             return c.execute(self._RUN_ORDINALS + """
@@ -158,35 +154,6 @@ class Store:
                 WHERE ticket=%(n)s AND seq>%(after)s ORDER BY seq LIMIT 1000
             """, dict(n=n, after=after)).fetchall()
 
-    def run_trace(self, ticket, run):
-        with self.pool.connection() as c:
-            row = c.execute(self._RUN_ORDINALS + """
-                SELECT o.ordinal, o.run AS run_id, inbox.data, j.spent, j.result
-                FROM ordinals o JOIN inbox ON number=%(n)s LEFT JOIN jobs j ON j.id=o.run
-                WHERE o.ordinal=%(run)s
-            """, dict(n=ticket, run=run)).fetchone()
-            if not row:
-                return None
-            logs = c.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
-                             (ticket, row["run_id"])).fetchall()
-        data, res = row["data"] or {}, row["result"] or {}
-        pick = lambda key: res[key] if res.get(key) is not None else data.get(key)
-        history = next((x for x in data.get("run_history") or [] if x.get("run") == row["ordinal"]), {})
-        review = {"verdict": history["verdict"]} if history.get("verdict") else None
-        tested = pick("tested") or []
-        checks = res["checks"] if res.get("checks") is not None else [
-            item for item in tested if isinstance(item, str) and item.startswith("ran `")]
-        ticket_data = {k: data[k] for k in self._TRACE_KEYS if data.get(k) is not None}
-        if history:
-            ticket_data.update({k: history.get(k) for k in ("status", "cost_usd", "impact")}, review=review)
-        cost = history.get("cost_usd") if history else (data["cost_usd"] if data.get("cost_usd") is not None else row["spent"])
-        return {
-            "ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs], "checks": checks,
-            "tested": tested, "impact": history.get("impact") if history else pick("impact"),
-            "impact_reasons": pick("impact_reasons"), "review": review if history else pick("review"),
-            "cost_usd": cost, "spend": row["spent"],
-            "status": history.get("status") if history else (res.get("status") or data.get("status")),
-        }
     def dismiss(self, c, numbers, dismissed):
         for n in sorted(numbers):
             if not c.execute("SELECT pg_try_advisory_xact_lock(%s) AS ok", (n,)).fetchone()["ok"]:
@@ -231,15 +198,14 @@ class Store:
     def pending_reviews(self, c):
         return c.execute("""SELECT number FROM inbox WHERE data->>'status' IN ('pr_open','waiting_ci','merging')""").fetchall()
 
-    def active(self, c=None, repo=None):
+    def active(self, c=None):
         sql = ("SELECT number FROM inbox WHERE data->>'status' IN ('running','queued','publishing') "
-               + ("AND lower(coalesce(data->>'repo',''))=lower(%s) " if repo is not None else "")
-               + "ORDER BY (data->>'status'='queued'),"
+               "ORDER BY (data->>'status'='queued'),"
                "CASE WHEN data->>'status'='queued' THEN CASE data->>'kind' "
                "WHEN 'conflict' THEN 0 WHEN 'ci' THEN 1 WHEN 'eval' THEN 3 ELSE 2 END END,"
-               "data->>'updated_at',number" + ("" if repo is not None else " LIMIT 32"))
+               "data->>'updated_at',number LIMIT 32")
         with self._conn(c) as c:
-            return [r["number"] for r in c.execute(sql, (repo,) if repo is not None else ())]
+            return [r["number"] for r in c.execute(sql)]
 
     def prune(self, c, before):
         c.execute("DELETE FROM deliveries WHERE received<now()-interval '1 day'")
@@ -253,8 +219,6 @@ class Store:
         return bool(c.execute("SELECT 1 FROM deliveries WHERE id=%s", (delivery,)).fetchone())
 
     def slack_ticket(self, channel, thread_ts):
-        if not channel or not thread_ts:
-            return None
         with self.pool.connection() as c:
             row = c.execute("SELECT ticket FROM slack_threads WHERE channel=%s AND thread_ts=%s", (channel, thread_ts)).fetchone()
             return row["ticket"] if row else None
