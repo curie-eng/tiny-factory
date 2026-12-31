@@ -106,9 +106,9 @@ jobs:
             conftest.py \
             | tar -x -C "$snap"
           chmod -R a+rwX "$snap"
-          docker run --rm --network=none --entrypoint "" -v "$snap:/work" -w /work "$image" sh -eu -c '
+          docker run --rm --network=none --entrypoint "" -e PYTHONDONTWRITEBYTECODE=1 -v "$snap:/work" -w /work "$image" sh -eu -c '
             test "$(id -u)" -eq 1000
-            python3 -m pytest -q packages/aci-protocol/tests/test_conformance.py packages/aci-protocol/tests/test_channel_kind.py
+            python3 -m pytest -q -p no:cacheprovider packages/aci-protocol/tests/test_conformance.py packages/aci-protocol/tests/test_channel_kind.py
             python3 -c "import aci_protocol, curie_test_support, pathlib; work = pathlib.Path(\"/work\"); assert pathlib.Path(aci_protocol.__file__).resolve().is_relative_to(work), aci_protocol.__file__; assert pathlib.Path(curie_test_support.__file__).resolve().is_relative_to(work), curie_test_support.__file__; print(\"IMPORTS_FROM_WORK_OK\")"
           '
           root_out=$(docker run --rm --network=none --entrypoint "" -w / "$image" sh -eu -c 'test "$(id -u)" -eq 1000 && python3 -c "import os; assert os.getcwd() == \"/\"; print(\"ROOT_CWD_OK\")"')
