@@ -106,6 +106,7 @@ def refresh_providers(engine, providers, public_url=""):
     if hasattr(engine, "_hosts"): engine._hosts.clear()
     values = providers.defaults | changes
     code, tickets = values.get("code", "github"), values["tickets"]
+
     def make(repo=None):
         gh = providers.github(values["github"], repo) if values.get("github") else None
         bb = providers.bitbucket(values["bitbucket"], repo) if values.get("bitbucket") else None
@@ -131,10 +132,13 @@ def refresh_providers(engine, providers, public_url=""):
         raise ValueError("Connect a code host before registering repositories.")
 
     engine.host_for, engine.verify_repo = host_for, verify_repo
-    if getattr(engine, "slack_bot", None): engine.slack_bot.stop.set()
+    if getattr(engine, "slack_bot", None):
+        engine.slack_bot.stop.set()
     v = values.get("slack")
-    bot = SlackBot(v["bot_token"], v["app_token"], v["channel"], json.loads(v["users"]), public_url) if v else None
-    if bot: bot.stop = Event()
+    bot = (SlackBot(v["bot_token"], v["app_token"], v["channel"], json.loads(v["users"]), public_url)
+           if v else None)
+    if bot:
+        bot.stop = Event()
     engine.slack_bot, engine.slack = bot, bool(bot)
     engine.provider_version = version
     with providers.pool.connection() as c:

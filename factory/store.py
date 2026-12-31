@@ -165,7 +165,8 @@ class Store:
                 FROM ordinals o JOIN inbox ON number=%(n)s LEFT JOIN jobs j ON j.id=o.run
                 WHERE o.ordinal=%(run)s
             """, dict(n=ticket, run=run)).fetchone()
-            if not row: return None
+            if not row:
+                return None
             logs = c.execute("SELECT seq, at, kind, body AS text FROM logs WHERE ticket=%s AND run=%s ORDER BY seq",
                              (ticket, row["run_id"])).fetchall()
         data, res = row["data"] or {}, row["result"] or {}

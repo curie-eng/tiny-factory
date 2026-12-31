@@ -424,10 +424,14 @@ def create_app(engine, db, config, providers=None):
     def repos():
         if request.method == "GET":
             return jsonify(ok=True, primary=engine.repo, repos=engine.repos())
-        if not isinstance(data := req_data(), dict): return error(400, "Invalid JSON payload.")
+        data = req_data()
+        if not isinstance(data, dict):
+            return error(400, "Invalid JSON payload.")
         labels = json_or(data.get("labels"), INVALID)
-        if labels is INVALID: return error(400, "Invalid labels.")
-        if labels is not None and (not isinstance(labels, list) or not all(isinstance(v, str) and v.strip() for v in labels)):
+        if labels is INVALID:
+            return error(400, "Invalid labels.")
+        if labels is not None and (not isinstance(labels, list)
+                                   or not all(isinstance(v, str) and v.strip() for v in labels)):
             return error(400, "Invalid labels.")
         try:
             row, created = engine.upsert_repo(data.get("repo"), data.get("agent_image", ""), labels)
@@ -439,7 +443,9 @@ def create_app(engine, db, config, providers=None):
     @app.delete("/api/repos/<path:repo>")
     def repo_delete(repo=None):
         if repo is None:
-            if not isinstance(data := req_data(), dict): return error(400, "Invalid JSON payload.")
+            data = req_data()
+            if not isinstance(data, dict):
+                return error(400, "Invalid JSON payload.")
             repo = data.get("repo")
         try:
             deleted = engine.delete_repo(repo)
@@ -479,9 +485,11 @@ def create_app(engine, db, config, providers=None):
 
     @app.get("/api/runs/<int:ticket>/<int:run>/trace")
     def run_trace(ticket, run):
-        if g.user["role"] == "viewer": return error(403, "Your account has read-only access.")
+        if g.user["role"] == "viewer":
+            return error(403, "Your account has read-only access.")
         trace = engine.run_trace(ticket, run)
-        if not trace: return error(404, "Run trace not found.")
+        if not trace:
+            return error(404, "Run trace not found.")
         return jsonify(scrub_secrets(redact(trace), trace_secrets))
 
     def audit(action, ids, outcome):
@@ -521,12 +529,18 @@ def create_app(engine, db, config, providers=None):
     def eval_route(path, methods, fn, status=400):
         app.add_url_rule(path, endpoint=path, methods=methods,
                          view_func=lambda _fn=fn, **kw: eval_ok(lambda: _fn(**kw), status=status))
-    eval_route("/api/evals/cases", ["POST"], lambda: {"case": engine.eval_case(eval_body(), g.user["login"])})
-    eval_route("/api/evals/cases/<int:case_id>", ["PATCH"], lambda case_id: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])})
-    eval_route("/api/evals/suites/<int:suite_id>", ["GET"], lambda suite_id: engine.eval_suite_results(suite_id), status=404)
-    eval_route("/api/lessons/<int:lesson_id>", ["PATCH"], lambda lesson_id: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])})
-    eval_route("/api/lessons/<int:lesson_id>/promote", ["POST"], lambda lesson_id: {"lesson": engine.promote_lesson(lesson_id, g.user["login"], eval_body().get("label", ""))})
-    eval_route("/api/lessons/promote", ["POST"], lambda: {"lessons": engine.promote_lessons(lesson_ids(eval_body()), g.user["login"], eval_body().get("label", ""))})
+    eval_route("/api/evals/cases", ["POST"],
+               lambda: {"case": engine.eval_case(eval_body(), g.user["login"])})
+    eval_route("/api/evals/cases/<int:case_id>", ["PATCH"],
+               lambda case_id: {"case": engine.update_eval_case(case_id, eval_body(), g.user["login"])})
+    eval_route("/api/evals/suites/<int:suite_id>", ["GET"],
+               lambda suite_id: engine.eval_suite_results(suite_id), status=404)
+    eval_route("/api/lessons/<int:lesson_id>", ["PATCH"],
+               lambda lesson_id: {"lesson": engine.update_lesson(lesson_id, eval_body(), g.user["login"])})
+    eval_route("/api/lessons/<int:lesson_id>/promote", ["POST"],
+               lambda lesson_id: {"lesson": engine.promote_lesson(lesson_id, g.user["login"], eval_body().get("label", ""))})
+    eval_route("/api/lessons/promote", ["POST"],
+               lambda: {"lessons": engine.promote_lessons(lesson_ids(eval_body()), g.user["login"], eval_body().get("label", ""))})
 
     @app.route("/api/evals/suites", methods=["POST", "GET"])
     def eval_suites():
@@ -571,7 +585,8 @@ def create_app(engine, db, config, providers=None):
             raise PermissionError("Your account has read-only access.")
         mode = "triage" if role == "intake" else data.get("mode", "triage")
         labels = data.get("labels")
-        labels = json_or(labels, [x.strip() for x in labels.split(",") if x.strip()] if isinstance(labels, str) else labels)
+        labels = json_or(labels, [x.strip() for x in labels.split(",") if x.strip()]
+                         if isinstance(labels, str) else labels)
         repo = data.get("repo")
         if repo is not None and not isinstance(repo, str):
             raise ValueError("Enter a valid repository.")
@@ -581,7 +596,8 @@ def create_app(engine, db, config, providers=None):
 
     @app.post("/api/intake")
     def intake_route():
-        if not isinstance(data := req_data(), dict): return error(400, "Invalid JSON payload.")
+        if not isinstance(data := req_data(), dict):
+            return error(400, "Invalid JSON payload.")
         try: result = run_intake(data, g.user["role"], g.user["login"])
         except PermissionError as exc: return error(403, str(exc))
         except ValueError as exc: return error(400, str(exc))
@@ -601,7 +617,8 @@ def create_app(engine, db, config, providers=None):
         if cmd == "settings":
             if "labels" in fields:
                 fields["labels"] = json_or(fields["labels"], INVALID)
-                if fields["labels"] is INVALID: return fail(400, "Invalid labels.")
+                if fields["labels"] is INVALID:
+                    return fail(400, "Invalid labels.")
             problem = validate_settings(fields, config["TF_REPO"])
             if problem: return fail(200, problem[1], problem[0])
         elif cmd in ("dismiss", "undo"):
