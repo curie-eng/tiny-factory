@@ -67,7 +67,7 @@ export const S = {
   detailOpen: false, pending: new Map(), pausePending: false, saving: false,
   adminDirty: false, adminTab: 'settings',
   returnTicket: null, discardTarget: null, etag: null, canGoBack: false,
-  shelves: { review: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(), rowSections: new Map(),
+  shelves: { review: true, ci: true, queued: true, working: true, done: false }, emptyOpen: new Set(),
   tabSelected: 'chat', currentTab: null, tabTicket: null, tabScroll: {},
   chatAtBottom: true, chatForceBottom: false, mineOnly: false, listScroll: 0, clockOffset: 0, output: blankOutput(null, true),
   poll: { timer: null, ticket: null, running: false, disconnected: false }, actionGen: 0,
@@ -75,7 +75,7 @@ export const S = {
   quick: { query: '', active: 0, items: [] },
   answerErrors: new Map(), answerIds: new Map(), focusAnswerPending: null,
   mergeErrors: new Map(), reviewed: new Map(),
-  trackerPrev: {}, failedAvatars: new Set()
+  failedAvatars: new Set()
 };
 
 /* ---------- core helpers ---------- */
@@ -395,8 +395,6 @@ export function updateChrome() {
     setIf(pause, 'disabled', S.pausePending); setIf(pause, 'title', label); setAttrIf(pause, 'aria-label', label);
     if (pause.dataset.state !== state) { pause.dataset.state = state; pause.replaceChildren(icon(d.paused ? 'play' : 'pause', 16)); }
   }
-  const lf = $('.logout-form');
-  if (lf && !lf.hidden) lf.hidden = true;
 }
 
 export const updateNav = () => $$('[data-go="admin"]').forEach((a) => {
@@ -848,7 +846,6 @@ const CLICK_ROUTES = [
   ['.row', (e, el) => isModifiedClick(e) ? false : (e.preventDefault(),
     S.route === 'admin' ? requestLeaveAdmin({ ticket: Number(el.dataset.ticket) }) : openTicket(Number(el.dataset.ticket), true))],
   ['.back', (e) => isModifiedClick(e) ? false : (e.preventDefault(), goBackToList())],
-  ['[data-toast-close]', () => hideToast()],
   ['[data-add-person]', () => {
     const p = $('.people');
     if (!p) return;
@@ -909,15 +906,15 @@ function bindEvents() {
     }
     if (quickDialog().open) return handleQuickKey(e);
     if (e.key === '/' && !inField && !mod && !e.altKey) { e.preventDefault(); return openQuick(); }
-    if (S.route === 'admin' && e.key === 'Escape') {
-      const bar = $('.discard-bar');
-      if (bar && !bar.hidden) { e.preventDefault(); hideDiscardBar(); return; }
-      e.preventDefault();
-      return inField ? t.blur() : requestLeaveAdmin();
-    }
     if (e.key === 'Escape') {
       const toast = $('#toast');
       if (toast && !toast.hidden) return hideToast();
+      if (S.route === 'admin') {
+        const bar = $('.discard-bar');
+        if (bar && !bar.hidden) { e.preventDefault(); hideDiscardBar(); return; }
+        e.preventDefault();
+        return inField ? t.blur() : requestLeaveAdmin();
+      }
       if (S.route === 'inbox' && isMobile() && S.detailOpen) { e.preventDefault(); return goBackToList(); }
     }
   });

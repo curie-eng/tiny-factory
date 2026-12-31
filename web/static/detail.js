@@ -251,22 +251,21 @@ function computeTracker(t) {
 }
 
 export function buildTracker(t) {
-  const info = computeTracker(t), prev = S.trackerPrev[t.number] || {}, liveIdx = info.steps.findIndex((s) => s.state === 'live');
+  const info = computeTracker(t), liveIdx = info.steps.findIndex((s) => s.state === 'live');
   const focusIdx = liveIdx >= 0 ? liveIdx : info.steps.length - 1;
   const timeOf = (st) => (st.state === 'live' && st.liveSince ? fmtDuration(Math.max(0, nowSec() - st.liveSince)) : st.sub || '');
   const titleOf = (st, tm = timeOf(st)) => st.title || (st.label + (tm ? ' ' + tm : ''));
   const list = h('ol.tracker-steps', { 'data-count': String(info.steps.length) },
     info.steps.map((st, idx) => {
-      const tm = timeOf(st), full = titleOf(st, tm), newly = prev[st.key] && prev[st.key] !== 'live' && st.state === 'live';
+      const tm = timeOf(st), full = titleOf(st, tm);
       return h('li.tracker-step', {
-        class: [idx === focusIdx && 'is-focus-label', newly && 'is-newly-live'],
+        class: idx === focusIdx && 'is-focus-label',
         'data-key': 'tracker-' + st.key, 'data-step': st.key, 'data-state': st.state, 'data-tone': st.tone,
         'data-end': st.end || null, 'aria-current': st.state === 'live' ? 'step' : null
       }, h('span.tracker-seg', { 'aria-hidden': 'true' }),
         h('div.tracker-label-line', { title: full, 'aria-label': full }, h('span.tracker-label', { text: st.label }),
           h('span.tracker-time', { hidden: !tm, 'data-live-since': st.state === 'live' && st.liveSince ? String(st.liveSince) : null, text: tm || null })));
     }));
-  S.trackerPrev[t.number] = Object.fromEntries(info.steps.map((s) => [s.key, s.state]));
   return h('section.tracker.tracker-pizza', {
     class: info.workDone ? 'is-work-done' : null, 'data-tracker': '', 'data-key': 'tracker', 'aria-label': 'Progress' }, list);
 }
@@ -518,7 +517,6 @@ function buildCloseButton(t) {
 
 export function buildThreadHeader(t) {
   const pending = S.pending.has(t.number);
-  const viewPr = safeUrl(t.pr_url);
   const notes = [];
   const note = (cls, text, attrs = {}) => notes.push(h('span.merge-message ' + cls, { ...attrs, text }));
   if (isMergeStatus(t)) {
@@ -534,14 +532,10 @@ export function buildThreadHeader(t) {
   const rowErr = S.rowErrors.get(t.number);
   if (rowErr) note('merge-error', 'Not cleared: ' + rowErr, { role: 'alert' });
   if (t.status === 'question' && t.can_answer !== true && !safeUrl(t.ticket_url)) notes.push(h('span.outcome-hint', { text: 'Reply in the thread to continue.' }));
-  const prLabel = 'View PR' + (t.pr_number ? ' #' + t.pr_number : '');
   const reviewed = reviewedSha(t);
   const acts = [
     isMergeStatus(t) && reviewed && h('span.reviewed-sha', { 'data-key': 'reviewed-sha', title: 'Reviewed commit ' + reviewed, text: 'Reviewed ' + reviewed.slice(0, 7) }),
     !isViewer() && displayGroup(t) === 'needs' && buildCloseButton(t),
-    viewPr && extLink(viewPr, 'a.btn.sm.quiet.view-pr-btn', {
-      'data-key': 'view-pr-btn', title: prLabel, 'aria-label': prLabel, 'data-focus': 'thread-review'
-    }, icon('external', 14), actionLabel('View PR', 'View PR')),
     !isViewer() && t.status === 'closed' && t.can_reopen === true && headerButton(t, {
       key: 'reopen-btn', action: 'reopen', cls: 'btn sm quiet reopen-btn', disabled: pending, title: 'Reopen pull request'
     }, actionLabel('Reopen', 'Reopen')),
@@ -613,8 +607,6 @@ export function buildComposer(t) {
   updateComposerPrimary(primary, t, ta.value);
   const gh = safeUrl(t.ticket_url);
   const acts = [
-    t.status === 'question' && t.can_answer === true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action.answer-gh-link', {
-      title: 'Answer on ' + trackerName(t), 'aria-label': 'Answer on ' + trackerName(t) }, icon('external', 14), actionLabel('Answer on ' + trackerName(t), trackerName(t))),
     t.status === 'question' && t.can_answer !== true && gh && extLink(gh, 'a.btn.sm.quiet.composer-action', {
       'data-focus': 'answer-link' }, h('span', { text: 'Answer in ' + (placeName(gh) || 'the thread') }), icon('arrowRight', 14)),
     t.can_retry && btn('button.btn.sm.quiet.composer-action', {
