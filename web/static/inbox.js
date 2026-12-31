@@ -224,8 +224,7 @@ function startedById(t) {
 
 function buildRow(t) {
   const title = t.title || '(untitled)', selected = S.selected === t.number;
-  const group = displayGroup(t), gliding = S.rowSections.get(t.number) && S.rowSections.get(t.number) !== group;
-  S.rowSections.set(t.number, group);
+  const group = displayGroup(t);
   const st = liveStatus(t);
   const live = t.status === 'running' && (st.conflict || st.fixing);
   const liveState = (t.status === 'running' && st.conflict) ? 'Fixing conflict'
@@ -233,8 +232,7 @@ function buildRow(t) {
     : st.merging ? 'Merging' : (st.conflict && isMergeStatus(t)) ? 'Conflicts' : null;
   const c = changeCounts(t);
   const left = liveState ? h('span.row-live-state', { class: live ? 'is-live' : null, 'data-key': 'live', title: liveState, text: liveState })
-    : (c && !c.add && !c.del) ? h('span.row-nochanges', { 'data-key': 'counts', text: 'No changes' })
-    : c ? countsNode(t, 'row-counts', 'counts')
+    : c && (c.add || c.del) ? countsNode(t, 'row-counts', 'counts')
     : statusRow(t.status) ? h('span.row-live-state', { 'data-key': 'state', title: statusRow(t.status), text: statusRow(t.status) })
     : h('span.row-counts', { 'data-key': 'counts', hidden: true });
   const since = t.status === 'running' ? Number(t.started_at || t.updated_at || 0) : t.status === 'merging' || t.status === 'waiting_ci' ? Number(t.updated_at || 0) : 0;
@@ -242,7 +240,7 @@ function buildRow(t) {
   let hash = 0;
   for (const ch of login.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
   const cls = (group === 'needs' ? 'needs ' : '') + (selected ? 'is-selected ' : '')
-    + (gliding ? 'is-gliding ' : '') + (err ? 'has-error' : '');
+    + (err ? 'has-error' : '');
   const badge = login ? h('span.row-badge', { 'data-key': 'badge', 'data-tone': String(hash % 8), title: login,
       'aria-label': 'Started by ' + login }, login.slice(0, 2).toUpperCase(), avatarId ? avatarNode(avatarId) : null)
     : h('span.row-badge', { 'data-key': 'badge', hidden: true });
@@ -303,7 +301,7 @@ export function renderInbox(opts = {}) {
 
   syncConfigButton();
   const selectedRow = $('.shelf-list .row.is-selected');
-  if (selectedRow && (opts.reveal || !opts.preserve || selectedRow.classList.contains('is-gliding'))) selectedRow.scrollIntoView({ block: 'nearest' });
+  if (selectedRow && (opts.reveal || !opts.preserve)) selectedRow.scrollIntoView({ block: 'nearest' });
   if (S.route === 'admin') { updateAnalytics(); return updateNav(); }
   if (location.pathname === '/config') {
     if (!S.config) loadConfig().then(() => { if (location.pathname === '/config') renderConfig(); });
