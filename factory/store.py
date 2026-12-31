@@ -148,7 +148,8 @@ class Store:
         )
     """
     _TRACE_KEYS = ("number", "title", "body", "ticket_url", "identifier", "started_by", "created_at",
-                   "updated_at", "run", "status", "cost_usd", "tested", "impact", "impact_reasons", "review")
+                   "updated_at", "run", "status", "cost_usd", "tested", "impact", "run_history",
+                   "impact_reasons", "review")
 
     def output(self, n, after):
         with self.pool.connection() as c:
@@ -170,15 +171,21 @@ class Store:
                              (ticket, row["run_id"])).fetchall()
         data, res = row["data"] or {}, row["result"] or {}
         pick = lambda key: res[key] if res.get(key) is not None else data.get(key)
+        history = next((x for x in data.get("run_history") or [] if x.get("run") == row["ordinal"]), {})
+        review = {"verdict": history["verdict"]} if history.get("verdict") else None
         tested = pick("tested") or []
         checks = res["checks"] if res.get("checks") is not None else [
             item for item in tested if isinstance(item, str) and item.startswith("ran `")]
+        ticket_data = {k: data[k] for k in self._TRACE_KEYS if data.get(k) is not None}
+        if history:
+            ticket_data.update({k: history.get(k) for k in ("status", "cost_usd", "impact")}, review=review)
+        cost = history.get("cost_usd") if history else (data["cost_usd"] if data.get("cost_usd") is not None else row["spent"])
         return {
-            "ticket": {k: data[k] for k in self._TRACE_KEYS if data.get(k) is not None},
-            "run": row["ordinal"], "logs": [dict(line) for line in logs], "checks": checks, "tested": tested,
-            "impact": pick("impact"), "impact_reasons": pick("impact_reasons"), "review": pick("review"),
-            "cost_usd": data["cost_usd"] if data.get("cost_usd") is not None else row["spent"],
-            "spend": row["spent"], "status": res.get("status") or data.get("status"),
+            "ticket": ticket_data, "run": row["ordinal"], "logs": [dict(line) for line in logs], "checks": checks,
+            "tested": tested, "impact": history.get("impact") if history else pick("impact"),
+            "impact_reasons": pick("impact_reasons"), "review": review if history else pick("review"),
+            "cost_usd": cost, "spend": row["spent"],
+            "status": history.get("status") if history else (res.get("status") or data.get("status")),
         }
     def dismiss(self, c, numbers, dismissed):
         for n in sorted(numbers):

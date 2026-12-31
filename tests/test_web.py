@@ -949,8 +949,8 @@ def test_run_trace_redacts_and_requires_member(web, tmp_path):
 def test_run_trace_prefers_run_history_metadata(web):
     from factory.store import Store
 
-    _, node, _, pool, _ = web
-    Store(pool)
+    _, node, engine, pool, _ = web
+    engine.run_trace = Store(pool).run_trace
     client = node()
     login(client)
     with pool.connection() as conn:
@@ -998,9 +998,13 @@ def test_eval_case_and_suite_roles_and_mcp(web, tmp_path):
     assert viewer.post("/api/evals/cases", headers=ORIGIN, data=dict(fields, csrf=vc)).status_code == 403
     response = member.post("/api/evals/cases", headers=ORIGIN, data=dict(fields, csrf=mc))
     assert response.status_code == 200 and response.json["case"]["id"] == 1
+    created = engine.eval_case.call_args.args[0]
+    assert all(key not in created for key in ("cases", "variants", "held_out_files"))
     assert viewer.patch("/api/evals/cases/1", headers=ORIGIN, data={"csrf": vc, "prompt": "V"}).status_code == 403
     response = member.patch("/api/evals/cases/1", headers=ORIGIN, data={"csrf": mc, "prompt": "M"})
     assert response.status_code == 200 and response.json["case"]["prompt"] == "edited"
+    updated = engine.update_eval_case.call_args.args[1]
+    assert all(key not in updated for key in ("cases", "variants", "held_out_files"))
     suite_fields = {"cases": "[1]", "spend_limit_usd": "2", "variants": '[{"model": "cpa/m", "workflow": "check: test -f README.md"}]'}
     assert member.post("/api/evals/suites", headers=ORIGIN, data=dict(suite_fields, csrf=mc)).status_code == 403
     response = admin.post("/api/evals/suites", headers=ORIGIN, data=dict(suite_fields, csrf=ac))
@@ -1042,6 +1046,8 @@ def test_lessons_rest_and_mcp_roles(web, tmp_path):
     response = member.post("/api/lessons/2/promote", headers=ORIGIN, data={"csrf": mc, "label": "bug"})
     assert response.status_code == 200 and engine.promote_lesson.call_args.args == (2, "write", "bug")
     engine.promote_lessons.return_value = [{"id": 2, "status": "promoted"}, {"id": 3, "status": "promoted"}]
+    response = member.post("/api/lessons/promote", headers=ORIGIN, data={"csrf": mc, "ids": "5"})
+    assert response.status_code == 200 and engine.promote_lessons.call_args.args == ([5], "write", "")
     response = member.post("/api/lessons/promote", headers=ORIGIN, data={"csrf": mc, "ids": "2,3", "label": "teeny-tiny"})
     assert response.status_code == 200 and len(response.json["lessons"]) == 2
     assert engine.promote_lessons.call_args.args == ([2, 3], "write", "teeny-tiny")
