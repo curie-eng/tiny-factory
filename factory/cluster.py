@@ -51,7 +51,7 @@ class Cluster(_Runtime):
                          env=[dict(name="TF_INTERNAL", value=self.internal),
                               dict(name="TF_GRANT", value=self.token(job, attempt))],
                          resources=dict(requests=dict(cpu="500m", memory="768Mi"),
-                                        limits=dict(cpu="1", memory="1Gi", **{"ephemeral-storage": "2Gi"})),
+                                        limits=dict(cpu="1", memory="2Gi", **{"ephemeral-storage": "2Gi"})),
                          securityContext=dict(allowPrivilegeEscalation=False, capabilities=dict(drop=["ALL"])))
         pod = dict(automountServiceAccountToken=False, restartPolicy="Never", containers=[container],
                    securityContext=dict(runAsNonRoot=True, runAsUser=1000, seccompProfile=dict(type="RuntimeDefault")))
