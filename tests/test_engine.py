@@ -3525,3 +3525,68 @@ def test_multirepo_eval_rejection_and_lesson_promotion(system):
     promoted = a.promote_lesson(sec_lesson["id"], "alex")
     assert promoted["status"] == "promoted" and promoted["issue_number"] == 55
     assert created and created[0][1] == ["sec-label"] and "tf:lesson:" in created[0][2]
+
+
+def test_engine_posts_pickup_comment_with_link(system):
+    (a, _), repo, jobs, pool = system
+    calls = []
+
+    def comment(number, body, marker, token=None):
+        calls.append(dict(number=number, body=body, marker=marker))
+        return dict(id=900 + len(calls))
+
+    repo.comment = comment
+    a.public = "https://factory.test"
+    a.sync()
+    start_worker(a, jobs)
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["number"] == 7
+    assert "<!-- tf:pickup:1 -->" in call["body"]
+    assert "https://factory.test/t/7" in call["body"]
+    with a.store.lock(7) as c:
+        assert a.store.ticket(c, 7)["status"] == "running"
+
+
+def test_engine_pickup_comment_dedup_and_error_isolation(system):
+    (a, _), repo, jobs, pool = system
+    calls = []
+
+    def comment(number, body, marker, token=None):
+        calls.append(dict(number=number, body=body, marker=marker))
+        raise RuntimeError("comment API unavailable")
+
+    repo.comment = comment
+    a.sync()
+    start_worker(a, jobs)
+    assert len(calls) == 1
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        assert ticket["status"] == "running" and not ticket.get("failure")
+    a.tick()
+    assert len(calls) == 1
+
+
+def test_engine_pickup_comment_without_public_url(system):
+    (a, _), repo, jobs, pool = system
+    calls = []
+
+    def comment(number, body, marker, token=None):
+        calls.append(dict(number=number, body=body, marker=marker))
+        return dict(id=900 + len(calls))
+
+    repo.comment = comment
+    a.sync()
+    case = a.eval_case({"ticket": 7, "held_out_files": {}}, "alex")
+    suite = a.eval_suite({"cases": [case["id"]], "variants": [{"model": "cpa/candidate", "workflow": ""}],
+                          "spend_limit_usd": 1.0}, "alex")
+    n = suite["runs"][0]
+    start_worker(a, jobs)
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["number"] == 7
+    assert "<!-- tf:pickup:1 -->" in call["body"]
+    assert "Track progress" not in call["body"] and "http" not in call["body"]
+    assert all(call["number"] != n for call in calls)
+    with a.store.lock(n) as c:
+        assert a.store.ticket(c, n)["status"] == "running"
