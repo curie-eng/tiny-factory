@@ -29,6 +29,7 @@ class Engine:
         self.ticket_source = "both"
         self.external, self.slack = external, bool(slack)
         self.slack_coalesce = max(0, int(config.get("TF_SLACK_COALESCE_SECONDS", "2")))
+        self.public = str(config.get("TF_PUBLIC_URL", "") or "").strip().rstrip("/")
         self.store, self.tracker, self.host = store, tracker, host
         self.publisher, self.cluster = publisher, cluster
         self.repo = config["TF_REPO"]
@@ -166,6 +167,20 @@ class Engine:
         tracker = tracker or self._for_repo(t.get("repo"))[1]
         _check(tracker, "Ticket tracker is disconnected.")
         return tracker.comment(target, body, marker, token)
+    def _pickup(self, t, run):
+        if t.get("kind") == "eval":
+            return
+        try:
+            tracker = (self._require_external(t) if t.get("external_id")
+                       else self._for_repo(t.get("repo"))[1])
+            if not callable(getattr(tracker, "comment", None)):
+                return
+            marker = f"<!-- tf:pickup:{run} -->"
+            link = f" Track progress: {self.public}/t/{t['number']}" if self.public else ""
+            body = f"{marker}\nPicked up by Tiny Factory (run {run}).{link}"
+            self._post_comment(t, t.get("issue_number", t["number"]), body, marker, tracker=tracker)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Pickup comment failed for ticket %s: %s", t.get("number"), type(exc).__name__)
     def _issue_ticket(self, issue, repo=None, number=None):
         ticket = dict(number=number if number is not None else issue["number"], title=issue["title"],
                       body=issue.get("body") or "", created_at=epoch(issue["created_at"]),
@@ -1234,11 +1249,13 @@ class Engine:
 
     def tick(self):
         for n in self.store.active():
+            pending = None
             try:
                 with self.store.lock(n) as c:
                     t = self.store.ticket(c, n)
                     if t.get("status") not in ACTIVE:
                         continue
+                    pickup = t.get("pickup_run", 0)
                     try:
                         self.advance(c, t)
                         t.pop("errors", None)
@@ -1251,6 +1268,10 @@ class Engine:
                         else:
                             self.fail(c, t, str(exc) or "Agent service failed.")
                     self.save(c, t)
+                    if t.get("status") == "running" and t.get("pickup_run", 0) != pickup:
+                        pending = (t, t.get("pickup_run", 0))
+                if pending:
+                    self._pickup(*pending)
             except Exception:
                 continue
 
@@ -1312,6 +1333,7 @@ class Engine:
             if not self.store.claim(c, n, s["max_concurrent"], now()): return
             t.update(status="running", cost_usd=None, started_at=now(), run=t.get("run", 0) + 1, updated_at=now(),
                      steps=plan["steps"], models=list(dict.fromkeys(models)))
+            if t.get("kind") != "eval": t["pickup_run"] = t["run"]
             t.setdefault("branch", f"teeny-tiny/{n}-{time.time_ns() // 1000}")
             extra = {k: t[k] for k in ("prior_question", "prior_summary", "recent_messages", "prior_impact") if t.get(key := k)}
             cfg = self.store.repo_config(repo, c) if not primary else None

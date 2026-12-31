@@ -376,9 +376,10 @@ def test_replay_github_review_followup_updates_pr(pg_server, tmp_path):
         assert ticket["summary"] == "Revised README per review comments."
         assert ws.gh.git("show", ws.gh.branch + ":README.md") == "revised"
         sha = ws.gh.pull()["head"]["sha"]
-        assert len(ws.gh.comment_calls) == 1
-        assert sha in ws.gh.comment_calls[0]["body"]
-        assert sha in ws.gh.comment_calls[0]["marker"]
+        calls = [c for c in ws.gh.comment_calls if "<!-- tf:pickup:" not in c["marker"]]
+        assert len(calls) == 1
+        assert sha in calls[0]["body"]
+        assert sha in calls[0]["marker"]
 
 
 @pytest.mark.parametrize(

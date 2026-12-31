@@ -609,7 +609,8 @@ def test_coalescing_rate_limit_retries_and_github_parent_post(slack_env):
     results = race([node_a, node_b], try_handle)
     assert results.count(7) == 1
     assert node_b.handle_slack(reply) is None
-    assert len(gh.comments(7)) == 2  # run result + single deduplicated reply
+    non_pickup = [c for c in gh.comments(7) if "<!-- tf:pickup:" not in c["body"]]
+    assert len(non_pickup) == 2  # run result + single deduplicated reply
 
 
 
