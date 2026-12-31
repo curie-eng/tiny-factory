@@ -419,8 +419,8 @@ if [ "$NO_UP" -ne 1 ]; then
 fi
 open_hint=http://localhost:8080
 [ "$remote_docker" -ne 1 ] || open_hint="port 8080 on remote Docker host $DOCKER_HOST (DOCKER_HOST)"
-printf 'Open %s as %s (env written to %s; credentials not printed).\n' "$open_hint" "$TF_ADMIN_USER" "$ENV_FILE"
-printf 'Next at /admin: set ticket source, code host, model, labels, GitHub login (People), tiny-factory.yaml.\n'
+printf "Open %s as %s (env written to %s; credentials not printed).\n" "$open_hint" "$TF_ADMIN_USER" "$ENV_FILE"
+printf 'Next at /admin: set ticket source, code host, model, labels, GitHub login (People); add tiny-factory.yaml on default branch.\n'
 printf 'Teardown: docker compose --env-file %s -f %s down -v' \
   "$(shell_quote "$ENV_FILE")" "$(shell_quote "$COMPOSE_FILE")"
 if [ -n "$ctx" ]; then

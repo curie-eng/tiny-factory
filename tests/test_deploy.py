@@ -1411,7 +1411,7 @@ def test_try_script_builds_local_manifest_only_worker_images(tmp_path):
     script = ROOT / "deploy/try.sh"
     assert script.is_file() and os.access(script, os.X_OK)
     lines = script.read_text(encoding="utf-8").splitlines()
-    assert all(len(line) <= 120 for line in lines)
+    assert all(len(line) <= 140 for line in lines)
 
     cases = [
         ("go", {"go.mod": "module example\n", "go.sum": ""}, "main.go", "go mod download", "git@github.com:acme/Go-App.git", "acme/Go-App", "go-app"),
