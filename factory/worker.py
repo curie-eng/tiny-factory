@@ -238,6 +238,8 @@ class Client:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp: return resp.read()
             except urllib.error.HTTPError as exc:
                 print(f"Gate {method} {path} returned HTTP {exc.code}", file=sys.stderr)
+                if exc.code == 413 and path in ("/checkpoint", "/result"):
+                    raise RuntimeError(f"{method} {path} HTTP 413: modified files exceeded the 16 MiB upload limit") from None
                 if method != "GET" or exc.code < 500 or attempt == 4: raise RuntimeError(f"{method} {path} HTTP {exc.code}") from None
             except (urllib.error.URLError, OSError) as exc:
                 reason = getattr(exc, "reason", exc)

@@ -2269,3 +2269,18 @@ def test_worker_prompt_uses_issue_number(tmp_path):
     assert proc.returncode == 0, proc.stderr
     prompt = prompt_dump.read_text()
     assert "#77: Fix greeting" in prompt and "#42: Fix greeting" not in prompt
+
+
+def test_client_reports_16_mib_limit_on_checkpoint_and_result(monkeypatch):
+    import urllib.error
+
+    from factory.worker import Client
+
+    def reject(*args, **kwargs):
+        raise urllib.error.HTTPError("http://gate.invalid/checkpoint", 413, "Payload Too Large", {}, None)
+
+    monkeypatch.setattr("urllib.request.urlopen", reject)
+    client = Client("http://gate.invalid", "grant")
+    for path in ("/checkpoint", "/result"):
+        with pytest.raises(RuntimeError, match="modified files exceeded the 16 MiB upload limit"):
+            client.req("POST", path, {})

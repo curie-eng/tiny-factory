@@ -9,12 +9,13 @@ import time
 import httpx
 from flask import Flask, Response, abort, g, request
 from psycopg.types.json import Jsonb
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from .domain import scrub_secrets
 
 NOW = "floor(extract(epoch from clock_timestamp()))::bigint"
 LIVE = f"grant_hash=%s AND result IS NULL AND deadline>{NOW}"
 MAX_BODY = 4 * 1024 * 1024
+MAX_REPORT_BODY = 16 * 1024 * 1024
 CHAT_FIELDS = ("model", "messages", "temperature", "tools", "tool_choice", "response_format",
                "stop", "top_p")
 class SpendLimit(HTTPException):
@@ -133,7 +134,9 @@ def create_gate(db, config, providers=None):
     @app.post("/checkpoint")
     @app.post("/result")
     def report():
-        data = body()
+        request.max_content_length = MAX_REPORT_BODY
+        try: data = body()
+        except RequestEntityTooLarge: return {"error": "Payload exceeds the 16 MiB limit for checkpoint/result uploads."}, 413
         if not isinstance(data.get("summary"), str) or not isinstance(data.get("files", {}), dict): abort(400)
         for content in data.get("files", {}).values():
             if content is None: continue

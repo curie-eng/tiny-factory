@@ -762,3 +762,44 @@ def test_upstream_real_httpx_tls_hostname_pinning(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_gate_report_body_limit(gate, pool, monkeypatch):
+    import urllib.error
+
+    from factory.worker import Client
+
+    content = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    assert 4 * 1024 * 1024 < len(content) < 16 * 1024 * 1024
+    files = {"large.bin": content}
+    checkpoint = {"index": 0, "summary": "large", "files": files}
+    assert gate.post("/checkpoint", json=checkpoint).status_code == 200
+    resumed = gate.get("/task").json["checkpoint"]
+    assert resumed["files"] == files
+    result = {"status": "pr", "summary": "large", "files": files, "tested": ["ok"]}
+
+    unauth = gate.application.test_client()
+    assert unauth.post("/checkpoint", json=checkpoint).status_code == 401
+    assert unauth.post("/result", json=result).status_code == 401
+    assert gate.post("/log", json={"text": "x" * (4 * 1024 * 1024)}).status_code == 413
+    big_chat = dict(PROMPT, messages=[{"role": "user", "content": "x" * (4 * 1024 * 1024)}])
+    assert gate.post(CHAT, json=big_chat).status_code == 413
+
+    oversized = dict(checkpoint, files={"large.bin": "A" * (17 * 1024 * 1024)})
+    reply = gate.post("/checkpoint", json=oversized)
+    assert reply.status_code == 413
+    assert reply.json == {"error": "Payload exceeds the 16 MiB limit for checkpoint/result uploads."}
+    reply = gate.post("/result", json=dict(result, files={"large.bin": "A" * (17 * 1024 * 1024)}))
+    assert reply.status_code == 413
+    assert reply.json == {"error": "Payload exceeds the 16 MiB limit for checkpoint/result uploads."}
+    assert gate.post("/result", json=result).status_code == 200
+
+    def reject(*args, **kwargs):
+        raise urllib.error.HTTPError("/checkpoint", 413, "Payload Too Large", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr("urllib.request.urlopen", reject)
+    client = Client("http://gate.invalid", GRANT)
+    with pytest.raises(RuntimeError, match="16 MiB upload limit"):
+        client.req("POST", "/checkpoint", checkpoint)
+    with pytest.raises(RuntimeError, match="16 MiB upload limit"):
+        client.req("POST", "/result", result)
