@@ -173,6 +173,23 @@ class SlackBot:
             raise RuntimeError("Slack chat.postMessage did not return ts.")
         return channel_id, ts
 
+    def send_dm(self, row):
+        payload = row["payload"]
+        login = str(payload.get("started_by") or "").casefold()
+        user_id = next((uid for uid, name in self.users.items() if name.casefold() == login), "")
+        if not login or not user_id:
+            return
+        channel = (self._call("conversations.open", dict(users=user_id)).get("channel") or {}).get("id")
+        if not channel:
+            raise RuntimeError("Slack conversations.open did not return a channel.")
+        ref, question = payload.get("reference") or f"#{row['ticket']}", _trim(payload.get("question", ""), 1800)
+        link = f"\n{self.public}/t/{row['ticket']}" if self.public else ""
+        text = _trim(f"{ref} needs an answer: {question}{link}", 240)
+        blocks = [{"type": "section", "text": {"type": "mrkdwn",
+                   "text": f"*{_esc(ref)}* needs an answer\n{_esc(question)}\n_Reply in the channel thread or inbox._{_esc(link)}"}}]
+        self._call("chat.postMessage", dict(channel=channel, text=text, blocks=blocks,
+                                            unfurl_links=False, unfurl_media=False))
+
     def listen(self, on_event, stop=None, timeout=30):
         self.auth()
         self.resolve_channel()

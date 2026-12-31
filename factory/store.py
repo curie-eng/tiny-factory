@@ -1,4 +1,5 @@
 """PostgreSQL owns cross-node exclusion and the disposable GitHub cache."""
+import hashlib
 from contextlib import ExitStack, contextmanager, nullcontext
 from psycopg.types.json import Jsonb
 
@@ -27,6 +28,7 @@ CREATE TABLE IF NOT EXISTS slack_runs(
  message_ts text, payload jsonb NOT NULL, digest text NOT NULL, sent_digest text DEFAULT '',
  attempts int DEFAULT 0, due timestamptz DEFAULT now(), sent_at timestamptz,
  PRIMARY KEY(ticket, run));
+ALTER TABLE slack_runs ADD COLUMN IF NOT EXISTS dm_sent_digest text DEFAULT '';
 CREATE TABLE IF NOT EXISTS decision_events(id bigserial PRIMARY KEY, at bigint NOT NULL,
  event_key text UNIQUE NOT NULL, ticket bigint, interface text, actor text, kind text NOT NULL,
  data jsonb NOT NULL DEFAULT '{}'::jsonb);
@@ -260,23 +262,42 @@ class Store:
 
     def deliver_slack(self, slack):
         with self.pool.connection() as c:
-            row = c.execute("""SELECT * FROM slack_runs WHERE sent_digest <> digest AND attempts < 6 AND due <= now() ORDER BY due, ticket, run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+            row = c.execute("""SELECT * FROM slack_runs WHERE attempts < 6 AND due <= now()
+                AND (sent_digest <> digest OR (payload->>'status' = 'question' AND dm_sent_digest = ''))
+                ORDER BY due, ticket, run LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
             if not row:
                 return False
             try:
-                channel_id, message_ts = slack.send_run(row)
+                if row["sent_digest"] == row["digest"] and row["message_ts"]:
+                    channel_id, message_ts = row["channel"], row["message_ts"]
+                else:
+                    channel_id, message_ts = slack.send_run(row)
             except Exception as exc:
                 delay = getattr(exc, "retry_after", None) or (10 * (2 ** row["attempts"]))
                 c.execute("""UPDATE slack_runs SET attempts=attempts+1, due=now()+make_interval(secs => %s) WHERE ticket=%s AND run=%s""", (delay, row["ticket"], row["run"]))
                 if row["attempts"] == 5:
                     print(f"Slack run update failed for ticket {row['ticket']}", flush=True)
                 return False
-            c.execute("""UPDATE slack_runs SET channel=%s, thread_ts=COALESCE(thread_ts, %s),
-                         message_ts=%s, sent_digest=%s, attempts=0, sent_at=now()
-                         WHERE ticket=%s AND run=%s""",
-                      (channel_id, message_ts, message_ts, row["digest"], row["ticket"], row["run"]))
             if not row["thread_ts"]:
                 self.bind_slack_thread(c, channel_id, message_ts, row["ticket"])
+            dm_digest = hashlib.sha256(f"{row['ticket']}:{row['run']}:{row['payload'].get('question', '')}".encode()).hexdigest()
+            dm = row["payload"].get("status") == "question" and row["dm_sent_digest"] != dm_digest
+            if dm:
+                try:
+                    slack.send_dm(row)
+                except Exception as exc:
+                    delay = getattr(exc, "retry_after", None) or (10 * (2 ** row["attempts"]))
+                    detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+                    print(f"Slack question DM failed for ticket {row['ticket']}: {detail}", flush=True)
+                    c.execute("""UPDATE slack_runs SET channel=%s, thread_ts=COALESCE(thread_ts, %s),
+                                 message_ts=%s, sent_digest=%s, dm_sent_digest='', attempts=attempts+1,
+                                 due=now()+make_interval(secs => %s), sent_at=now() WHERE ticket=%s AND run=%s""",
+                              (channel_id, message_ts, message_ts, row["digest"], delay, row["ticket"], row["run"]))
+                    return True
+            c.execute("""UPDATE slack_runs SET channel=%s, thread_ts=COALESCE(thread_ts, %s),
+                         message_ts=%s, sent_digest=%s, dm_sent_digest=%s, attempts=0, sent_at=now()
+                         WHERE ticket=%s AND run=%s""",
+                      (channel_id, message_ts, message_ts, row["digest"], dm_digest if dm else row["dm_sent_digest"], row["ticket"], row["run"]))
             return True
 
     def record_decision(self, c, kind, event_key, ticket=None, interface="", actor="", data=None, at=None):

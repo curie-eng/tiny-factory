@@ -125,7 +125,7 @@ class Engine:
         issue_no = t.get("issue_number", n)
         reference = t.get("identifier") or (
             f"{t['repo']}#{issue_no}" if t.get("repo") and t["repo"].lower() != self.repo.lower() else f"#{issue_no}")
-        return dict(ticket=n, reference=reference, title=t.get("title", ""), status=status,
+        return dict(ticket=n, reference=reference, title=t.get("title", ""), status=status, started_by=t.get("started_by", ""),
                     ticket_url=t.get("ticket_url", ""), pr_number=t.get("pr_number"), pr_url=t.get("pr_url", ""), **extra)
 
     def _sync_slack(self, c, t, old=None):
