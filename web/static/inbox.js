@@ -44,7 +44,11 @@ function quickCommandsList() {
   ].filter((d) => d[3]).map(([id, label, ico, , run]) => ({ kind: 'command', id, label, icon: ico, run }));
 }
 
-export const ticketRef = t => t.identifier || '#' + t.number;
+export function ticketRef(t) {
+  if (t.identifier) return t.identifier;
+  const n = t.issue_number || t.number, repo = String(t.repo || ''), base = String(S.data?.repo || '');
+  return repo && base && repo.toLowerCase() !== base.toLowerCase() ? `${repo.split('/').pop()}#${n}` : `#${n}`;
+}
 export const trackerName = (t) => (!t.identifier ? 'GitHub' : /atlassian\.net|\/browse\//i.test(t.ticket_url || '') ? 'Jira' : 'Linear');
 function computeQuickItems() {
   const q = S.quick.query.trim(), all = S.data ? S.data.tickets : [];
@@ -68,7 +72,7 @@ function computeQuickItems() {
   const numMatch = q.match(/^#?(\d+)$/);
   if (numMatch) {
     const num = Number(numMatch[1]);
-    const exact = [...all.filter((t) => Number(t.number) === num).map((t) => tItem(t, true)),
+    const exact = [...all.filter((t) => Number(t.issue_number || t.number) === num || Number(t.number) === num).map((t) => tItem(t, true)),
       ...all.filter((t) => Number(t.pr_number) === num && Number(t.number) !== num).map((t) => tItem(t, true, true))];
     if (exact.length) return exact;
   }
