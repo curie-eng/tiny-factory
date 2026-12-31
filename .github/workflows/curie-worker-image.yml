@@ -1,0 +1,156 @@
+name: Curie Worker Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      curie_ref:
+        description: Full 40-character commit SHA of curie-eng/curie to build against
+        type: string
+        required: true
+        default: '34c8c921e6c9541f82bef7d485d0423f6161656c'
+      base_worker_tag:
+        description: Base tiny-factory-worker tag (latest or vX.Y.Z)
+        type: string
+        required: true
+        default: 'latest'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: curie-worker-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate dispatch inputs
+        env:
+          CURIE_REF: ${{ inputs.curie_ref }}
+          BASE_WORKER_TAG: ${{ inputs.base_worker_tag }}
+        run: |
+          if [[ "$CURIE_REF" == *$'\n'* || ! "$CURIE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid curie_ref: expected a 40-character lowercase hex commit SHA." >&2
+            exit 1
+          fi
+          if [[ "$BASE_WORKER_TAG" == *$'\n'* || ! "$BASE_WORKER_TAG" =~ ^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid base_worker_tag: expected 'latest' or 'vX.Y.Z'." >&2
+            exit 1
+          fi
+
+      - name: Checkout tiny-factory
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout curie-eng/curie
+        uses: actions/checkout@v4
+        with:
+          repository: curie-eng/curie
+          ref: ${{ inputs.curie_ref }}
+          path: _curie
+          persist-credentials: false
+
+      - name: Build Curie worker image via deploy/try.sh
+        env:
+          BASE_WORKER_TAG: ${{ inputs.base_worker_tag }}
+        run: |
+          env_file="$RUNNER_TEMP/.env.try"
+          trap 'rm -f -- "$env_file"' EXIT
+          RELEASE_TAG="$BASE_WORKER_TAG" \
+            DOCKER_GID=0 \
+            TF_REPO=curie-eng/curie \
+            ENV_FILE="$env_file" \
+            sh deploy/try.sh --no-up "$GITHUB_WORKSPACE/_curie"
+
+      - name: Verify clean image history, labels, env, and venv
+        run: |
+          image="tiny-factory-worker-curie:local"
+          history_out=$(docker history --no-trunc "$image")
+          inspect_out=$(docker inspect --format '{{json .Config.Labels}} {{json .Config.Env}}' "$image")
+          for needle in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "/home/runner" "TF_ADMIN_PASSWORD" "TF_WORKER_SECRET" "_curie"; do
+            [ -n "$needle" ] || continue
+            if printf '%s' "$history_out" | grep -Fq -- "$needle"; then
+              echo "Forbidden substring found in docker history: $needle" >&2
+              exit 1
+            fi
+            if printf '%s' "$inspect_out" | grep -Fq -- "$needle"; then
+              echo "Forbidden substring found in docker inspect (Labels/Env): $needle" >&2
+              exit 1
+            fi
+          done
+          docker run --rm --network=none --entrypoint "" "$image" sh -eu -c '
+            test ! -e /tmp/d
+            if [ -d /opt/venv ]; then
+              hits=$(find /opt/venv \( -name "aci_protocol*" -o -name "curie_test_support*" -o -name "aci-protocol*" -o -name "curie-test-support*" \) -print)
+              if [ -n "$hits" ]; then
+                printf "Unexpected Curie modules or source in /opt/venv:\n%s\n" "$hits" >&2
+                exit 1
+              fi
+            fi
+          '
+
+      - name: Smoke-test offline against Curie snapshot
+        run: |
+          image="tiny-factory-worker-curie:local"
+          snap=$(mktemp -d)
+          trap 'rm -rf -- "$snap" "$GITHUB_WORKSPACE/_curie"' EXIT
+          git -C "$GITHUB_WORKSPACE/_curie" archive HEAD \
+            packages/aci-protocol \
+            packages/test-support \
+            pyproject.toml \
+            uv.lock \
+            conftest.py \
+            | tar -x -C "$snap"
+          chmod -R a+rwX "$snap"
+          docker run --rm --network=none --entrypoint "" -v "$snap:/work" -w /work "$image" sh -eu -c '
+            test "$(id -u)" -eq 1000
+            python3 -m pytest -q packages/aci-protocol/tests/test_conformance.py packages/aci-protocol/tests/test_channel_kind.py
+            python3 -c "import aci_protocol, curie_test_support, pathlib; work = pathlib.Path(\"/work\"); assert pathlib.Path(aci_protocol.__file__).resolve().is_relative_to(work), aci_protocol.__file__; assert pathlib.Path(curie_test_support.__file__).resolve().is_relative_to(work), curie_test_support.__file__; print(\"IMPORTS_FROM_WORK_OK\")"
+          '
+          root_out=$(docker run --rm --network=none --entrypoint "" -w / "$image" sh -eu -c 'test "$(id -u)" -eq 1000 && python3 -c "import os; assert os.getcwd() == \"/\"; print(\"ROOT_CWD_OK\")"')
+          test "$root_out" = "ROOT_CWD_OK"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Label, push, and record image digest
+        env:
+          CURIE_REF: ${{ inputs.curie_ref }}
+        run: |
+          short_sha=$(printf '%.12s' "$CURIE_REF")
+          repo_lc=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          image_repo="ghcr.io/${repo_lc}-worker-curie"
+          image_tag="${image_repo}:curie-${short_sha}"
+          label_ctx=$(mktemp -d)
+          trap 'rm -rf -- "$label_ctx"' EXIT
+          printf 'FROM tiny-factory-worker-curie:local\nLABEL org.opencontainers.image.source="%s/%s"\nLABEL org.opencontainers.image.revision="%s"\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "$label_ctx/Dockerfile"
+          docker build -t "$image_tag" "$label_ctx"
+          docker push "$image_tag"
+          image_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_tag" | grep -F "${image_repo}@sha256:" | head -n 1 || true)
+          if [ -z "$image_ref" ]; then
+            echo "Failed to resolve immutable digest for $image_tag" >&2
+            exit 1
+          fi
+          printf '%s\n' "$image_ref" > curie-worker-image.txt
+          {
+            echo "### Curie Worker Image"
+            echo ""
+            echo "Published: \`${image_ref}\`"
+            echo "Tag: \`${image_tag}\`"
+            echo "Curie ref: \`${CURIE_REF}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: curie-worker-image
+          path: curie-worker-image.txt
