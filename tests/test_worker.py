@@ -1431,7 +1431,7 @@ def test_review_step_approves_read_only_reverts_and_uses_model_override(tmp_path
     assert [(c["index"], c.get("active")) for c in srv.checkpoints] == [(1, 1), (2, 2), (3, 3), (4, 3)]
 
 
-def test_reviewer_second_revise_returns_question_without_publishing(tmp_path):
+def test_worker_review_repairs_three_times(tmp_path):
     archive = make_tar_gz([("app.txt", "base\n", "file")])
     state = tmp_path / "calls.txt"
     marker = tmp_path / "checks.txt"
@@ -1447,12 +1447,21 @@ def test_reviewer_second_revise_returns_question_without_publishing(tmp_path):
         'elif [ "$n" -eq 3 ]; then',
         event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Fix behavior"]})}}),
         'elif [ "$n" -eq 4 ]; then',
-        "printf 'fixed\n' > app.txt",
-        "printf 'repaired\n' > repair.txt",
+        "printf 'fixed1\n' > app.txt",
         f'printf "%s\\n" "$8" > "{prompt_dump}"',
-        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired after review"})}}),
-        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired once"})}}),
+        'elif [ "$n" -eq 5 ]; then',
         event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Still uncertain"]})}}),
+        'elif [ "$n" -eq 6 ]; then',
+        "printf 'fixed2\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired twice"})}}),
+        'elif [ "$n" -eq 7 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Third pass finding"]})}}),
+        'elif [ "$n" -eq 8 ]; then',
+        "printf 'fixed3\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired thrice"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Final unresolved finding"]})}}),
         "fi",
         event_line({"type": "step_finish", "part": {"reason": "stop"}}),
     ])
@@ -1470,21 +1479,73 @@ def test_reviewer_second_revise_returns_question_without_publishing(tmp_path):
     finally:
         srv.close()
     assert proc.returncode == 0, proc.stderr
-    assert int(state.read_text().strip()) == 5
-    assert len(marker.read_text().splitlines()) == 2
+    assert int(state.read_text().strip()) == 9
+    assert len(marker.read_text().splitlines()) == 4
     result = srv.results[-1]
     assert result["status"] == "question"
-    assert result["review"] == {"verdict": "revise", "impact": "low", "findings": ["Still uncertain"], "model": "cpa/reviewer"}
-    assert "Still uncertain" in result["question"]
+    assert result["review"] == {"verdict": "revise", "impact": "low", "findings": ["Final unresolved finding"], "model": "cpa/reviewer"}
+    assert "three repairs" in result["question"]
+    assert "Final unresolved finding" in result["question"]
     assert result["files"] == {}
     assert "outcome (pr|question|no_pr)" in prompt_dump.read_text()
-    active = [c.get("active") for c in srv.checkpoints]
-    assert active[:4] == [1, 2, 3, 1]
-    assert [i for i, a in enumerate(active) if i >= 4 and a == 1]
-    assert [i for i, a in enumerate(active) if i >= 4 and a == 3]
-    assert [i for i, a in enumerate(active) if i >= 4 and a == 2]
-    assert [c["index"] for c in srv.checkpoints] == sorted(c["index"] for c in srv.checkpoints)
-    assert [c.get("cost_key") for c in srv.checkpoints if ":" in str(c.get("cost_key"))] == ["5:1", "6:3", "7:2"]
+    say = [log["text"] for log in srv.logs if log["kind"] == "say"]
+    assert "Reviewer requested revision; asking implementer to repair (1/3)." in say
+    assert "Reviewer requested revision; asking implementer to repair (2/3)." in say
+    assert "Reviewer requested revision; asking implementer to repair (3/3)." in say
+
+
+def test_worker_review_approves_after_multiple_repairs(tmp_path):
+    archive = make_tar_gz([("app.txt", "base\n", "file")])
+    state = tmp_path / "calls.txt"
+    marker = tmp_path / "checks.txt"
+    script = "\n".join([
+        "set -e",
+        f'n=0; [ -f "{state}" ] && n=$(cat "{state}"); n=$((n + 1)); echo "$n" > "{state}"',
+        'if [ "$n" -eq 1 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "planned", "plan": "edit app", "test_command": ""})}}),
+        'elif [ "$n" -eq 2 ]; then',
+        "printf 'first\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "implemented"})}}),
+        'elif [ "$n" -eq 3 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Fix behavior"]})}}),
+        'elif [ "$n" -eq 4 ]; then',
+        "printf 'fixed1\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired once"})}}),
+        'elif [ "$n" -eq 5 ]; then',
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "revise", "impact": "low", "findings": ["Still uncertain"]})}}),
+        'elif [ "$n" -eq 6 ]; then',
+        "printf 'fixed2\n' > app.txt",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"outcome": "pr", "summary": "repaired twice"})}}),
+        "else",
+        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"verdict": "approve", "impact": "low", "findings": []})}}),
+        "fi",
+        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
+    ])
+    fake = write_fake_opencode(tmp_path / "fake-opencode", script)
+    task = base_task(check=f'echo check >> "{marker}"; test -f app.txt')
+    task["steps"] = [
+        dict(name="Plan", do="Read repo and plan.", read_only=True),
+        dict(name="Implement", do="Apply the plan.", read_only=False),
+        dict(name="PR Review", do="Review read-only.", read_only=True, review=True, model="cpa/reviewer"),
+        dict(name="Check", do="", read_only=False),
+    ]
+    srv = FakeServer(task, archive)
+    try:
+        proc = run_worker(srv, tmp_path, {"OPENCODE_BIN": str(fake)})
+    finally:
+        srv.close()
+    assert proc.returncode == 0, proc.stderr
+    assert int(state.read_text().strip()) == 7
+    assert len(marker.read_text().splitlines()) == 3
+    result = srv.results[-1]
+    assert result["status"] == "pr"
+    assert result["summary"] == "repaired twice"
+    assert result["review"] == {"verdict": "approve", "impact": "low", "findings": [], "model": "cpa/reviewer"}
+    assert base64.b64decode(result["files"]["app.txt"]) == b"fixed2\n"
+    say = [log["text"] for log in srv.logs if log["kind"] == "say"]
+    assert "Reviewer requested revision; asking implementer to repair (1/3)." in say
+    assert "Reviewer requested revision; asking implementer to repair (2/3)." in say
+    assert "Reviewer requested revision; asking implementer to repair (3/3)." not in say
 
 
 @pytest.mark.parametrize("fail_at,expected_index,expected_active", [(3, 2, 2), (4, 4, 1), (5, 4, 3)])

@@ -326,7 +326,7 @@ def test_replay_internal_review_revises_then_approves(pg_server, tmp_path):
         assert ticket["summary"] == "Addressed review finding."
         assert ticket["review"]["verdict"] == "approve"
         assert "documented" in ws.gh.git("show", ws.gh.branch + ":app.txt")
-        assert ("say", "Reviewer requested revision; asking implementer to repair once.") in logs_for(ws)
+        assert ("say", "Reviewer requested revision; asking implementer to repair (1/3).") in logs_for(ws)
 
 
 def test_replay_github_review_followup_updates_pr(pg_server, tmp_path):
@@ -535,7 +535,7 @@ def test_replay_review_revises_packed_and_silent_diffs(pg_server, tmp_path, impl
         assert ticket["summary"] == "Cleaned up parse helper."
         assert ticket["review"]["verdict"] == "approve"
         assert ws.gh.git("show", ws.gh.branch + ":app.py") == clean.rstrip("\n")
-        assert ("say", "Reviewer requested revision; asking implementer to repair once.") in logs_for(ws)
+        assert ("say", "Reviewer requested revision; asking implementer to repair (1/3).") in logs_for(ws)
 
 
 def _write_files(root, files):

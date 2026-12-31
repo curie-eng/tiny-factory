@@ -724,7 +724,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                 impact_floor = max(impact_floor, initial_review["impact"], key=IMPACT_ORDER.get)
             review = initial_review
             reviewed = initial_review is not None and reviewed_files == final_files or review_step is None
-            for revision in range(2):
+            for revision in range(4):
                 if not reviewed:
                     if review_step:
                         progress(review_index)
@@ -734,9 +734,9 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     else:
                         review = None
                 reviewed = False
-                if not review or review["verdict"] != "revise" or revision:
+                if not review or review["verdict"] != "revise" or revision == 3:
                     break
-                client.log("say", "Reviewer requested revision; asking implementer to repair once.")
+                client.log("say", f"Reviewer requested revision; asking implementer to repair ({revision + 1}/3).")
                 findings = _format_findings(review)
                 prompt = (
                     "The PR reviewer requested changes. Fix the findings and reply with JSON: "
@@ -761,7 +761,7 @@ def execute_task(client: Client, work_dir: Path) -> int:
                     reasons = list(reasons) + [f"Reviewer raised impact to {review['impact']}."]
                 impact = max(impact, review["impact"], impact_floor, key=IMPACT_ORDER.get)
             if review and review["verdict"] == "revise":
-                question = ("The PR reviewer still requested changes after one repair; decide whether to continue.\n"
+                question = ("The PR reviewer still requested changes after three repairs; decide whether to continue.\n"
                             + _format_findings(review))
                 return client.result("question", summary=summary, question=question, tested=tested,
                                      impact=impact, impact_reasons=reasons, review=review, **ctx_extra())
