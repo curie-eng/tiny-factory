@@ -1590,7 +1590,7 @@ def test_try_script_pyproject_deps_and_closing_message(tmp_path):
     ):
         parsed, _out = run_copier(spec, f"minor-{expected}-{abs(hash(spec)) % 100000}")
         assert parsed.returncode == 0, parsed.stderr
-        assert parsed.stdout.splitlines()[0] == expected
+        assert parsed.stdout.split()[0] == expected
 
     for bad in (
         '[project]\nrequires-python = ">=banana"\n',
