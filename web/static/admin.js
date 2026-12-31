@@ -12,9 +12,7 @@ const loadJson = async (url, key) => {
 export const loadSettings = () => loadJson('/api/settings', 'settings'); export const loadConfig = () => loadJson('/api/config', 'config');
 
 const AUTO_MERGE_OPTS = [['off', 'Off'], ['shadow', 'Shadow only'], ['low', 'Low impact'], ['low_medium', 'Low and medium']];
-const AUTO_MERGE_LABELS = Object.fromEntries(AUTO_MERGE_OPTS);
 const roText = (v) => (v == null || v === '' ? 'Not set' : Array.isArray(v) ? (v.join(', ') || 'None') : String(v));
-const onOff = (v) => (v ? 'On' : 'Off');
 const adminHeader = (title, repo, note, actions = null, backFocus = null) =>
   h('div.thread-head-wrap.admin-head-wrap', h('header.thread-head.admin-head',
     h('a.back.admin-back', { href: '/', 'data-go': 'inbox', 'data-focus': backFocus }, icon('arrowLeft'), h('span', { text: 'Back' })),
@@ -31,16 +29,7 @@ export function renderConfig() {
       h('p.config-ro-banner', { role: 'status', text: 'Read-only configuration. Ask an admin to change settings.' }),
       adminSection('Repository', 'Where work starts and where results land.', grid([
         ['Repo', roText(cfg.repo), { 'data-config-repo': '' }], ['Ticket source', roText(cfg.ticket_source)],
-        ['Labels that start work', roText(cfg.labels)], ['Default model', roText(cfg.default_model)]])),
-      adminSection('Limits', 'Spending, concurrency and timeout caps.', grid([
-        ['Spending limit per ticket', cfg.spend_limit_usd != null ? '$' + cfg.spend_limit_usd : 'Not set'],
-        ['Tickets at once', roText(cfg.max_concurrent)], ['Check timeout (seconds)', roText(cfg.check_timeout_s)],
-        ['Step timeout (seconds)', roText(cfg.step_timeout_s)]]), 'limits-sec'),
-      adminSection('Pull requests', 'Automation rules for pull requests.', grid([
-        ['Auto-merge impact level', AUTO_MERGE_LABELS[cfg.auto_merge_level] || roText(cfg.auto_merge_level)],
-        ['Request CI on publication', onOff(cfg.auto_ci)], ['Repair failed checks', onOff(cfg.repair_ci)],
-        ['Resolve merge conflicts', onOff(cfg.repair_conflicts)]])),
-      adminSection('Workflow', 'Steps loaded from tiny-factory.yaml in the repository.', wfBody(cfg), 'wf-sec')))
+        ['Labels that start work', roText(cfg.labels)], ['Default model', roText(cfg.default_model)]]))))
     : errorView('Config', 'Loading configuration…', 'Fetching read-only factory settings.', 'reload');
   old.replaceWith(view); $('.main-pane')?.classList.add('is-admin'); $('#app')?.classList.add('view-admin'); updateDocTitle();
 }

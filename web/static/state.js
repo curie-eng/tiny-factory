@@ -61,7 +61,7 @@ const CI_LABELS = {
 const MOBILE_MQ = '(max-width: 859px)';
 
 const blankOutput = (ticket, finished) => ({ ticket, lines: [], seen: new Set(), lastSeq: 0, autoFollow: true,
-  scrollTop: 0, finished: !!finished, finishedFetched: false, streamState: 'idle', newSincePause: false });
+  scrollTop: 0, finished: !!finished, finishedFetched: false, streamState: 'idle' });
 export const S = {
   data: null, settings: null, route: 'inbox', selected: null, missingTicket: null,
   detailOpen: false, pending: new Map(), pausePending: false, saving: false,
@@ -529,7 +529,7 @@ function mergeOutputLines(raw) {
     if (seq > S.output.lastSeq) S.output.lastSeq = seq;
     changed = true;
   }
-  if (changed) { S.output.lines.sort((a, b) => a.seq - b.seq); if (!S.output.autoFollow) S.output.newSincePause = true; }
+  if (changed) S.output.lines.sort((a, b) => a.seq - b.seq);
   return changed;
 }
 
@@ -812,12 +812,6 @@ const ACTIONS = {
   'chat-latest': () => {
     const det = $('.detail-pane');
     if (det) { det.scrollTop = det.scrollHeight; S.chatAtBottom = true; syncChatLatest(det); }
-  },
-  'live-newest': () => {
-    Object.assign(S.output, { autoFollow: true, newSincePause: false });
-    const vp = $('.live-viewport');
-    if (vp) { vp.scrollTop = vp.scrollHeight; S.output.scrollTop = vp.scrollTop; }
-    updateLivePanelDom();
   },
   reload: async () => {
     if (await loadState({ initial: true, force: true })) { S.detailOpen = parsePath().detail; renderInbox(); updateNav(); }

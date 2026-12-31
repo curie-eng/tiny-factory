@@ -387,11 +387,6 @@ export function renderInbox(opts = {}) {
       S.output.scrollTop = vp.scrollTop;
       const bottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight < 24;
       S.output.autoFollow = bottom;
-      if (bottom) {
-        S.output.newSincePause = false;
-        const nb = $('.live-new', $('#view'));
-        if (nb) nb.hidden = true;
-      }
     }, { passive: true });
   }
   updateChrome();
