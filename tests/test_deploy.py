@@ -955,7 +955,8 @@ def _run_python_dockerfile_run(tmp_path, ctx_dir, dockerfile, pyproject_text=Non
     return result, log.read_text(encoding="utf-8")
 
 
-def _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile):
+def _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile, uname_m="x86_64"):
+    import hashlib
     import sys
 
     steps = parse_instructions(dockerfile)
@@ -1027,12 +1028,6 @@ def _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile):
         "done\n"
         "printf 'fake-uv-tarball\\n' > \"$out\"\n",
     )
-    write_stub(
-        "sha256sum",
-        "#!/bin/sh\n"
-        "input=$(cat)\n"
-        "printf 'sha256sum %s stdin=%s\\n' \"$*\" \"$input\" >> \"$LOG\"\n",
-    )
     uv_body = (
         "#!/bin/sh\n"
         "set -eu\n"
@@ -1056,9 +1051,10 @@ def _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile):
         "    *) shift ;;\n"
         "  esac\n"
         "done\n"
-        "mkdir -p \"$dest/uv-x86_64-unknown-linux-gnu\"\n"
-        "cp \"$UV_STUB_SOURCE\" \"$dest/uv-x86_64-unknown-linux-gnu/uv\"\n"
-        "chmod 755 \"$dest/uv-x86_64-unknown-linux-gnu/uv\"\n",
+        "a=$(uname -m)\n"
+        "mkdir -p \"$dest/uv-$a-unknown-linux-gnu\"\n"
+        "cp \"$UV_STUB_SOURCE\" \"$dest/uv-$a-unknown-linux-gnu/uv\"\n"
+        "chmod 755 \"$dest/uv-$a-unknown-linux-gnu/uv\"\n",
     )
     uv_source = sandbox / "uv-stub-source"
     uv_source.write_text(uv_body, encoding="utf-8")
@@ -1069,6 +1065,7 @@ def _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile):
         LOG=str(log),
         REAL_PYTHON=sys.executable,
         UV_STUB_SOURCE=str(uv_source),
+        UNAME_M=uname_m,
     )
     for step in steps:
         if step.startswith("ENV "):
@@ -1079,6 +1076,12 @@ def _run_uv_dockerfile_run(tmp_path, ctx_dir, dockerfile):
                     env[key] = apply_replacements(value)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     command = apply_replacements(runs[0])
+    fake_digest = hashlib.sha256(b"fake-uv-tarball\n").hexdigest()
+    command = command.replace(
+        "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9", fake_digest
+    ).replace(
+        "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef", fake_digest
+    )
     result = subprocess.run(["sh", "-c", command], env=env,
                             capture_output=True, text=True, timeout=30)
     calls = log.read_text(encoding="utf-8") if log.exists() else ""
@@ -1221,10 +1224,13 @@ def test_try_script_python_src_and_self_uninstall(tmp_path):
         "uv sync --no-install-workspace --all-extras --all-groups --python 3.13"
     ]
     assert "pip " not in calls
-    assert (
-        "stdin=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
-        in calls
+    assert ": OK" in executed.stdout
+    executed_arm, arm_calls, _arm_venv = _run_uv_dockerfile_run(
+        tmp_path, ctx_dir, dockerfile, uname_m="aarch64"
     )
+    assert executed_arm.returncode == 0, executed_arm.stderr
+    assert ": OK" in executed_arm.stdout
+    assert "uv sync --no-install-workspace --all-extras --all-groups --python 3.13" in arm_calls
 
     req_repo = tmp_path / "reqsrc"
     req_repo.mkdir()
@@ -1586,6 +1592,11 @@ def test_try_script_pyproject_deps_and_closing_message(tmp_path):
         ('[project]\nrequires-python = ">3.12.1"\n', "3.12"),
         ('[project]\nrequires-python = ">=3.11,<3.14"\n', "3.11"),
         ('[project]\nrequires-python = ">=3.10"\n', "3.11"),
+        ('[project]\nrequires-python = "<4"\n', "3.11"),
+        ('[project]\nrequires-python = ">=3"\n', "3.11"),
+        ('[project]\nrequires-python = "!=3.11"\n', "3.12"),
+        ('[project]\nrequires-python = "==3.13.*"\n', "3.13"),
+        ('[project]\nrequires-python = "~=3.13"\n', "3.13"),
         ('[project]\ndependencies = ["click>=8"]\n', "3.11"),
     ):
         parsed, _out = run_copier(spec, f"minor-{expected}-{abs(hash(spec)) % 100000}")
@@ -1596,9 +1607,32 @@ def test_try_script_pyproject_deps_and_closing_message(tmp_path):
         '[project]\nrequires-python = ">=banana"\n',
         '[project\ndependencies = [\n',
         '[project]\nrequires-python = 3.13\n',
+        '[project]\nrequires-python = "==3.10.*"\n',
+        '[project]\nrequires-python = ">=3.13,<3.13"\n',
+        '[project]\nrequires-python = "<3.11"\n',
+        '[project]\nrequires-python = ">=4"\n',
+        '[project]\nrequires-python = "==3.13.*,==3.12.*"\n',
     ):
         parsed, _out = run_copier(bad, f"bad-{abs(hash(bad)) % 100000}")
         assert parsed.returncode != 0, bad
+
+    lock_repo = tmp_path / "lockrepo"
+    lock_repo.mkdir()
+    (lock_repo / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "1.0.0"\nrequires-python = ">=3.13"\ndependencies = ["click>=8"]\n',
+        encoding="utf-8",
+    )
+    (lock_repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    lock_ctx = tmp_path / "lock-ctx"
+    subprocess.run([str(script), "--no-up", str(lock_repo)],
+                   env=dict(env, CTX_DIR=str(lock_ctx), ENV_FILE=str(tmp_path / ".env.lock")),
+                   check=True, capture_output=True, text=True, timeout=10)
+    assert (lock_ctx / "uv.lock").is_file()
+    lock_dockerfile = (lock_ctx / "Dockerfile").read_text(encoding="utf-8")
+    lock_run, lock_calls, _lock_venv = _run_uv_dockerfile_run(tmp_path, lock_ctx, lock_dockerfile)
+    assert lock_run.returncode == 0, lock_run.stderr
+    assert "uv sync --frozen --no-install-workspace --python 3.13" in lock_calls
+    assert "--all-extras" not in lock_calls
 
     both_repo = tmp_path / "both"
     both_repo.mkdir()
@@ -1674,7 +1708,7 @@ def _write_workspace(repo, dotted=False):
             '  "packages/*",  # every package\n'
             ']\n'
             'exclude = [\n'
-            '  "packages/excluded",\n'
+            '  "packages/excluded/",\n'
             ']\n'
         )
     (repo / "pyproject.toml").write_text(root_toml, encoding="utf-8")
@@ -1693,6 +1727,24 @@ def _write_workspace(repo, dotted=False):
     excluded_pkg.mkdir(parents=True)
     (excluded_pkg / "__init__.py").write_text("MARKER = 'excluded'\n", encoding="utf-8")
     (repo / "secret.txt").write_text("do-not-copy\n", encoding="utf-8")
+    root_pkg = repo / "src" / "rootpkg"
+    root_pkg.mkdir(parents=True)
+    (root_pkg / "__init__.py").write_text("MARKER = 'root-src'\n", encoding="utf-8")
+
+
+def _symlink_escape(repo):
+    outside = repo.parent / "outside-pkg"
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "pyproject.toml").write_text('[project]\nname = "evil"\nversion = "0.1.0"\n', encoding="utf-8")
+    (repo / "packages" / "evil").symlink_to(outside, target_is_directory=True)
+
+
+def _dotdot_escape(repo):
+    outside = repo.parent / "outside-pkg"
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "pyproject.toml").write_text('[project]\nname = "evil"\nversion = "0.1.0"\n', encoding="utf-8")
+    toml = (repo / "pyproject.toml").read_text(encoding="utf-8").replace('"packages/*"', '"../outside-pkg"')
+    (repo / "pyproject.toml").write_text(toml, encoding="utf-8")
 
 
 def test_try_script_uv_workspace(tmp_path):
@@ -1733,7 +1785,8 @@ def test_try_script_uv_workspace(tmp_path):
         assert executed.returncode == 0, executed.stderr
         assert "uv sync --frozen --no-install-workspace --python 3.13" in calls
         purelib = venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-        assert (purelib / "sitecustomize.py").is_file()
+        assert (purelib / "tf_uv_workspace.py").is_file()
+        assert (purelib / "tf_uv_workspace.pth").read_text(encoding="utf-8").strip() == "import tf_uv_workspace"
         steps = parse_instructions(dockerfile)
         assert "ENV PYTHONPATH=src" not in steps
         assert any(
@@ -1742,30 +1795,30 @@ def test_try_script_uv_workspace(tmp_path):
 
         snapshot = case / "snapshot"
         shutil.copytree(repo, snapshot)
-        site_dir = case / "site"
-        site_dir.mkdir()
-        shutil.copy2(ctx_dir / "sitecustomize.py", site_dir / "sitecustomize.py")
         probe = (
-            "import aci_protocol, otherpkg, sys\n"
+            "import aci_protocol, otherpkg, rootpkg, sys\n"
             "print(aci_protocol.MARKER)\n"
             "print(otherpkg.MARKER)\n"
-            "print(any(p.endswith('packages/excluded') or 'excluded' in p for p in sys.path))\n"
+            "print(rootpkg.MARKER)\n"
+            "print(any('excluded' in p for p in sys.path))\n"
         )
-        run_env = dict(os.environ, PYTHONPATH=str(site_dir))
+        venv_python = str(venv / "bin" / "python")
+        run_env = dict(os.environ)
+        run_env.pop("PYTHONPATH", None)
         run_env.pop("TF_UV_WORKSPACE_REQUIRED", None)
-        ran = subprocess.run([sys.executable, "-c", probe], cwd=str(snapshot),
+        ran = subprocess.run([venv_python, "-c", probe], cwd=str(snapshot),
                              env=run_env, capture_output=True, text=True, timeout=10)
         assert ran.returncode == 0, ran.stderr
-        assert ran.stdout.splitlines() == ["aci-src", "other-flat", "False"]
+        assert ran.stdout.splitlines() == ["aci-src", "other-flat", "root-src", "False"]
 
         outside = case / "outside"
         outside.mkdir()
-        ran = subprocess.run([sys.executable, "-c", "print('ok')"], cwd=str(outside),
+        ran = subprocess.run([venv_python, "-c", "print('ok')"], cwd=str(outside),
                              env=run_env, capture_output=True, text=True, timeout=10)
         assert ran.returncode == 0, ran.stderr
         assert ran.stdout.strip() == "ok"
         required_env = dict(run_env, TF_UV_WORKSPACE_REQUIRED="1")
-        ran = subprocess.run([sys.executable, "-c", "print('ok')"], cwd=str(outside),
+        ran = subprocess.run([venv_python, "-c", "print('ok')"], cwd=str(outside),
                              env=required_env, capture_output=True, text=True, timeout=10)
         assert ran.returncode != 0
         assert "TF_UV_WORKSPACE_REQUIRED" in ran.stderr
@@ -1774,6 +1827,11 @@ def test_try_script_uv_workspace(tmp_path):
         ("bad-toml", lambda repo: (repo / "pyproject.toml").write_text("[project\n", encoding="utf-8")),
         ("missing-lock", lambda repo: (repo / "uv.lock").unlink()),
         ("missing-member", lambda repo: (repo / "packages" / "other" / "pyproject.toml").unlink()),
+        ("unmatched-glob", lambda repo: (repo / "pyproject.toml").write_text(
+            (repo / "pyproject.toml").read_text(encoding="utf-8").replace('"packages/*"', '"nope/*"'),
+            encoding="utf-8")),
+        ("symlink-escape", lambda repo: _symlink_escape(repo)),
+        ("dotdot-escape", lambda repo: _dotdot_escape(repo)),
     ):
         case = tmp_path / name
         repo = case / "repo"

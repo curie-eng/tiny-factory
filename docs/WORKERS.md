@@ -137,14 +137,22 @@ ENTRYPOINT ["python3", "/app/factory/worker.py"]
 ```
 
 For `pyproject.toml`, `deploy/try.sh` uses one pinned `uv` path for simple
-repositories and for `uv` workspaces. It installs `uv` 0.14.0 verified by
-SHA-256 digest, copies only `pyproject.toml`, `uv.lock` when present, and
-workspace member manifests into the build context, picks the minimum
-compatible Python minor from `requires-python`, and runs `uv sync` into
-`/opt/venv` (with `--frozen` when a lockfile exists). Workspace member
-`src/` directories are added to `sys.path` at job runtime by a
-`sitecustomize.py` installed in the venv, so the run snapshot is imported
-instead of a baked copy. Offline check example: `python3 -m pytest -q`.
+repositories and for `uv` workspaces. The host running `deploy/try.sh` needs
+Python 3.11 or newer, because its manifest copier uses the standard library
+`tomllib` module to read `pyproject.toml` before the Docker build. It
+installs `uv` 0.14.0 verified by SHA-256 digest, copies only
+`pyproject.toml`, `uv.lock` when present, and workspace member manifests
+into the build context (member paths that escape the repository or the build
+context are rejected), picks the minimum compatible Python minor from
+`requires-python`, and runs `uv sync` into `/opt/venv` (with `--frozen` when
+a lockfile exists). At job runtime a resolver installed in the venv reads
+the snapshot `pyproject.toml` and adds the workspace root `src/` when
+present, plus each member `src/` directory, or the member directory itself
+for flat layouts without `src/`, to `sys.path`, so the run snapshot is
+imported instead of a baked copy. The resolver stays silent outside a
+workspace, which is how the worker entrypoint runs from `/`. Set
+`TF_UV_WORKSPACE_REQUIRED=1` in a check command to make a missing workspace
+root fail loudly instead. Offline check example: `python3 -m pytest -q`.
 
 ## Automatic images from `deploy/try.sh`
 
