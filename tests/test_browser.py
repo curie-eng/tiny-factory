@@ -3032,3 +3032,154 @@ def test_non_admin_readonly_config_and_decision_options(system, tmp_path, browse
         body = req.value.post_data or ""
         assert "1.+Use+PostgreSQL" in body or "1.%20Use%20PostgreSQL" in body
         assert not errors
+
+
+def test_second_repo_ticket_ref(system, tmp_path, browser):
+    (node, _), _, _, pool = system
+    (tmp_path / "admin-login").write_text("alex:sample")
+    now = int(time.time())
+    big = 100000000000
+    seed_tickets(node, [
+        {"number": 314, "title": "Default ticket", "status": "queued", "updated_at": now},
+        {"number": big, "title": "Curie ticket", "status": "queued", "updated_at": now + 1},
+    ])
+    save_ticket(node, 314, repo="org/project", issue_number=314)
+    save_ticket(node, big, repo="curie-eng/curie", issue_number=6456,
+                created_at=now - 100000, started_at=now - 10, updated_at=now + 1)
+    errors = []
+    with serve(node, pool, tmp_path) as origin:
+        page = login(browser, origin, "alex", 1280, errors)
+        expect(page.locator('.row[data-ticket="314"] .row-num')).to_have_text("#314")
+        page.locator('.row[data-ticket="314"] a.row-link').click()
+        expect(page.locator(".det-meta")).to_contain_text("#314")
+        expect(page).to_have_title(re.compile(r"^#314 Default ticket"))
+        row = page.locator(f'.row[data-ticket="{big}"]')
+        expect(row.locator(".row-num")).to_have_text("curie#6456")
+        expect(row.locator("a.row-link")).to_have_attribute("href", f"/t/{big}")
+        row.locator("a.row-link").click()
+        expect(page).to_have_url(origin + f"/t/{big}")
+        expect(page.locator(".thread-title")).to_have_text("Curie ticket")
+        expect(page.locator(".det-meta")).to_contain_text("curie#6456")
+        expect(page).to_have_title(re.compile(r"^curie#6456 Curie ticket"))
+        expect(page.locator("#sr-status")).to_contain_text("Ticket curie#6456 opened.")
+        expect(page.locator("textarea.composer-input")).to_have_attribute(
+            "placeholder", "Add something for curie#6456 when this finishes")
+        queued = page.locator('.tracker-step[data-step="queued"]')
+        expect(queued.locator(".tracker-label-line")).to_have_attribute("aria-label", "Queued")
+        expect(queued.locator(".tracker-time")).to_have_text("")
+        assert queued.locator(".tracker-time").get_attribute("data-live-since") is None
+
+        page.keyboard.press("Control+k")
+        combo = page.get_by_role("combobox")
+        combo.fill("6456")
+        expect(page.locator(".quick-item-num")).to_have_text("curie#6456")
+        page.keyboard.press("Enter")
+        expect(page).to_have_url(origin + f"/t/{big}")
+
+        save_ticket(node, big, status="stopped", created_at=now - 100000, started_at=now - 10)
+        page.reload()
+        expect(page.locator(".thread-title")).to_have_text("Curie ticket")
+        queued = page.locator('.tracker-step[data-step="queued"]')
+        expect(queued.locator(".tracker-time")).to_have_text("")
+        expect(queued.locator(".tracker-label-line")).to_have_attribute("aria-label", "Queued")
+        expect(page.locator("textarea.composer-input")).to_have_attribute(
+            "placeholder", "Add a note on curie#6456 and try again")
+
+        seen = []
+
+        def ok(route):
+            seen.append((route.request.url, route.request.post_data))
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
+
+        def fail(route):
+            seen.append((route.request.url, route.request.post_data))
+            route.fulfill(status=409, content_type="application/json",
+                          body=json.dumps({"ok": False, "error": "Not now."}))
+
+        def action_click(status, focus, pattern, expected_sr, **fields):
+            save_ticket(node, big, status=status, **fields)
+            page.reload()
+            expect(page.locator(".thread-title")).to_have_text("Curie ticket")
+            page.route(pattern, ok)
+            with page.expect_response(pattern):
+                page.locator(focus).click()
+            page.unroute(pattern)
+            expect(page.locator("#sr-status")).to_contain_text(expected_sr)
+
+        action_click("queued", '.composer-send[aria-label="Stop"]', "**/api/stop?t=*", "Stopped curie#6456.")
+        assert seen[-1][0].endswith(f"/api/stop?t={big}")
+        action_click("stopped", f'[data-focus="retry-{big}"]', "**/api/retry?t=*", "Retry queued for curie#6456.")
+        assert seen[-1][0].endswith(f"/api/retry?t={big}")
+
+        save_ticket(node, big, status="pr_open", ci="failed", pr_number=9, pr_url="https://example.test/9",
+                    head_sha="a" * 40, branch="curie-6456", mergeable=True, conflict=False)
+        page.reload()
+        page.get_by_role("tab", name="Tests").click()
+        page.route(f"**/tickets/{big}/run-ci", ok)
+        with page.expect_response(f"**/tickets/{big}/run-ci"):
+            page.locator('[data-action="run-ci"]').click()
+        page.unroute(f"**/tickets/{big}/run-ci")
+        expect(page.locator("#sr-status")).to_contain_text("CI requested for curie#6456.")
+        assert seen[-1][0].endswith(f"/tickets/{big}/run-ci")
+
+        action_click("closed", f'[data-focus="reopen-{big}"]', "**/api/reopen?t=*", "Reopened curie#6456.")
+        assert seen[-1][0].endswith(f"/api/reopen?t={big}")
+        action_click("merging", f'[data-focus="merge-{big}"]', "**/api/merge/cancel?t=*",
+                     "Merge cancelled for curie#6456.", head_sha="b" * 40)
+        assert seen[-1][0].endswith(f"/api/merge/cancel?t={big}")
+        assert parse_qs(seen[-1][1])["sha"] == ["b" * 40]
+
+        action_click("pr_open", f'[data-focus="merge-{big}"]', "**/api/merge?t=*", "Merged curie#6456.",
+                     ci="passed", pr_number=9, pr_url="https://example.test/9", head_sha="a" * 40,
+                     branch="curie-6456", mergeable=True, conflict=False)
+        assert seen[-1][0].endswith(f"/api/merge?t={big}")
+        assert parse_qs(seen[-1][1])["sha"] == ["a" * 40]
+
+        save_ticket(node, big, status="question")
+        page.reload()
+        ta = page.locator("textarea.composer-input")
+        expect(ta).to_have_attribute("placeholder", "Answer curie#6456")
+        ta.fill("Yes, proceed.")
+        page.route("**/api/answer?t=*", ok)
+        with page.expect_response("**/api/answer?t=*"):
+            page.locator(".composer-send").click()
+        page.unroute("**/api/answer?t=*")
+        expect(page.locator("#sr-status")).to_contain_text("Answer sent for curie#6456.")
+        assert seen[-1][0].endswith(f"/api/answer?t={big}")
+
+        save_ticket(node, big, status="stopped")
+        page.reload()
+        ta = page.locator("textarea.composer-input")
+        ta.fill("Try this.")
+        page.route("**/api/message", ok)
+        with page.expect_response("**/api/message"):
+            page.locator(".composer-send").click()
+        page.unroute("**/api/message")
+        expect(page.locator("#sr-status")).to_contain_text("Message sent for curie#6456.")
+        assert parse_qs(seen[-1][1])["number"] == [str(big)]
+
+        save_ticket(node, big, status="queued")
+        page.reload()
+        page.route("**/api/stop?t=*", fail)
+        with page.expect_response("**/api/stop?t=*"):
+            page.locator('.composer-send[aria-label="Stop"]').click()
+        page.unroute("**/api/stop?t=*")
+        expect(page.locator("#toast")).to_contain_text("Could not stop curie#6456. Not now.")
+
+        save_ticket(node, big, status="merging", head_sha="b" * 40)
+        page.reload()
+        page.route("**/api/merge/cancel?t=*", fail)
+        with page.expect_response("**/api/merge/cancel?t=*"):
+            page.locator(f'[data-focus="merge-{big}"]').click()
+        page.unroute("**/api/merge/cancel?t=*")
+        expect(page.locator("#toast")).to_contain_text("Could not cancel merge for curie#6456. Not now.")
+
+        save_ticket(node, big, status="stopped")
+        page.reload()
+        page.locator("textarea.composer-input").fill("Will fail.")
+        page.route("**/api/message", fail)
+        with page.expect_response("**/api/message"):
+            page.locator(".composer-send").click()
+        page.unroute("**/api/message")
+        expect(page.locator("#toast")).to_contain_text("Could not send message for curie#6456. Not now.")
+        assert not errors

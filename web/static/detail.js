@@ -212,8 +212,7 @@ function computeTracker(t) {
   const hasPr = Number(t.pr_number || 0) > 0;
   const created = Number(t.created_at || 0), startedAt = Number(t.started_at || 0), ended = Number(t.ended_at || 0);
   const step = (key, label, state, tone, extra = {}) => ({ key, label, state, tone, sub: '', liveSince: null, end: '', ...extra });
-  const steps = [step('queued', 'Queued', queued ? 'live' : created ? 'done' : 'pending', queued ? 'accent' : created ? 'ok' : 'muted', {
-    liveSince: queued ? (created || null) : null, sub: !queued && created && startedAt > created ? fmtDuration(startedAt - created) : '' })];
+  const steps = [step('queued', 'Queued', queued ? 'live' : created ? 'done' : 'pending', queued ? 'accent' : created ? 'ok' : 'muted')];
   const ci = ciEffective(t), fixingCi = isFixingCi(t), noCi = t.ci === 'no_ci' || t.ci_expected === false;
   const wfSteps = (Array.isArray(t.steps) ? t.steps : []).filter((s) => s && (s.name || s.key));
   wfSteps.forEach((wf, i) => {
@@ -652,12 +651,12 @@ export async function sendAnswer(n) {
     S.answerIds.delete(n); replaceTicket(n, res.ticket);
     Object.assign(S, { currentTab: 'chat', tabSelected: 'chat', tabTicket: n, chatForceBottom: true, focusAnswerPending: null });
     storeSet(KEYS.tab, 'chat'); syncComposerDraft(n, text, { clear: true });
-    setSr(`${isAnswer ? 'Answer' : 'Message'} sent for #${n}.`);
+    setSr(`${isAnswer ? 'Answer' : 'Message'} sent for ${ticketRef(t)}.`);
     refreshInbox(); composerInput(n)?.focus({ preventScroll: true });
     return;
   }
   S.answerErrors.set(n, res?.error || 'The server did not answer.');
   refreshInbox();
   if (!getDraft(n)) syncComposerDraft(n, text, { focus: true });
-  showToast(`Could not send ${isAnswer ? 'answer' : 'message'} for #${n}. ${res?.error || 'The server did not answer.'}`, 'error');
+  showToast(`Could not send ${isAnswer ? 'answer' : 'message'} for ${ticketRef(t)}. ${res?.error || 'The server did not answer.'}`, 'error');
 }

@@ -621,7 +621,7 @@ export function openTicket(n, push) {
   if (push) { S.canGoBack = true; history.pushState({ fromInbox: true }, '', '/t/' + n); }
   showInbox({ resetDetail: true, resetWindow: isMobile() });
   if (isMobile()) $('.detail-pane')?.focus({ preventScroll: true });
-  setSr(`Ticket #${n} opened. ${t.title || ''}`);
+  setSr(`Ticket ${ticketRef(t)} opened. ${t.title || ''}`);
 }
 
 function goBackToList() {
@@ -708,23 +708,23 @@ export const doMerge = (t) => {
     can: mergeCanArm, url: (conflict ? '/api/fix-conflict?t=' : '/api/merge?t=') + t.number,
     data: (x) => ({ sha: x.head_sha }),
     okSr: (n, res, x) => res.status === 'merging' || res.ticket?.status === 'merging'
-      ? `Merge queued for ${ticketRef(x)}.` : conflict ? `Fixing conflict for ${ticketRef(x)}.` : `Merged #${x.number}.`,
+      ? `Merge queued for ${ticketRef(x)}.` : conflict ? `Fixing conflict for ${ticketRef(x)}.` : `Merged ${ticketRef(x)}.`,
     reload: (res) => conflict && res.status !== 'merging' && res.ticket?.status !== 'merging',
     onErr: (x, msg) => S.mergeErrors.set(x.number, msg)
   });
 };
 
 const TICKET_ACTION_SPECS = {
-  stop: { can: (t) => t.can_stop, url: (t) => `/api/stop?t=${t.number}`, errVerb: 'stop', okSr: (id) => `Stopped #${id}.` },
-  retry: { can: (t) => t.can_retry, url: (t) => `/api/retry?t=${t.number}`, errVerb: 'retry', okSr: (id) => `Retry queued for #${id}.` },
-  'run-ci': { can: (t) => t.can_run_ci === true, url: (t) => `/tickets/${t.number}/run-ci`, errVerb: 'allow CI for', okSr: (id) => `CI requested for #${id}.` },
-  reopen: { can: (t) => t.can_reopen === true, url: (t) => `/api/reopen?t=${t.number}`, errVerb: 'reopen', okSr: (id) => `Reopened #${id}.`, reload: true },
+  stop: { can: (t) => t.can_stop, url: (t) => `/api/stop?t=${t.number}`, errVerb: 'stop', okSr: (n, res, x) => `Stopped ${ticketRef(x)}.` },
+  retry: { can: (t) => t.can_retry, url: (t) => `/api/retry?t=${t.number}`, errVerb: 'retry', okSr: (n, res, x) => `Retry queued for ${ticketRef(x)}.` },
+  'run-ci': { can: (t) => t.can_run_ci === true, url: (t) => `/tickets/${t.number}/run-ci`, errVerb: 'allow CI for', okSr: (n, res, x) => `CI requested for ${ticketRef(x)}.` },
+  reopen: { can: (t) => t.can_reopen === true, url: (t) => `/api/reopen?t=${t.number}`, errVerb: 'reopen', okSr: (n, res, x) => `Reopened ${ticketRef(x)}.`, reload: true },
   close: { can: (x) => hasOpenPr(x) && x.can_close === true, url: (t) => `/api/close?t=${t.number}`,
     data: (x) => ({ sha: x.head_sha || '' }), okSr: (n, res, x) => `Closed ${ticketRef(x)}.`, reload: true,
     onErr: (x, msg) => showToast(`Could not close ${ticketRef(x)}. ${msg}`, 'error') },
   'merge-cancel': { can: () => true, url: (t) => `/api/merge/cancel?t=${t.number}`,
-    data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }), okSr: (id) => `Merge cancelled for #${id}.`, reload: true,
-    onErr: (x, msg) => { S.mergeErrors.set(x.number, msg); showToast(`Could not cancel merge for #${x.number}. ${msg}`, 'error'); } }
+    data: (x) => ({ sha: mergeShaReady(x) ? x.head_sha : '' }), okSr: (n, res, x) => `Merge cancelled for ${ticketRef(x)}.`, reload: true,
+    onErr: (x, msg) => { S.mergeErrors.set(x.number, msg); showToast(`Could not cancel merge for ${ticketRef(x)}. ${msg}`, 'error'); } }
 };
 const ticketActionFor = (key) => (arg) => {
   const t = typeof arg === 'object' ? arg : findTicket(arg);
@@ -750,7 +750,7 @@ async function ticketAction(n, kind, { can, url, data, okSr, errVerb, reload, on
     if (typeof reload === 'function' ? reload(res, res.ticket || t) : reload) loadState({ force: true });
   } else {
     const msg = res?.error || 'The server did not answer.';
-    if (onErr) onErr(t, msg); else showToast(`Could not ${errVerb} #${n}. ${msg}`, 'error');
+    if (onErr) onErr(t, msg); else showToast(`Could not ${errVerb} ${ticketRef(t)}. ${msg}`, 'error');
     renderInbox({ preserve: true });
   }
 }
