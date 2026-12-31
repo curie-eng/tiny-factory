@@ -5,6 +5,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -581,6 +582,32 @@ def test_tiny_factory_yaml_conditional_browser_checks(tmp_path):
 
     self_host_calls = calls("tests/test_self_host.py")
     assert any("tests/test_self_host.py" in c and "--ignore" not in c for c in self_host_calls)
+
+
+def test_boundary_fixture_allows_only_jira_bitbucket_shared_atlassian_http(tmp_path):
+    deploy = tmp_path / "deploy"
+    factory = tmp_path / "factory"
+    deploy.mkdir()
+    factory.mkdir()
+    shutil.copy2(ROOT / "deploy/check-boundaries.py", deploy / "check-boundaries.py")
+    (factory / "atlassian_http.py").write_text("", encoding="utf-8")
+    (factory / "jira.py").write_text("from .atlassian_http import atlassian_call\n", encoding="utf-8")
+    (factory / "bitbucket.py").write_text("from .atlassian_http import atlassian_call\n", encoding="utf-8")
+    script = [sys.executable, str(deploy / "check-boundaries.py")]
+    allowed = subprocess.run(script, capture_output=True, text=True, timeout=10)
+    assert allowed.returncode == 0, allowed.stderr
+
+    for module in ("worker", "domain", "engine", "linear"):
+        (factory / f"{module}.py").write_text("from .atlassian_http import atlassian_call\n", encoding="utf-8")
+        denied = subprocess.run(script, capture_output=True, text=True, timeout=10)
+        assert denied.returncode != 0
+        assert f"{module}.py:1 cannot import atlassian_http" in denied.stderr
+        (factory / f"{module}.py").write_text("", encoding="utf-8")
+
+    (factory / "jira.py").write_text("from .bitbucket import Bitbucket\n", encoding="utf-8")
+    sibling = subprocess.run(script, capture_output=True, text=True, timeout=10)
+    assert sibling.returncode != 0
+    assert "jira.py:1 cannot import bitbucket" in sibling.stderr
 
 
 def test_ci_runs_size_boundaries_and_full_suite():

@@ -22,6 +22,8 @@ for file in root.glob("*.py"):
             if file.stem in allowed:
                 forbidden = name not in allowed[file.stem]
             else:
-                forbidden = name in modules | {"factory"} and not (file.stem != "worker" and name == "domain")
+                forbidden = name in modules | {"factory"} and not (
+                    (file.stem != "worker" and name == "domain")
+                    or (file.stem in ("jira", "bitbucket") and name == "atlassian_http"))
             if forbidden:
                 raise SystemExit(f"{file.name}:{node.lineno} cannot import {name}")

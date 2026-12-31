@@ -4,7 +4,7 @@ import re
 from datetime import datetime, timezone
 
 from atlassian import Jira
-from requests import HTTPError, RequestException, Session
+from .atlassian_http import NoRedirectSession, atlassian_call
 from .domain import dedupe_comment, member_user, normalize_labels
 
 JIRA_URL = re.compile(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.atlassian\.net")
@@ -16,14 +16,6 @@ def _text(value):
     parts = ([value["text"]] if isinstance(value.get("text"), str) else []) + [_text(c) for c in value.get("content") or ()]
     return ("\n" if value.get("type") in ("doc", "bulletList", "orderedList") else "").join(p for p in parts if p)
 def _jql_quote(value): return value.replace("\\", "\\\\").replace('"', '\\"')
-class _Session(Session):
-    def request(self, *args, **kwargs):
-        kwargs["allow_redirects"], kwargs["timeout"] = False, 20
-        resp = super().request(*args, **kwargs)
-        if 300 <= resp.status_code < 400: raise RequestException("Redirects are not allowed.")
-        if resp.status_code == 429: resp.raise_for_status()
-        return resp
-
 class JiraTracker:
     login, source = "factory[bot]", "jira"
     _fields = ("summary", "description", "labels", "creator", "created", "updated")
@@ -37,17 +29,9 @@ class JiraTracker:
         self.url, self.project, self.users, self._me = clean, project, dict(users), None
         self.client = client if client is not None else Jira(
             url=self.url, username=email, password=token, cloud=True, api_version="2",
-            timeout=20, retry_with_header=False, session=_Session())
+            timeout=20, retry_with_header=False, session=NoRedirectSession())
     def _call(self, fn, *args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except HTTPError as exc:
-            code = getattr(exc.response, "status_code", 0)
-            if 400 <= code < 500 and code != 429:
-                raise ValueError(f"Jira refused the request (HTTP {code}).") from None
-            raise RuntimeError("Jira request failed.") from None
-        except (RequestException, ValueError, KeyError, TypeError):
-            raise RuntimeError("Jira request failed.") from None
+        return atlassian_call("Jira", fn, *args, **kwargs)
 
     def _paged(self, fn, *args, key="values", total=False, **params):
         start = 0

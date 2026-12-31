@@ -6,21 +6,11 @@ from threading import Lock
 from urllib.parse import urlsplit
 
 from atlassian.bitbucket import Cloud
-from requests import HTTPError, RequestException, Session
+from .atlassian_http import NoRedirectSession, atlassian_call
 from .domain import dedupe_comment, member_user
 
 STATES = ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]
 _data = lambda obj: obj.data if hasattr(obj, "data") else obj
-
-class _Session(Session):
-    def request(self, *args, **kwargs):
-        kwargs["allow_redirects"], kwargs["timeout"] = False, 20
-        resp = super().request(*args, **kwargs)
-        if 300 <= resp.status_code < 400:
-            raise RequestException("Redirects are not allowed.")
-        if resp.status_code == 429:
-            resp.raise_for_status()
-        return resp
 
 class Bitbucket:
     can_reopen = False
@@ -36,22 +26,12 @@ class Bitbucket:
         if client is not None:
             self._cloud = client
         else:
-            kw = dict(url=api, timeout=20, retry_with_header=False, session=_Session())
+            kw = dict(url=api, timeout=20, retry_with_header=False, session=NoRedirectSession())
             self._cloud = Cloud(username=self._username, password=self._token, **kw) if self._username else Cloud(token=self._token, **kw)
         self._auth_lock, self._comment_lock, self._actor = Lock(), Lock(), None
 
     def _call(self, fn, *args, missing=None, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except HTTPError as exc:
-            code = getattr(exc.response, "status_code", 0)
-            if missing is not None and code == missing:
-                return None
-            if missing is not None or not (400 <= code < 500 and code != 429):
-                raise RuntimeError("Bitbucket request failed.") from None
-            raise ValueError(f"Bitbucket refused the request (HTTP {code}).") from None
-        except (RequestException, KeyError, TypeError):
-            raise RuntimeError("Bitbucket request failed.") from None
+        return atlassian_call("Bitbucket", fn, *args, missing=missing, value_errors=(), **kwargs)
     def _repo_path(self, suffix): return f"repositories/{self._ws}/{self._slug}/{suffix}"
     def _repository(self): return self._call(self._call(self._cloud.workspaces.get, self._ws).repositories.get, self._slug)
     def _mainbranch(self, repo=None): return (((repo or self._repository()).data or {}).get("mainbranch") or {}).get("name")

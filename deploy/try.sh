@@ -417,16 +417,10 @@ chmod 600 "$ENV_FILE"
 if [ "$NO_UP" -ne 1 ]; then
   docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
 fi
-if [ "$remote_docker" -eq 1 ]; then
-  printf 'Open port 8080 on remote Docker host %s (DOCKER_HOST) as %s ' \
-    "$DOCKER_HOST" "$TF_ADMIN_USER"
-  printf '(env written to %s; credentials not printed).\n' "$ENV_FILE"
-else
-  printf 'Open http://localhost:8080 as %s (env written to %s; credentials not printed).\n' \
-    "$TF_ADMIN_USER" "$ENV_FILE"
-fi
-printf 'Next at /admin: configure ticket source, code host, model, labels, your GitHub login under People,\n'
-printf 'and add tiny-factory.yaml on the default branch.\n'
+open_hint=http://localhost:8080
+[ "$remote_docker" -ne 1 ] || open_hint="port 8080 on remote Docker host $DOCKER_HOST (DOCKER_HOST)"
+printf 'Open %s as %s (env written to %s; credentials not printed).\n' "$open_hint" "$TF_ADMIN_USER" "$ENV_FILE"
+printf 'Next at /admin: set ticket source, code host, model, labels, GitHub login (People), tiny-factory.yaml.\n'
 printf 'Teardown: docker compose --env-file %s -f %s down -v' \
   "$(shell_quote "$ENV_FILE")" "$(shell_quote "$COMPOSE_FILE")"
 if [ -n "$ctx" ]; then
