@@ -2215,29 +2215,7 @@ def test_validate_review_optional_lessons_normalizes_and_bounds():
         _validate_review({"verdict": "approve", "impact": "low", "findings": [], "lessons": "x"})
 
 
-def test_context_bloat_telemetry_and_warning(tmp_path, monkeypatch):
-    from factory import worker
-
-    fake = write_fake_opencode(tmp_path / "fake-opencode", "\n".join([
-        event_line({"type": "text", "part": {"type": "text", "text": json.dumps({"decision": "build", "summary": "ok"})}}),
-        event_line({"type": "step_finish", "part": {"reason": "stop"}}),
-    ]) + "\n")
-    monkeypatch.setenv("OPENCODE_BIN", str(fake))
-    monkeypatch.setenv("TF_CONTEXT_WARN_TOKENS", "50")
-    logs = []
-    client = type("Client", (), {"grant": "", "base_url": "", "log": lambda self, k, t: logs.append((k, t))})()
-    ans_small = worker.call_opencode(client, tmp_path, tmp_path, "m", "hi", "planner", timeout_s=5)
-    assert ans_small["context_chars"] > 0 and ans_small["context_tokens"] == ans_small["context_chars"] // 4
-    ans_big = worker.call_opencode(client, tmp_path, tmp_path, "m", "x" * 800, "planner", timeout_s=5)
-    assert ans_big["context_bloat"] is True
-    assert ans_big["context_tokens"] >= 200
-    assert any("Context bloat warning:" in t and "exceeds threshold 50" in t for _, t in logs)
-    assert worker._context_stats("a" * 40, threshold=20) == {
-        "context_chars": 40, "context_tokens": 10, "context_bloat": False
-    }
-
-
-def test_execute_task_emits_context_telemetry_and_caps_history(tmp_path, monkeypatch):
+def test_execute_task_caps_prompt_history(tmp_path, monkeypatch):
     from factory import worker
 
     archive = make_tar_gz([("a.txt", b"one\n", "file")])
@@ -2265,15 +2243,12 @@ def test_execute_task_emits_context_telemetry_and_caps_history(tmp_path, monkeyp
 
     def fake_call(client, repo, home, model, prompt, role, deadline=None, timeout_s=None):
         prompts.append(prompt)
-        return {"decision": "no_pr", "reason": "done", "context_chars": 900, "context_tokens": 225, "context_bloat": True}
+        return {"decision": "no_pr", "reason": "done"}
 
     monkeypatch.setattr(worker, "call_opencode", fake_call)
     assert worker.execute_task(FakeClient(), tmp_path) == 0
     assert len(prompts[0]) < 22000
     assert results[0][0] == "no_pr"
-    assert results[0][1]["context_chars"] == 900
-    assert results[0][1]["context_tokens"] == 225
-    assert results[0][1]["context_bloat"] is True
 
 
 def test_worker_prompt_uses_issue_number(tmp_path):

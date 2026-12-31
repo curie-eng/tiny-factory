@@ -43,7 +43,6 @@ class Engine:
         self.import_existing = config.get("TF_IMPORT_EXISTING") == "true"
         self.output = store.output
         self.revision = store.revision
-        self.run_trace = store.run_trace
         self._hosts = {}
     def repos(self):
         return self.store.repos()
@@ -82,7 +81,6 @@ class Engine:
     def delete_repo(self, repo):
         _check(isinstance(repo, str) and repo, "A repository is required.")
         _check(repo.lower() != self.repo.lower(), "The primary repository cannot be deleted.")
-        found = False
         with self.store.lock(-8) as c:
             found = bool(self.store.repo_config(repo, c))
             if found:
@@ -95,11 +93,8 @@ class Engine:
                         if t.get("repo", "").lower() != repo.lower():
                             continue
                         if t.get("status") in ACTIVE or t.get("status") == "merging":
-                            self._cancel_job(tc, t)
-                            t.pop("resume", None)
+                            self._stop_removed(tc, t)
                             t.pop("approval", None)
-                            t.update(status="stopped", summary="Repository removed.", failure="Repository removed.",
-                                     ended_at=now(), updated_at=now())
                             self.save(tc, t)
                     found = self.store.delete_repo(c, repo)
                     self.store.delete_meta(c, *(f"{key}:{repo.lower()}" for key in
@@ -107,6 +102,11 @@ class Engine:
                     c.commit()
         if found: self._hosts.pop(repo.lower(), None)
         return found
+    def _stop_removed(self, c, t):
+        self._cancel_job(c, t)
+        t.pop("resume", None)
+        t.update(status="stopped", summary="Repository removed.", failure="Repository removed.",
+                 ended_at=now(), updated_at=now())
     def save(self, c, t):
         if t.get("kind") == "eval":
             self.store.save(c, t)
@@ -119,7 +119,6 @@ class Engine:
         channel, thread_ts = self.store.slack_thread(c, n)
         digest = hashlib.sha256(repr(sorted(payload.items())).encode()).hexdigest()
         self.store.upsert_slack_run(c, n, run, channel, thread_ts, payload, digest, urgent, coalesce)
-        return channel, thread_ts
 
     def _slack_header(self, t, n, status, **extra):
         issue_no = t.get("issue_number", n)
@@ -397,9 +396,8 @@ class Engine:
                 if "default_model" in fields and fields.get("workflow_revision") != s["workflow_revision"]:
                     raise ValueError("Workflow changed. Reload Admin before saving.")
                 old_default = s["default_model"]
-                for key in ("default_model", "channel"):
-                    if key in fields:
-                        s[key] = fields[key].strip()
+                if "default_model" in fields:
+                    s["default_model"] = fields["default_model"].strip()
                 if not valid_model(s["default_model"]):
                     raise ValueError("Enter a default model name.")
                 if s["model_provider"] and s["default_model"] != old_default:
@@ -854,13 +852,12 @@ class Engine:
                             pulls[n] = p
                 wf = host.workflow()
                 with self.store.pool.connection() as mc:
-                    self.store.put(mc, f"workflow:{repo_lower}", wf)
-                    if pulls:
-                        self.store.put(mc, f"base:{repo_lower}", next(iter(pulls.values()))["base"]["ref"])
                     if primary_repo:
                         self.store.put(mc, "workflow", wf)
                         if pulls:
                             self.store.put(mc, "base", next(iter(pulls.values()))["base"]["ref"])
+                    else:
+                        self.store.put(mc, f"workflow:{repo_lower}", wf)
                 pulls_by_repo[repo_lower] = pulls
                 importing = self.import_existing and not self.store.get("synced" if primary_repo else f"synced:{repo_lower}")
                 done, visible = refresh_all(resolved, pulls, importing, repo_name, host, tracker)
@@ -1193,7 +1190,6 @@ class Engine:
     def _auto_merge(self, c, t, pr, settings, reviews, host=None, tracker=None):
         host, tracker = host or self.host, tracker or self.tracker
         level = settings.get("auto_merge_level", "off")
-        if level == "off": return
         behind = bool(t.get("behind"))
         eligible = dict(t, mergeable=True) if behind and not t.get("mergeable") else t
         if not self._eligible(eligible, level, reviews, tracker=tracker): return
@@ -1280,18 +1276,14 @@ class Engine:
     def _record_run(self, t, job, status):
         t["total_cost_usd"] = float(t.get("total_cost_usd") or 0) + float(job["spent"] or 0)
         verdict = r.get("verdict") if isinstance(r := t.get("review"), dict) else None
-        ctx = {k: t[k] for k in ("context_chars", "context_tokens", "context_bloat") if k in t}
         t["run_history"] = [*(t.get("run_history") or []), dict(
             run=t.get("run", 0), status=status, cost_usd=job["spent"], impact=t.get("impact"),
-            verdict=verdict, started_at=t.get("started_at"), ended_at=t.get("ended_at"), **ctx)]
+            verdict=verdict, started_at=t.get("started_at"), ended_at=t.get("ended_at"))]
 
     def advance(self, c, t):
         n = t["number"]
         if not self._repo_registered(c, t.get("repo")):
-            self._cancel_job(c, t)
-            t.pop("resume", None)
-            t.update(status="stopped", summary="Repository removed.", failure="Repository removed.",
-                     ended_at=now(), updated_at=now())
+            self._stop_removed(c, t)
             return
         if t.get("external_id"):
             self._require_external(t)
@@ -1412,18 +1404,14 @@ class Engine:
 
     def finish(self, c, t, job):
         if not self._repo_registered(c, t.get("repo")):
-            self._cancel_job(c, t)
-            t.pop("resume", None)
-            t.update(status="stopped", summary="Repository removed.", failure="Repository removed.",
-                     ended_at=now(), updated_at=now())
+            self._stop_removed(c, t)
             return
         result, n, status = job["result"], t["number"], job["result"]["status"]
         host, tracker, publisher = self._for_repo(t.get("repo"))
         issue_no = t.get("issue_number", n)
         summary = safe(result.get("summary", ""))[:30000]
-        ctx = {k: result[k] for k in ("context_chars", "context_tokens", "context_bloat") if k in result}
         t.update(summary=summary, cost_usd=job["spent"], tested=result.get("tested", []), ended_at=now(), updated_at=now(),
-                 **ctx, **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})
+                 **{key: result[key] for key in ("impact", "impact_reasons", "review") if key in result})
         if status == "pr" and t.get("prior_impact"):
             t["impact"] = max(t.get("impact") or "low", t["prior_impact"], key=("low", "medium", "high").index)
         text = safe(result.get("question") or summary)[:30000]
@@ -1464,6 +1452,6 @@ class Engine:
             self._log(c, kind, f"{kind}:internal:{n}:{job['id']}", n, data=dict(pr_number=t.get("pr_number"), review_id=job["id"]))
         self._record_run(t, job, status)
         event_data = dict(status=status, outcome=status, impact=t.get("impact"),
-                          verdict=review.get("verdict") if review else None, spend=job["spent"], would_auto_merge=None, **ctx)
+                          verdict=review.get("verdict") if review else None, spend=job["spent"], would_auto_merge=None)
         self._log(c, status, f"run:{job['id']}:{status}", n, actor=t.get("started_by", ""), data=event_data)
         self.store.cancel(c, n)

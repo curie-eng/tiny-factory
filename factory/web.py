@@ -483,15 +483,6 @@ def create_app(engine, db, config, providers=None):
         if not ticket: return error(400, "A ticket number is required.")
         return jsonify(output_page(ticket, number(request.args.get("after"), 0)))
 
-    @app.get("/api/runs/<int:ticket>/<int:run>/trace")
-    def run_trace(ticket, run):
-        if g.user["role"] == "viewer":
-            return error(403, "Your account has read-only access.")
-        trace = engine.run_trace(ticket, run)
-        if not trace:
-            return error(404, "Run trace not found.")
-        return jsonify(scrub_secrets(redact(trace), trace_secrets))
-
     def audit(action, ids, outcome):
         user = g.user
         with db.connection() as conn:

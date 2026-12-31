@@ -135,8 +135,8 @@ Closing the previous issue also stops any queued or running work for it, so sche
 
 ## Recipe: external MCP self-improvement loops
 
-Keep Tiny Factory's core small by running recurring self-improvement loops outside the engine over `/mcp`. The worker emits `context_chars`, `context_tokens`, and `context_bloat` on every run (warning when a step exceeds `TF_CONTEXT_WARN_TOKENS`, default `12000`), and replies to `Needs You` questions starting with `Lesson:`, `Remember:`, `Rule:`, `Always:`, or `Never:` are queued automatically in `workflow_lessons` with `source="answer"`.
+Keep Tiny Factory's core small by running recurring self-improvement loops outside the engine over `/mcp`. Replies to `Needs You` questions starting with `Lesson:`, `Remember:`, `Rule:`, `Always:`, or `Never:` are queued automatically in `workflow_lessons` with `source="answer"`.
 
 1. **Eval selection:** A scheduled job calls `get_state` to inspect recently merged, reverted, or high-decision tickets and promotes real regressions into held-out eval cases with `eval_action(action="create_case", ticket=<number>, ...)`.
-2. **Prompt optimization:** Before opening a PR that edits `tiny-factory.yaml` or repository skills, run `eval_action(action="create_suite", ...)` on the baseline and on the candidate change, read results with `eval_action(action="get_suite", suite_id=<id>)`, and open a PR only when the pass rate improves without raising `context_tokens` or run cost.
+2. **Prompt optimization:** Before opening a PR that edits `tiny-factory.yaml` or repository skills, run `eval_action(action="create_suite", ...)` on the baseline and on the candidate change, read results with `eval_action(action="get_suite", suite_id=<id>)`, and open a PR only when the pass rate improves without raising run cost.
 3. **Intake automation:** Monitoring, meeting, and CI bots can open issues in the configured ticket tracker or post to the `/mcp` / REST endpoints so failures, regressions, and approved rules enter the normal workflow without adding schedulers to core.
