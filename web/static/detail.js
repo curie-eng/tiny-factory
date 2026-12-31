@@ -287,7 +287,6 @@ function syncComposerDraft(n, text, { focus = false, clear = false } = {}) {
   const box = composerInput(n);
   if (!box || (clear && box.value !== text)) return;
   box.value = clear ? '' : text;
-  autosizeAnswer(box);
   if (focus) box.focus({ preventScroll: true });
 }
 const removeAnswerErrorNode = () => $('.answer-error')?.remove();
@@ -557,14 +556,6 @@ function answerPlaceholder(t) {
     waiting_ci: `Add something for ${n} when this finishes`, failed: `Add a note on ${n} and try again`,
     stopped: `Add a note on ${n} and try again`, no_pr: `Add a note on ${n} and try again` }[t.status] || 'Add something for ' + n;
 }
-export function autosizeAnswer(el) {
-  if (!el) return;
-  el.style.height = 'auto';
-  const max = (parseFloat(getComputedStyle(el).lineHeight) || 21) * 8 + 4;
-  el.style.height = Math.min(el.scrollHeight, max) + 'px';
-  el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
-}
-
 function composerStatusText(t) {
   const st = liveStatus(t);
   const out = st.fixing ? 'Fixing CI' : isMergeStatus(t)
@@ -614,7 +605,6 @@ export function buildComposer(t) {
   ta.addEventListener('input', () => {
     if (S.selected !== t.number) return;
     setDraft(t.number, ta.value);
-    autosizeAnswer(ta);
     if (S.answerErrors.delete(t.number)) removeAnswerErrorNode();
     updateComposerPrimary(primary, findTicket(t.number) || t, ta.value);
   });
@@ -629,7 +619,7 @@ export function buildComposer(t) {
       h('span.decision-num', { text: opt.num + '.' }), h('span.decision-label', { text: opt.label }),
       opt.rec && h('span.decision-rec', { text: 'Recommended' }));
       b.addEventListener('click', () => { const val = `${opt.num}. ${opt.label}`;
-        ta.value = val; setDraft(t.number, val); autosizeAnswer(ta);
+        ta.value = val; setDraft(t.number, val);
         updateComposerPrimary(primary, findTicket(t.number) || t, val); sendAnswer(t.number); });
       return b;
     }));

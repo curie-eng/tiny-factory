@@ -5,7 +5,7 @@ import { $, $$, GROUPS, S, SHELF_KEYS, TICKET_TABS, btn, changeCounts, chatAtBot
   navigateAdmin, navigateInbox, nowSec, openTicket, replaceKeeping, requestLeaveAdmin, reviewedSha,
   safeUrl, setFilter, setMineOnly, sidebarTicket, statusIcon, statusRow, storeGet, storeSet,
   syncChatLatest, syncLive, tabButton, tabPanel, updateChrome, updateDocTitle, updateNav, visibleTickets } from './state.js';
-import { autosizeAnswer, buildComposer, buildDetailTabs, buildThreadHeader, buildTracker, countsNode,
+import { buildComposer, buildDetailTabs, buildThreadHeader, buildTracker, countsNode,
   impactBadge, tickLive, updateLivePanelDom } from './detail.js';
 import { loadConfig, renderConfig, updateAnalytics } from './admin.js';
 /* ---------- quick switcher ---------- */
@@ -374,7 +374,6 @@ export function renderInbox(opts = {}) {
   if (opts.resetWindow) scrollTo(0, 0);
   else if (opts.preserve) scrollTo(0, winY);
   const ansBox = $('.answer-input', $('#view'));
-  if (ansBox) autosizeAnswer(ansBox);
   if (sel && S.focusAnswerPending === sel.number) {
     S.focusAnswerPending = null;
     if (sel.can_answer === true && sel.status === 'question' && !isMobile()) ansBox?.focus({ preventScroll: true });
