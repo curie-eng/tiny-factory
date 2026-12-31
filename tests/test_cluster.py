@@ -39,7 +39,7 @@ def test_worker_job_requests_limits_and_three_fit_two_cpu_node(tmp_path):
     resources = container["resources"]
     assert resources == {
         "requests": {"cpu": "500m", "memory": "768Mi"},
-        "limits": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "2Gi"},
+        "limits": {"cpu": "1", "memory": "2Gi", "ephemeral-storage": "2Gi"},
     }
     assert container["securityContext"] == {
         "allowPrivilegeEscalation": False,
