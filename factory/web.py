@@ -428,10 +428,8 @@ def create_app(engine, db, config, providers=None):
         if not isinstance(data, dict):
             return error(400, "Invalid JSON payload.")
         labels = json_or(data.get("labels"), INVALID)
-        if labels is INVALID:
-            return error(400, "Invalid labels.")
-        if labels is not None and (not isinstance(labels, list)
-                                   or not all(isinstance(v, str) and v.strip() for v in labels)):
+        if labels is INVALID or (labels is not None and (not isinstance(labels, list)
+                or not all(isinstance(v, str) and v.strip() for v in labels))):
             return error(400, "Invalid labels.")
         try:
             row, created = engine.upsert_repo(data.get("repo"), data.get("agent_image", ""), labels)
@@ -440,15 +438,12 @@ def create_app(engine, db, config, providers=None):
         return jsonify(ok=True, repo=row, created=created), (201 if created else 200)
 
     @app.post("/api/repos/delete")
-    @app.delete("/api/repos/<path:repo>")
-    def repo_delete(repo=None):
-        if repo is None:
-            data = req_data()
-            if not isinstance(data, dict):
-                return error(400, "Invalid JSON payload.")
-            repo = data.get("repo")
+    def repo_delete():
+        data = req_data()
+        if not isinstance(data, dict):
+            return error(400, "Invalid JSON payload.")
         try:
-            deleted = engine.delete_repo(repo)
+            deleted = engine.delete_repo(data.get("repo"))
         except ValueError as exc: return error(400, str(exc))
         except BlockingIOError: return error(409, "Someone is already acting on this. Refresh before trying again.")
         if not deleted: return error(404, "Repository not found.")
