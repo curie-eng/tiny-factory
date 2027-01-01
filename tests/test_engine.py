@@ -1077,6 +1077,32 @@ def test_stop_clears_saved_resume(system):
     assert a.state()["tickets"][0]["status"] == "stopped"
 
 
+def test_stop_blocks_pre_stop_comment_restart(system):
+    (a, _), gh, jobs, _ = system
+    a.sync()
+    start_worker(a, jobs)
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        assert ticket["status"] == "running" and ticket["run"] == 1
+        ticket["last_comment"] = 0
+        a.save(c, ticket)
+    pre = dict(id=600, body="@demo restart", user=dict(login="alex", type="User"),
+               created_at="2026-01-01T00:02:00Z")
+    gh.entries = [pre]
+    a.action("stop", 7, {}, "alex")
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and ticket["run"] == 1
+    post = dict(id=601, body="@demo again", user=dict(login="alex", type="User"),
+                created_at="2099-01-01T00:00:00Z")
+    gh.entries = [pre, post]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    start_worker(a, jobs)
+    ticket = a.state()["tickets"][0]
+    assert ticket["run"] == 2
+
+
 def test_close_clears_saved_resume(system):
     (a, _), repo, jobs, pool = system
     a.sync()
@@ -2090,7 +2116,7 @@ def test_starter_github_identity_tracks_verified_sources(system):
     a.action("stop", 7, {}, "alex")
     repo.issues = lambda label: [dict(issue, label_actor_id=101, comments=1)]
     comments = [dict(id=500, body="@demo pick this up", user=dict(login="alex", type="User", id=303),
-                     created_at="2026-01-01T00:01:00Z")]
+                     created_at="2099-01-01T00:01:00Z")]
     repo.comments = lambda number: comments if number == 7 else []
     a.sync()
     ticket = a.state()["tickets"][0]

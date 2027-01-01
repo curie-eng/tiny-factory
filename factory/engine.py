@@ -480,7 +480,7 @@ class Engine:
         elif cmd == "stop" and t["status"] in ACTIVE:
             self._cancel_job(c, t)
             t.pop("resume", None)
-            t.update(status="stopped", ended_at=now())
+            t.update(status="stopped", ended_at=now(), stopped_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
             closed = t["status"] == "closed"
             if closed: self._reset_closed_pr(t)
@@ -1152,7 +1152,8 @@ class Engine:
                     continue
                 if (user.lower() in allowed and comment["user"].get("type") == "User"
                         and re.match(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", text.strip(), re.I)
-                        and view(t)["can_message"] and not first):
+                        and view(t)["can_message"] and not first
+                        and not (t.get("status") == "stopped" and epoch(comment.get("created_at") or "") <= t.get("stopped_at", 0))):
                     if t.get("status") == "question": self._log(c, "answer", f"decision:answer:github:{n}:{comment['id']}", n, "github", user, {"text": text[:500]})
                     self.queue(c, t, user, text, github_id=comment["user"].get("id"))
                     break
