@@ -1315,16 +1315,12 @@ class Engine:
             primary = repo.lower() == self.repo.lower()
             if primary:
                 _check(ev or "workflow_error" not in s, s.get("workflow_error", ""))
-                plan = workflow(ev.get("workflow", s.get("workflow", "")) if ev else s.get("workflow", ""),
-                                dict(check_timeout=s["check_timeout_s"], step_timeout=s["step_timeout_s"]))
-                if ev: plan["check"] = ev.get("check_override") or plan["check"]
-                else: plan["steps"][:-1] = s["workflow_steps"]
-            else:
-                wf_text = self.store.get(f"workflow:{repo.lower()}", c=c)
-                if wf_text is None:
-                    return
-                plan = workflow(wf_text, dict(check_timeout=s["check_timeout_s"], step_timeout=s["step_timeout_s"]))
-                if ev: plan["check"] = ev.get("check_override") or plan["check"]
+                wf_text = ev.get("workflow", s.get("workflow", "")) if ev else s.get("workflow", "")
+            elif (wf_text := self.store.get(f"workflow:{repo.lower()}", c=c)) is None:
+                return
+            plan = workflow(wf_text, dict(check_timeout=s["check_timeout_s"], step_timeout=s["step_timeout_s"]))
+            if ev: plan["check"] = ev.get("check_override") or plan["check"]
+            elif primary: plan["steps"][:-1] = s["workflow_steps"]
             plan["steps"] = select_steps(plan["steps"], t.get("labels")) if not ev or t.get("labels") else plan["steps"]
             default_model, spend = (ev["model"], ev["spend_limit_usd"]) if ev else (s["default_model"], s["spend_limit_usd"])
             models = [step.get("model") or default_model for step in plan["steps"][:-1]]

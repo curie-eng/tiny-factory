@@ -424,8 +424,7 @@ def create_app(engine, db, config, providers=None):
     def repos():
         if request.method == "GET":
             return jsonify(ok=True, primary=engine.repo, repos=engine.repos())
-        data = req_data()
-        if not isinstance(data, dict):
+        if not isinstance(data := req_data(), dict):
             return error(400, "Invalid JSON payload.")
         labels = json_or(data.get("labels"), INVALID)
         if labels is INVALID or (labels is not None and (not isinstance(labels, list)
@@ -439,8 +438,7 @@ def create_app(engine, db, config, providers=None):
 
     @app.post("/api/repos/delete")
     def repo_delete():
-        data = req_data()
-        if not isinstance(data, dict):
+        if not isinstance(data := req_data(), dict):
             return error(400, "Invalid JSON payload.")
         try:
             deleted = engine.delete_repo(data.get("repo"))
