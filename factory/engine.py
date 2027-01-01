@@ -537,7 +537,7 @@ class Engine:
         for key in ("impact", "impact_reasons", "review"):
             t.pop(key, None)
         t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
-                 summary="", question="", failure="", started_at=None, ended_at=0, stopped_at=0, updated_at=now())
+                 summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
 
     def _eval_enabled(self, value):
         return value.strip().lower() in ("true", "1", "yes", "on") if isinstance(value, str) else bool(value)
@@ -1153,7 +1153,7 @@ class Engine:
                 if (user.lower() in allowed and comment["user"].get("type") == "User"
                         and re.match(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", text.strip(), re.I)
                         and view(t)["can_message"] and not first
-                        and not (t.get("status") == "stopped" and epoch(comment.get("created_at") or "") <= t.get("stopped_at", 0))):
+                        and not ("stopped_at" in t and epoch(comment.get("created_at") or "") <= t["stopped_at"])):
                     if t.get("status") == "question": self._log(c, "answer", f"decision:answer:github:{n}:{comment['id']}", n, "github", user, {"text": text[:500]})
                     self.queue(c, t, user, text, github_id=comment["user"].get("id"))
                     break
@@ -1231,7 +1231,8 @@ class Engine:
         checkpoint = t.get("last_comment", 0)
         def fresh(row):
             login = (row.get("user") or {}).get("login", "").casefold()
-            return (row["id"] > checkpoint and login in allowed and login != bot.casefold() and (row.get("user") or {}).get("type") == "User")
+            return (row["id"] > checkpoint and login in allowed and login != bot.casefold() and row.get("user", {}).get("type") == "User"
+                    and ("stopped_at" not in t or epoch(row.get("created_at") or row.get("submitted_at") or "") > t["stopped_at"]))
         mention = re.compile(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", re.I)
         review = next((r for r in reviews if fresh(r) and r["state"] == "CHANGES_REQUESTED"), None)
         hit = next((r for r in inline if fresh(r) and mention.match((r.get("body") or "").strip())), None)
