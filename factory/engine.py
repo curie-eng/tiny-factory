@@ -480,7 +480,7 @@ class Engine:
         elif cmd == "stop" and t["status"] in ACTIVE:
             self._cancel_job(c, t)
             t.pop("resume", None)
-            t.update(status="stopped", ended_at=now())
+            t.update(status="stopped", ended_at=now(), stopped_at=now())
         elif cmd == "retry" and view(t)["can_retry"]:
             closed = t["status"] == "closed"
             if closed: self._reset_closed_pr(t)
@@ -1152,7 +1152,8 @@ class Engine:
                     continue
                 if (user.lower() in allowed and comment["user"].get("type") == "User"
                         and re.match(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", text.strip(), re.I)
-                        and view(t)["can_message"] and not first):
+                        and view(t)["can_message"] and not first
+                        and not ("stopped_at" in t and epoch(comment.get("created_at") or "") <= t["stopped_at"])):
                     if t.get("status") == "question": self._log(c, "answer", f"decision:answer:github:{n}:{comment['id']}", n, "github", user, {"text": text[:500]})
                     self.queue(c, t, user, text, github_id=comment["user"].get("id"))
                     break
@@ -1230,7 +1231,8 @@ class Engine:
         checkpoint = t.get("last_comment", 0)
         def fresh(row):
             login = (row.get("user") or {}).get("login", "").casefold()
-            return (row["id"] > checkpoint and login in allowed and login != bot.casefold() and (row.get("user") or {}).get("type") == "User")
+            return (row["id"] > checkpoint and login in allowed and login != bot.casefold() and row.get("user", {}).get("type") == "User"
+                    and ("stopped_at" not in t or epoch(row.get("created_at") or row.get("submitted_at") or "") > t["stopped_at"]))
         mention = re.compile(r"^@" + re.escape(bot.removesuffix("[bot]")) + r"\b", re.I)
         review = next((r for r in reviews if fresh(r) and r["state"] == "CHANGES_REQUESTED"), None)
         hit = next((r for r in inline if fresh(r) and mention.match((r.get("body") or "").strip())), None)

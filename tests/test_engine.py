@@ -866,7 +866,7 @@ def test_resume_context_for_answer_paths_carries_prior_question_summary_and_boun
     a.action("stop", 7, {}, "alex")
 
     gh.entries = [dict(id=600, body="@demo B", user=dict(login="alex", type="User"),
-                       created_at="2026-01-01T00:02:00Z")]
+                       created_at="2099-01-01T00:02:00Z")]
     seed(messages=[])
     with a.store.lock(7) as c:
         ticket = a.store.ticket(c, 7)
@@ -1075,6 +1075,148 @@ def test_stop_clears_saved_resume(system):
     with pool.connection() as c:
         assert "resume" not in a.store.ticket(c, 7)
     assert a.state()["tickets"][0]["status"] == "stopped"
+
+
+def test_stop_blocks_pre_stop_comment_restart(system):
+    (a, _), gh, jobs, _ = system
+    a.sync()
+    start_worker(a, jobs)
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        assert ticket["status"] == "running" and ticket["run"] == 1
+        ticket["last_comment"] = 0
+        a.save(c, ticket)
+    pre = dict(id=600, body="@demo restart", user=dict(login="alex", type="User"),
+               created_at="2026-01-01T00:02:00Z")
+    gh.entries = [pre]
+    a.action("stop", 7, {}, "alex")
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and ticket["run"] == 1
+    post = dict(id=601, body="@demo again", user=dict(login="alex", type="User"),
+                created_at="2099-01-01T00:00:00Z")
+    gh.entries = [pre, post]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    start_worker(a, jobs)
+    ticket = a.state()["tickets"][0]
+    assert ticket["run"] == 2
+
+
+def test_stop_blocks_pre_stop_comment_after_moved_pr_head(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    repo.entries = [dict(id=500, body="@demo follow up", user=dict(login="alex", type="User"),
+                         created_at="2099-01-01T00:00:01Z")]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    a.action("stop", 7, {}, "alex")
+    pre = dict(id=600, body="@demo restart", user=dict(login="alex", type="User"),
+               created_at="2026-01-01T00:02:00Z")
+    repo.entries = [pre]
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket["last_comment"] = 0
+        a.save(c, ticket)
+    repo.git("checkout", repo.branch)
+    (repo.path / "README.md").write_text("moved\n")
+    repo.git("add", "README.md")
+    repo.git("commit", "-m", "Move head")
+    repo.git("checkout", "main")
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["run"] == 1
+    post = dict(id=601, body="@demo again", user=dict(login="alex", type="User"),
+                created_at="2099-01-01T00:00:00Z")
+    repo.entries = [pre, post]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+
+
+def test_stop_blocks_pre_stop_comment_after_retry_run_completes(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    a.action("stop", 7, {}, "alex")
+    a.action("retry", 7, {}, "alex")
+    assert a.state()["tickets"][0]["stopped_at"] > 0
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["run"] == 2
+    pre = dict(id=600, body="@demo restart", user=dict(login="alex", type="User"),
+               created_at="2026-01-01T00:02:00Z")
+    repo.entries = [pre]
+    with a.store.lock(7) as c:
+        stored = a.store.ticket(c, 7)
+        stored["last_comment"] = 0
+        a.save(c, stored)
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "pr_open" and ticket["run"] == 2
+    post = dict(id=601, body="@demo again", user=dict(login="alex", type="User"),
+                created_at="2099-01-01T00:00:00Z")
+    repo.entries = [pre, post]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    start_worker(a, jobs)
+    assert a.state()["tickets"][0]["run"] == 3
+
+
+def test_stop_blocks_pre_stop_review_and_inline_comment(system):
+    (a, _), repo, jobs, pool = system
+    a.sync()
+    start_worker(a, jobs)
+    finish_pr(a, jobs, pool, {"README.md": encode("first\n")})
+    repo.entries = [dict(id=500, body="@demo follow up", user=dict(login="alex", type="User"),
+                         created_at="2099-01-01T00:00:01Z")]
+    a.sync()
+    assert a.state()["tickets"][0]["status"] == "queued"
+    a.action("stop", 7, {}, "alex")
+    repo.entries = []
+    pre_review = {"id": 501, "state": "CHANGES_REQUESTED", "body": "Pre stop review.",
+                  "submitted_at": "2026-01-01T00:03:00Z", "user": {"login": "alex", "type": "User"}}
+    pre_inline = {"id": 502, "pull_request_review_id": 501, "path": "README.md", "line": 1,
+                  "diff_hunk": "@@ -1 +1 @@", "body": "@demo pre stop inline",
+                  "created_at": "2026-01-01T00:03:01Z", "user": {"login": "alex", "type": "User"}}
+    repo.reviews = lambda number: [pre_review]
+    repo.review_comments = lambda number: []
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket["last_comment"] = 0
+        a.save(c, ticket)
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and ticket["run"] == 1
+    repo.reviews = lambda number: []
+    repo.review_comments = lambda number: [pre_inline]
+    with a.store.lock(7) as c:
+        ticket = a.store.ticket(c, 7)
+        ticket["last_comment"] = 0
+        a.save(c, ticket)
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "stopped" and ticket["run"] == 1
+    post_review = {"id": 601, "state": "CHANGES_REQUESTED", "body": "Post stop review.",
+                   "submitted_at": "2099-01-01T00:03:00Z", "user": {"login": "alex", "type": "User"}}
+    repo.reviews = lambda number: [pre_review, post_review]
+    repo.review_comments = lambda number: []
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "message"
+    assert "Post stop review." in ticket["request"]
+    a.action("stop", 7, {}, "alex")
+    post_inline = {"id": 602, "pull_request_review_id": 601, "path": "README.md", "line": 1,
+                   "diff_hunk": "@@ -1 +1 @@", "body": "@demo post stop inline",
+                   "created_at": "2099-01-01T00:03:01Z", "user": {"login": "alex", "type": "User"}}
+    repo.reviews = lambda number: [pre_review, post_review]
+    repo.review_comments = lambda number: [pre_inline, post_inline]
+    a.sync()
+    ticket = a.state()["tickets"][0]
+    assert ticket["status"] == "queued" and ticket["kind"] == "message"
+    assert "@demo post stop inline" in ticket["request"]
 
 
 def test_close_clears_saved_resume(system):
@@ -2090,7 +2232,7 @@ def test_starter_github_identity_tracks_verified_sources(system):
     a.action("stop", 7, {}, "alex")
     repo.issues = lambda label: [dict(issue, label_actor_id=101, comments=1)]
     comments = [dict(id=500, body="@demo pick this up", user=dict(login="alex", type="User", id=303),
-                     created_at="2026-01-01T00:01:00Z")]
+                     created_at="2099-01-01T00:01:00Z")]
     repo.comments = lambda number: comments if number == 7 else []
     a.sync()
     ticket = a.state()["tickets"][0]
