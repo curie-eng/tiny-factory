@@ -11,7 +11,7 @@ import pytest
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from factory.web import COOKIE, OAUTH, STATIC, create_app
+from factory.web import COOKIE, OAUTH, STATIC, TICKET_ACTIONS, create_app
 
 ORIGIN = {"Origin": "https://factory.test"}
 
@@ -868,6 +868,28 @@ def test_mcp_tools_roles_and_audit(web, tmp_path):
         audit = conn.execute("SELECT actor,action,outcome FROM web_audit").fetchall()
     rows = {(r["actor"], r["action"], r["outcome"]) for r in audit}
     assert ("mem", "retry", "ok") in rows and ("adm", "pause", "ok") in rows and ("adm", "settings", "ok") in rows
+
+
+def test_mcp_ticket_action_schema(web, tmp_path):
+    _, node, engine, _, _ = web
+    (tmp_path / "api-tokens").write_text("mem:member:[redacted]\n")
+    client = node()
+
+    def rpc(method, params=None):
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method}
+        if params is not None:
+            payload["params"] = params
+        return client.post("/mcp", json=payload, headers={"Authorization": "Bearer " + "[redacted]"})
+
+    tools = {t["name"]: t for t in rpc("tools/list").json["result"]["tools"]}
+    properties = tools["ticket_action"]["inputSchema"]["properties"]
+    assert {"action", "number", "ticket", "text", "sha", "id", "tickets"} <= set(properties)
+    assert properties["action"]["enum"] == sorted(TICKET_ACTIONS)
+    assert properties["number"]["type"] == "integer" and properties["tickets"]["type"] == "array"
+    response = rpc("tools/call", {"name": "ticket_action", "arguments": {"action": "retry", "number": 8}})
+    result = json.loads(response.json["result"]["content"][0]["text"])
+    assert result["ok"] is True
+    assert engine.action.call_args.args[:2] == ("retry", 8)
 
 
 def test_eval_case_and_suite_roles_and_mcp(web, tmp_path):

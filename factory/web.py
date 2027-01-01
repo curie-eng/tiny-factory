@@ -115,7 +115,10 @@ TICKET_ACTIONS = set("retry stop merge cancel_merge close reopen answer message 
 INVALID = object()
 MCP_TOOLS = {
     "get_state": {}, "get_ticket": {}, "get_output": {}, "get_settings": {}, "update_settings": {},
-    "ticket_action": {"action": {"type": "string", "enum": sorted(TICKET_ACTIONS)}},
+    "ticket_action": {"action": {"type": "string", "enum": sorted(TICKET_ACTIONS)},
+                      "number": {"type": "integer"}, "ticket": {"type": "integer"},
+                      "text": {"type": "string"}, "sha": {"type": "string"},
+                      "id": {"type": "string"}, "tickets": {"type": "array", "items": {"type": "integer"}}},
     "factory_control": {"action": {"type": "string", "enum": ["pause", "resume"]}},
     "eval_action": {"action": {"type": "string", "enum": ["create_case", "update_case", "create_suite", "get_suite"]}},
     "lesson_action": {"action": {"type": "string", "enum": ["list", "create", "dismiss", "promote"]}},
