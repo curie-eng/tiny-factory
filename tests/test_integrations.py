@@ -109,7 +109,7 @@ def test_linear_personal_account_distinguishes_owner_and_factory(system):
 
     def stamp():
         tick[0] += 1
-        return f"2026-01-01T00:00:{tick[0]:02d}Z"
+        return f"2099-01-01T00:00:{tick[0]:02d}Z"
 
     def respond(request):
         data = json.loads(request.content)

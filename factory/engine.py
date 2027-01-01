@@ -537,7 +537,7 @@ class Engine:
         for key in ("impact", "impact_reasons", "review"):
             t.pop(key, None)
         t.update(ctx, status="queued", started_by=actor, request=request, kind=kind, dismissed=False,
-                 summary="", question="", failure="", started_at=None, ended_at=0, updated_at=now())
+                 summary="", question="", failure="", started_at=None, ended_at=0, stopped_at=0, updated_at=now())
 
     def _eval_enabled(self, value):
         return value.strip().lower() in ("true", "1", "yes", "on") if isinstance(value, str) else bool(value)
